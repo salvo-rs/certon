@@ -148,6 +148,21 @@ pub trait CertIssuer: Send + Sync {
     /// Returns an [`IssuedCertificate`] on success.
     async fn issue(&self, csr_der: &[u8], domains: &[String]) -> Result<IssuedCertificate>;
 
+    /// Issue a replacement certificate for an existing certificate identified
+    /// by an ARI certificate ID (`replaces`, RFC 9773 §5).
+    ///
+    /// The default implementation delegates to [`Self::issue`], preserving
+    /// backward compatibility for issuers that do not support ARI replacement
+    /// hints.
+    async fn issue_replacement(
+        &self,
+        csr_der: &[u8],
+        domains: &[String],
+        _replaces: Option<&str>,
+    ) -> Result<IssuedCertificate> {
+        self.issue(csr_der, domains).await
+    }
+
     /// Return a unique key identifying this issuer.
     ///
     /// The key is used to partition storage paths so that certificates from
@@ -949,6 +964,7 @@ impl AcmeIssuer {
         domains: &[String],
         use_test_ca: bool,
         attempt: usize,
+        replaces: Option<&str>,
         deadline: Instant,
     ) -> Result<(IssuedCertificate, bool)> {
         let ca_url = if use_test_ca { &self.test_ca } else { &self.ca };
@@ -1004,6 +1020,7 @@ impl AcmeIssuer {
             profile: self.profile.clone(),
             not_before: self.not_before.map(offset).transpose()?,
             not_after: self.not_after.map(offset).transpose()?,
+            replaces: replaces.filter(|_| !use_test_ca).map(str::to_owned),
         };
         let order_result = client
             .new_order_for_issuer(&account_key, &acct.location, domains, &options)
@@ -1331,6 +1348,7 @@ impl AcmeIssuer {
         &self,
         csr_der: &[u8],
         domains: &[String],
+        replaces: Option<&str>,
         deadline: Instant,
     ) -> Result<IssuedCertificate> {
         if self.resolver.is_some() {
@@ -1342,7 +1360,7 @@ impl AcmeIssuer {
         attempt += 1;
         info!(attempt = attempt, domains = ?domains, "starting certificate issuance");
         let result = self
-            .do_issue(csr_der, domains, false, attempt, deadline)
+            .do_issue(csr_der, domains, false, attempt, replaces, deadline)
             .await;
 
         match result {
@@ -1360,7 +1378,7 @@ impl AcmeIssuer {
                     attempt += 1;
                     info!(attempt = attempt, "retrying with test CA");
                     match self
-                        .do_issue(csr_der, domains, true, attempt, deadline)
+                        .do_issue(csr_der, domains, true, attempt, None, deadline)
                         .await
                     {
                         Ok((_test_cert, _)) => {
@@ -1370,7 +1388,7 @@ impl AcmeIssuer {
                             attempt += 1;
                             info!(attempt = attempt, "retrying production CA");
                             let (cert, _) = self
-                                .do_issue(csr_der, domains, false, attempt, deadline)
+                                .do_issue(csr_der, domains, false, attempt, replaces, deadline)
                                 .await?;
                             return Ok(cert);
                         }
@@ -1394,15 +1412,27 @@ impl AcmeIssuer {
 #[async_trait]
 impl CertIssuer for AcmeIssuer {
     async fn issue(&self, csr_der: &[u8], domains: &[String]) -> Result<IssuedCertificate> {
+        self.issue_replacement(csr_der, domains, None).await
+    }
+
+    async fn issue_replacement(
+        &self,
+        csr_der: &[u8],
+        domains: &[String],
+        replaces: Option<&str>,
+    ) -> Result<IssuedCertificate> {
         let deadline = Instant::now() + self.cert_obtain_timeout;
-        tokio::time::timeout_at(deadline, self.issue_inner(csr_der, domains, deadline))
-            .await
-            .map_err(|_| {
-                Error::Timeout(format!(
-                    "certificate issuance exceeded {:?}",
-                    self.cert_obtain_timeout
-                ))
-            })?
+        tokio::time::timeout_at(
+            deadline,
+            self.issue_inner(csr_der, domains, replaces, deadline),
+        )
+        .await
+        .map_err(|_| {
+            Error::Timeout(format!(
+                "certificate issuance exceeded {:?}",
+                self.cert_obtain_timeout
+            ))
+        })?
     }
 
     async fn renewal_info(&self, leaf_der: &[u8]) -> Result<Option<crate::RenewalInfo>> {

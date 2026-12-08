@@ -454,6 +454,7 @@ struct Server {
     task: tokio::task::JoinHandle<()>,
     revoke_responses: Arc<Mutex<std::collections::VecDeque<(u16, Value)>>>,
     order_problem_responses: Arc<Mutex<std::collections::VecDeque<(u16, String)>>>,
+    order_extra_headers: Arc<Mutex<std::collections::VecDeque<String>>>,
     lookup_responses: Arc<Mutex<std::collections::VecDeque<(u16, String)>>>,
     order_path: Arc<Mutex<String>>,
 }
@@ -495,6 +496,8 @@ impl Server {
             String,
         )>::new()));
         let order_problems = order_problem_responses.clone();
+        let order_extra_headers = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
+        let order_headers = order_extra_headers.clone();
         let lookup_responses = Arc::new(Mutex::new(
             std::collections::VecDeque::<(u16, String)>::new(),
         ));
@@ -579,6 +582,9 @@ impl Server {
                     }
                     path if path.starts_with("/new-order") => {
                         orders += 1;
+                        if let Some(hdr) = order_headers.lock().unwrap().pop_front() {
+                            extra.push_str(&hdr);
+                        }
                         let problem = order_problems.lock().unwrap().pop_front();
                         if let Some((code, body)) = problem {
                             status = code;
@@ -587,7 +593,7 @@ impl Server {
                             status = 400;
                             json!({"type":"urn:ietf:params:acme:error:accountDoesNotExist", "detail":"account removed"}).to_string()
                         } else {
-                            extra = format!("Location: {base}/order\r\n");
+                            extra.push_str(&format!("Location: {base}/order\r\n"));
                             json!({"status":"ready", "authorizations":[format!("{base}/authz")], "finalize":format!("{base}/finalize")}).to_string()
                         }
                     }
@@ -646,6 +652,7 @@ impl Server {
             task,
             revoke_responses,
             order_problem_responses,
+            order_extra_headers,
             lookup_responses,
             order_path,
         }
@@ -1656,4 +1663,130 @@ async fn distinct_configured_email_issuers_keep_signers_separate_through_recover
         .verify(&request.signing_input, &request.signature)
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn new_order_sends_ari_replaces_when_provided_and_omits_when_none() {
+    let server = Server::start(false).await;
+    let directory = tempfile::tempdir().unwrap();
+    let storage = Arc::new(FileStorage::new(directory.path()));
+    let ca = format!("{}/directory", server.url);
+    let issuer = AcmeIssuer::builder()
+        .ca(&ca)
+        .test_ca(&ca)
+        .storage(storage)
+        .email("review@example.com")
+        .agreed(true)
+        .build();
+
+    issuer
+        .issue(b"csr", &["review.example.com".into()])
+        .await
+        .unwrap();
+    issuer
+        .issue_replacement(
+            b"csr",
+            &["review.example.com".into()],
+            Some("aki.serial123"),
+        )
+        .await
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    let orders: Vec<_> = requests.iter().filter(|r| r.path == "/new-order").collect();
+    assert_eq!(orders.len(), 2);
+    assert!(
+        orders[0].payload.get("replaces").is_none(),
+        "plain issue() must omit `replaces`, got {:?}",
+        orders[0].payload
+    );
+    assert_eq!(
+        orders[1].payload.get("replaces").and_then(Value::as_str),
+        Some("aki.serial123")
+    );
+}
+
+#[tokio::test]
+async fn rate_limited_429_and_problem_type_parse_retry_after() {
+    use certon::Error;
+    use certon::error::AcmeError;
+
+    let server = Server::start(false).await;
+    let client = AcmeClient::new(&format!("{}/directory", server.url))
+        .await
+        .unwrap();
+    let key = certon::crypto::generate_private_key(KeyType::EcdsaP256).unwrap();
+    let account_url = format!("{}/account/new", server.url);
+
+    // Case 1: HTTP 429 with delta-seconds Retry-After header.
+    server
+        .order_extra_headers
+        .lock()
+        .unwrap()
+        .push_back("Retry-After: 42\r\n".into());
+    server.order_problem_responses.lock().unwrap().push_back((
+        429,
+        json!({"type":"urn:ietf:params:acme:error:rateLimited","detail":"too many orders"})
+            .to_string(),
+    ));
+    let err = client
+        .new_order(&key, &account_url, &["review.example.com".into()])
+        .await
+        .unwrap_err();
+    match err {
+        Error::Acme(AcmeError::RateLimited {
+            retry_after,
+            message,
+        }) => {
+            assert_eq!(retry_after, Some(Duration::from_secs(42)));
+            assert!(message.contains("too many orders"));
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+
+    // Case 2: HTTP 429 with HTTP-date Retry-After header.
+    let future = (time::OffsetDateTime::now_utc() + time::Duration::seconds(30))
+        .format(&time::format_description::well_known::Rfc2822)
+        .unwrap();
+    server
+        .order_extra_headers
+        .lock()
+        .unwrap()
+        .push_back(format!("Retry-After: {future}\r\n"));
+    server
+        .order_problem_responses
+        .lock()
+        .unwrap()
+        .push_back((429, "slow down".into()));
+    let err = client
+        .new_order(&key, &account_url, &["review.example.com".into()])
+        .await
+        .unwrap_err();
+    match err {
+        Error::Acme(AcmeError::RateLimited { retry_after, .. }) => {
+            let d = retry_after.expect("HTTP-date Retry-After should parse to Some(Duration)");
+            assert!(
+                d >= Duration::from_secs(20) && d <= Duration::from_secs(35),
+                "unexpected parsed HTTP-date duration: {d:?}"
+            );
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+
+    // Case 3: Non-429 status with ACME rateLimited problem type.
+    server.order_problem_responses.lock().unwrap().push_back((
+        503,
+        json!({"type":"urn:ietf:params:acme:error:rateLimited","detail":"busy"}).to_string(),
+    ));
+    let err = client
+        .new_order(&key, &account_url, &["review.example.com".into()])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Acme(AcmeError::RateLimited {
+            retry_after: None,
+            ..
+        })
+    ));
 }

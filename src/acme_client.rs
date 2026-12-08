@@ -473,6 +473,16 @@ impl std::fmt::Display for AcmeProblem {
 
 const ACCOUNT_DOES_NOT_EXIST: &str = "urn:ietf:params:acme:error:accountDoesNotExist";
 
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let date = OffsetDateTime::parse(value, &Rfc2822).ok()?;
+    let secs = (date - OffsetDateTime::now_utc()).whole_seconds().max(0) as u64;
+    Some(Duration::from_secs(secs))
+}
+
 fn http_response_error(
     status: reqwest::StatusCode,
     endpoint: &str,
@@ -560,6 +570,9 @@ pub struct OrderOptions {
     pub not_after: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// RFC 9773 §5 ARI certificate identifier that this order replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,6 +1074,7 @@ impl AcmeClient {
                 self.cache_nonce(&resp).await;
             }
             if !status.is_success() {
+                let retry_after = parse_retry_after(resp.headers());
                 // Peek at the body to see if it's a badNonce error.
                 let resp_bytes = read_body_limited(resp, MAX_ERROR_BODY_BYTES, "ACME error")
                     .await
@@ -1097,6 +1111,23 @@ impl AcmeClient {
                 }) {
                     return Ok(None);
                 }
+
+                let is_rate_limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || problem
+                        .as_ref()
+                        .is_some_and(|p| p.problem_type.ends_with("rateLimited"));
+                if is_rate_limited {
+                    let detail = problem.map_or_else(
+                        || String::from_utf8_lossy(&resp_bytes).into_owned(),
+                        |p| p.to_string(),
+                    );
+                    return Err(AcmeError::RateLimited {
+                        retry_after,
+                        message: format!("{}: {detail}", diagnostic_endpoint(url)),
+                    }
+                    .into());
+                }
+
                 return Err(http_response_error(
                     status,
                     url,
@@ -1994,17 +2025,7 @@ impl AcmeClient {
             return Ok(None);
         }
 
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|value| {
-                value.parse::<u64>().ok().or_else(|| {
-                    OffsetDateTime::parse(value, &Rfc2822).ok().map(|date| {
-                        (date - OffsetDateTime::now_utc()).whole_seconds().max(0) as u64
-                    })
-                })
-            });
+        let retry_after = parse_retry_after(resp.headers()).map(|d| d.as_secs());
         let body = read_body_limited(resp, MAX_JSON_BODY_BYTES, "ACME ARI")
             .await
             .map_err(|e| AcmeError::Certificate(e.to_string()))?;

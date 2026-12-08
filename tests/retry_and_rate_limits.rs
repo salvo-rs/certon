@@ -173,3 +173,58 @@ async fn zero_backoff_is_cooperative_and_retry_counts_remain_compatible() {
     assert!(matches!(result, Err(Error::Other(message)) if message == "last failure"));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test(start_paused = true)]
+async fn do_with_retry_respects_rate_limit_retry_after_and_caps_at_deadline() {
+    use certon::error::AcmeError;
+
+    let config = RetryConfig {
+        intervals: vec![Duration::from_millis(10)],
+        max_duration: Duration::from_secs(20),
+        max_retries: 0,
+    };
+    let start = tokio::time::Instant::now();
+    let calls = AtomicUsize::new(0);
+    let result = do_with_retry(&config, |_| {
+        let attempt = calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if attempt == 0 {
+                Err(Error::Acme(AcmeError::RateLimited {
+                    retry_after: Some(Duration::from_secs(5)),
+                    message: "slow down".into(),
+                }))
+            } else {
+                Ok(())
+            }
+        }
+    })
+    .await;
+    assert!(result.is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        start.elapsed() >= Duration::from_secs(5),
+        "expected retry sleep >= 5s, got {:?}",
+        start.elapsed()
+    );
+
+    // When Retry-After exceeds max_duration, it must cap at the remaining deadline.
+    let bounded = RetryConfig {
+        intervals: vec![Duration::from_millis(10)],
+        max_duration: Duration::from_secs(2),
+        max_retries: 0,
+    };
+    let bounded_start = tokio::time::Instant::now();
+    let bounded_result = do_with_retry(&bounded, |_| async {
+        Err(Error::Acme(AcmeError::RateLimited {
+            retry_after: Some(Duration::from_secs(60)),
+            message: "slow down".into(),
+        }))
+    })
+    .await;
+    assert!(matches!(bounded_result, Err(Error::Timeout(_))));
+    assert!(
+        bounded_start.elapsed() <= Duration::from_secs(3),
+        "expected retry sleep capped near 2s, got {:?}",
+        bounded_start.elapsed()
+    );
+}

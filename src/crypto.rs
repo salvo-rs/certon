@@ -832,11 +832,23 @@ pub fn generate_csr(key: &PrivateKey, domains: &[String], must_staple: bool) -> 
     let key_pair = key.to_rcgen_key_pair()?;
 
     let mut params = CertificateParams::default();
+    // CertificateParams::default() populates CN="rcgen self signed cert";
+    // clear it so non-DNS or >64-byte subjects do not emit a CommonName.
+    params.distinguished_name = rcgen::DistinguishedName::new();
 
-    // Set the Common Name to the first domain.
-    params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, domains[0].clone());
+    // Set the Common Name to the first domain only when it is a DNS name
+    // within the 64-character X.509 CN limit (RFC 8738 §3 & CA/B Forum BR §7.1.4.2.2).
+    let first = &domains[0];
+    if first.parse::<IpAddr>().is_err()
+        && !first.starts_with("mailto:")
+        && !first.starts_with("http:")
+        && !first.starts_with("https:")
+        && first.len() <= 64
+    {
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, first.clone());
+    }
 
     // Partition domains into DNS names, IP addresses, email addresses, and URIs.
     for domain in domains {
@@ -1048,6 +1060,64 @@ mod tests {
         let domains = vec!["example.com".to_string()];
         let csr_der = generate_csr(&key, &domains, true).unwrap();
         assert!(!csr_der.is_empty());
+    }
+
+    fn csr_common_name(csr_der: &[u8]) -> Option<String> {
+        use x509_parser::prelude::*;
+        let (_, csr) = X509CertificationRequest::from_der(csr_der).unwrap();
+        csr.certification_request_info
+            .subject
+            .iter_common_name()
+            .next()
+            .and_then(|cn| cn.as_str().ok())
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn test_csr_ip_omits_common_name() {
+        let key = generate_private_key(KeyType::EcdsaP256).unwrap();
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            let csr_der = generate_csr(&key, &[ip.to_string()], false).unwrap();
+            assert_eq!(
+                csr_common_name(&csr_der),
+                None,
+                "IP CSR for {ip} must not include a CommonName"
+            );
+        }
+    }
+
+    #[test]
+    fn test_csr_long_domain_omits_common_name() {
+        let key = generate_private_key(KeyType::EcdsaP256).unwrap();
+        let long_domain = format!("{}.example.com", "a".repeat(60));
+        assert!(long_domain.len() > 64);
+        let csr_der = generate_csr(&key, &[long_domain], false).unwrap();
+        assert_eq!(
+            csr_common_name(&csr_der),
+            None,
+            ">64-byte domain CSR must not include a CommonName"
+        );
+
+        let exact_64 = format!("{}.example.com", "a".repeat(52));
+        assert_eq!(exact_64.len(), 64);
+        let csr_der_64 = generate_csr(&key, std::slice::from_ref(&exact_64), false).unwrap();
+        assert_eq!(
+            csr_common_name(&csr_der_64).as_deref(),
+            Some(exact_64.as_str())
+        );
+    }
+
+    #[test]
+    fn test_csr_uri_and_email_omit_common_name() {
+        let key = generate_private_key(KeyType::EcdsaP256).unwrap();
+        for subject in ["mailto:user@example.com", "https://example.com"] {
+            let csr_der = generate_csr(&key, &[subject.to_string()], false).unwrap();
+            assert_eq!(
+                csr_common_name(&csr_der),
+                None,
+                "non-DNS SAN {subject} must not include a CommonName"
+            );
+        }
     }
 
     #[test]
