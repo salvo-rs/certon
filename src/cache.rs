@@ -34,7 +34,9 @@
 //! // let cert = cache.get_by_name("example.com").await;
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -246,20 +248,26 @@ struct CacheState {
     capacity: usize,
     certificates: HashMap<String, CachedCertificate>,
     index: HashMap<String, Vec<String>>,
+    /// Wildcard certificates indexed by suffix (e.g. `"example.com"` for `"*.example.com"`).
+    wildcard_index: HashMap<String, Vec<String>>,
     /// Live chain hashes grouped by leaf, independent of SAN or managed state.
     /// Lifetime quarantine below outlives membership in this reverse index.
     chains_by_leaf: HashMap<String, HashSet<String>>,
     revoked_leaf_hashes: HashSet<String>,
     /// Dense managed-only sampling pool; each entry stores its back-reference.
     managed_hashes: Vec<String>,
+    /// Clock / Second-Chance hand into `managed_hashes`.
+    clock_hand: usize,
     /// One indexed effective deadline per scheduled certificate.
     ocsp_deadlines: BTreeMap<OffsetDateTime, HashSet<String>>,
     ocsp_revision: u64,
 }
 
 struct CachedCertificate {
+    hash_arc: Arc<str>,
     leaf_hash: Option<String>,
     certificate: Arc<Certificate>,
+    ari: Option<crate::RenewalInfo>,
     key: Option<Arc<CertifiedKey>>,
     unstapled_key: Option<Arc<CertifiedKey>>,
     ocsp_validity: Option<OcspValidity>,
@@ -269,6 +277,7 @@ struct CachedCertificate {
     must_staple: bool,
     managed_index: Option<usize>,
     ari_unpersisted: Option<Option<String>>,
+    referenced: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -352,6 +361,12 @@ impl PreparedKey {
 }
 
 impl CachedCertificate {
+    fn to_certificate(&self) -> Certificate {
+        let mut cert = self.certificate.as_ref().clone();
+        cert.ari = self.ari.clone();
+        cert
+    }
+
     fn serving_key(&self, now: OffsetDateTime) -> Option<&Arc<CertifiedKey>> {
         if self.certificate.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked) {
             return None;
@@ -426,8 +441,16 @@ impl From<&Certificate> for OcspUpdateState {
 /// A serving lookup contains no raw private-key copy.
 pub(crate) struct CachedKey {
     pub key: Arc<CertifiedKey>,
-    pub hash: String,
+    pub hash: Arc<str>,
     pub needs_ocsp: bool,
+}
+
+pub(crate) struct AriSnapshot {
+    pub hash: String,
+    pub issuer_key: String,
+    pub leaf_hash: String,
+    pub not_after: OffsetDateTime,
+    pub ari: Option<crate::RenewalInfo>,
 }
 
 /// Keep a true cache miss distinct from cached, client-incompatible keys.
@@ -592,14 +615,15 @@ impl CacheState {
                     .expect("managed sampling pool references a cached certificate")
                     .managed_index = Some(index);
             }
+            if self.managed_hashes.is_empty() {
+                self.clock_hand = 0;
+            }
         }
         for name in &entry.certificate.names {
             let lower = name.to_lowercase();
-            if let Some(hashes) = self.index.get_mut(&lower) {
-                hashes.retain(|h| h != hash);
-                if hashes.is_empty() {
-                    self.index.remove(&lower);
-                }
+            Self::remove_from_name_index(&mut self.index, &lower, hash);
+            if let Some(suffix) = Self::wildcard_suffix(&lower) {
+                Self::remove_from_name_index(&mut self.wildcard_index, suffix, hash);
             }
         }
         Some(CacheEvent::Removed {
@@ -608,24 +632,103 @@ impl CacheState {
         })
     }
 
-    fn matching(&self, name: &str) -> Vec<&CachedCertificate> {
-        let lower = name.to_lowercase();
+    fn wildcard_suffix(lower: &str) -> Option<&str> {
+        lower.strip_prefix("*.").filter(|suffix| !suffix.is_empty())
+    }
+
+    fn remove_from_name_index(index: &mut HashMap<String, Vec<String>>, key: &str, hash: &str) {
+        if let Some(hashes) = index.get_mut(key) {
+            hashes.retain(|h| h != hash);
+            if hashes.is_empty() {
+                index.remove(key);
+            }
+        }
+    }
+
+    fn insert_into_name_index(index: &mut HashMap<String, Vec<String>>, key: String, hash: &str) {
+        let hashes = index.entry(key).or_default();
+        if !hashes.iter().any(|existing| existing == hash) {
+            hashes.push(hash.to_owned());
+        }
+    }
+
+    fn matching_hash_slices<'a>(
+        &'a self,
+        lower: &str,
+    ) -> (Option<&'a [String]>, Option<&'a [String]>) {
+        let exact = self.index.get(lower).map(Vec::as_slice);
         let wildcard = if !lower.contains('*') && !lower.split('.').any(str::is_empty) {
             lower
                 .split_once('.')
                 .filter(|(label, rest)| !label.is_empty() && !rest.is_empty())
-                .map(|(_, suffix)| format!("*.{suffix}"))
+                .and_then(|(_, suffix)| self.wildcard_index.get(suffix).map(Vec::as_slice))
         } else {
             None
         };
-        let mut seen = HashSet::new();
-        std::iter::once(lower.as_str())
-            .chain(wildcard.as_deref())
-            .filter_map(|subject| self.index.get(subject))
-            .flatten()
-            .filter(|hash| seen.insert(hash.as_str()))
-            .filter_map(|hash| self.certificates.get(hash))
-            .collect()
+        (exact, wildcard)
+    }
+
+    fn for_each_matching_lower<'a>(
+        &'a self,
+        lower: &str,
+        mut visit: impl FnMut(&'a CachedCertificate) -> bool,
+    ) {
+        let (exact, wildcard) = self.matching_hash_slices(lower);
+        match (exact, wildcard) {
+            (None, None) => {}
+            (Some(hashes), None) | (None, Some(hashes)) => {
+                for hash in hashes {
+                    if let Some(entry) = self.certificates.get(hash)
+                        && !visit(entry)
+                    {
+                        return;
+                    }
+                }
+            }
+            (Some(exact_hashes), Some(wildcard_hashes)) => {
+                for hash in exact_hashes {
+                    if let Some(entry) = self.certificates.get(hash)
+                        && !visit(entry)
+                    {
+                        return;
+                    }
+                }
+                if exact_hashes.len() <= 8 {
+                    for hash in wildcard_hashes {
+                        if !exact_hashes.iter().any(|seen| seen == hash)
+                            && let Some(entry) = self.certificates.get(hash)
+                            && !visit(entry)
+                        {
+                            return;
+                        }
+                    }
+                } else {
+                    let seen: HashSet<&str> = exact_hashes.iter().map(String::as_str).collect();
+                    for hash in wildcard_hashes {
+                        if !seen.contains(hash.as_str())
+                            && let Some(entry) = self.certificates.get(hash)
+                            && !visit(entry)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn matching_lower(&self, lower: &str) -> Vec<&CachedCertificate> {
+        let mut results = Vec::new();
+        self.for_each_matching_lower(lower, |entry| {
+            results.push(entry);
+            true
+        });
+        results
+    }
+
+    fn matching(&self, name: &str) -> Vec<&CachedCertificate> {
+        let lower = ascii_lower(name);
+        self.matching_lower(&lower)
     }
 
     fn evict_managed(&mut self) -> Option<CacheEvent> {
@@ -638,15 +741,37 @@ impl CacheState {
                 .get(hash)
                 .and_then(|entry| entry.managed_index)
         });
-        let eligible = self.managed_hashes.len() - usize::from(protected.is_some());
+        let len = self.managed_hashes.len();
+        let eligible = len - usize::from(protected.is_some());
         if eligible == 0 {
             return None;
         }
-        let mut index = rand::rng().random_range(0..eligible);
-        if protected.is_some_and(|protected| index >= protected) {
-            index += 1;
+        // Clock / Second-Chance eviction over `managed_hashes`.
+        let mut chosen = None;
+        for _ in 0..(len * 2) {
+            self.clock_hand %= len;
+            let idx = self.clock_hand;
+            self.clock_hand = (idx + 1) % len;
+            if protected == Some(idx) {
+                continue;
+            }
+            if let Some(entry) = self.certificates.get(&self.managed_hashes[idx])
+                && entry.referenced.swap(false, Ordering::Relaxed)
+            {
+                continue;
+            }
+            chosen = Some(idx);
+            break;
         }
-        let hash = self.managed_hashes[index].clone();
+        let idx = chosen.unwrap_or_else(|| {
+            let fallback = self.clock_hand % len;
+            if protected == Some(fallback) {
+                (fallback + 1) % len
+            } else {
+                fallback
+            }
+        });
+        let hash = self.managed_hashes[idx].clone();
         self.remove(&hash)
     }
 
@@ -681,19 +806,22 @@ impl CacheState {
                 existing.managed_index = Some(self.managed_hashes.len());
                 self.managed_hashes.push(hash.clone());
                 for name in old_names {
-                    let name = name.to_lowercase();
-                    if let Some(hashes) = self.index.get_mut(&name) {
-                        hashes.retain(|candidate| candidate != &hash);
-                        if hashes.is_empty() {
-                            self.index.remove(&name);
-                        }
+                    let lower = name.to_lowercase();
+                    Self::remove_from_name_index(&mut self.index, &lower, &hash);
+                    if let Some(suffix) = Self::wildcard_suffix(&lower) {
+                        Self::remove_from_name_index(&mut self.wildcard_index, suffix, &hash);
                     }
                 }
                 for name in &current.names {
-                    let hashes = self.index.entry(name.to_lowercase()).or_default();
-                    if !hashes.contains(&hash) {
-                        hashes.push(hash.clone());
+                    let lower = name.to_lowercase();
+                    if let Some(suffix) = Self::wildcard_suffix(&lower) {
+                        Self::insert_into_name_index(
+                            &mut self.wildcard_index,
+                            suffix.to_owned(),
+                            &hash,
+                        );
                     }
+                    Self::insert_into_name_index(&mut self.index, lower, &hash);
                 }
             }
             for tag in &cert.tags {
@@ -740,10 +868,11 @@ impl CacheState {
             events.push(event);
         }
         for name in &cert.names {
-            self.index
-                .entry(name.to_lowercase())
-                .or_default()
-                .push(hash.clone());
+            let lower = name.to_lowercase();
+            if let Some(suffix) = Self::wildcard_suffix(&lower) {
+                Self::insert_into_name_index(&mut self.wildcard_index, suffix.to_owned(), &hash);
+            }
+            Self::insert_into_name_index(&mut self.index, lower, &hash);
         }
         events.push(CacheEvent::Added {
             names: cert.names.clone(),
@@ -776,11 +905,15 @@ impl CacheState {
                 .or_default()
                 .insert(hash.clone());
         }
+        let ari = cert.ari.clone();
+        let hash_arc = Arc::from(hash.as_str());
         self.certificates.insert(
             hash,
             CachedCertificate {
+                hash_arc,
                 leaf_hash,
                 certificate: Arc::new(cert),
+                ari,
                 key: key.key,
                 unstapled_key: key.unstapled,
                 ocsp_validity: key.validity,
@@ -789,6 +922,7 @@ impl CacheState {
                 must_staple: key.must_staple,
                 managed_index,
                 ari_unpersisted: None,
+                referenced: AtomicBool::new(false),
             },
         );
     }
@@ -932,17 +1066,15 @@ impl CertCache {
                     if fingerprint.is_none()
                         || current.ari_unpersisted.as_ref() == Some(&fingerprint)
                     {
-                        current.certificate.ari.clone()
+                        current.ari.clone()
                     } else {
                         current.ari_unpersisted = None;
-                        Arc::make_mut(&mut current.certificate).ari = info.clone();
+                        current.ari = info.clone();
                         changed = true;
                         info
                     }
                 }
-                (Some(current), None) if current.ari_unpersisted.is_some() => {
-                    current.certificate.ari.clone()
-                }
+                (Some(current), None) if current.ari_unpersisted.is_some() => current.ari.clone(),
                 (_, Some((_, info))) => info,
                 _ => None,
             }
@@ -971,6 +1103,60 @@ impl CertCache {
             .map(|entry| entry.certificate.clone())
     }
 
+    pub(crate) fn managed_certificate_with_ari(
+        &self,
+        hash: &str,
+    ) -> Option<(Arc<Certificate>, Option<crate::RenewalInfo>)> {
+        self.state
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .certificates
+            .get(hash)
+            .filter(|entry| entry.certificate.managed)
+            .map(|entry| (entry.certificate.clone(), entry.ari.clone()))
+    }
+
+    pub(crate) fn ari_snapshot(&self) -> Vec<AriSnapshot> {
+        let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        state
+            .managed_hashes
+            .iter()
+            .filter_map(|hash| state.certificates.get(hash))
+            .filter_map(|entry| {
+                let leaf_hash = entry
+                    .leaf_hash
+                    .clone()
+                    .or_else(|| crate::storage::certificate_leaf_hash(&entry.certificate))?;
+                Some(AriSnapshot {
+                    hash: entry.certificate.hash.clone(),
+                    issuer_key: entry.certificate.issuer_key.clone(),
+                    leaf_hash,
+                    not_after: entry.certificate.not_after,
+                    ari: entry.ari.clone(),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn ari_entry(&self, hash: &str) -> Option<AriSnapshot> {
+        let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        let entry = state
+            .certificates
+            .get(hash)
+            .filter(|entry| entry.certificate.managed)?;
+        let leaf_hash = entry
+            .leaf_hash
+            .clone()
+            .or_else(|| crate::storage::certificate_leaf_hash(&entry.certificate))?;
+        Some(AriSnapshot {
+            hash: entry.certificate.hash.clone(),
+            issuer_key: entry.certificate.issuer_key.clone(),
+            leaf_hash,
+            not_after: entry.certificate.not_after,
+            ari: entry.ari.clone(),
+        })
+    }
+
     pub(crate) fn has_managed_leaf(&self, issuer: &str, leaf: &str) -> bool {
         let state = self.state.read().unwrap_or_else(|error| error.into_inner());
         state.chains_by_leaf.get(leaf).is_some_and(|hashes| {
@@ -983,13 +1169,21 @@ impl CertCache {
     }
 
     /// Renewal retry identities reuse hashes prepared during publication.
-    pub(crate) fn renewal_snapshot(&self) -> Vec<(Arc<Certificate>, Option<String>)> {
+    pub(crate) fn renewal_snapshot(
+        &self,
+    ) -> Vec<(Arc<Certificate>, Option<String>, Option<crate::RenewalInfo>)> {
         let state = self.state.read().unwrap_or_else(|error| error.into_inner());
         state
             .managed_hashes
             .iter()
             .filter_map(|hash| state.certificates.get(hash))
-            .map(|entry| (entry.certificate.clone(), entry.leaf_hash.clone()))
+            .map(|entry| {
+                (
+                    entry.certificate.clone(),
+                    entry.leaf_hash.clone(),
+                    entry.ari.clone(),
+                )
+            })
             .collect()
     }
 
@@ -1026,14 +1220,13 @@ impl CertCache {
                     && !entry.certificate.expired()
                 {
                     let old = entry
-                        .certificate
                         .ari
                         .as_ref()
                         .and_then(|info| crate::ari::selected_time(&entry.certificate, info));
                     let new = info
                         .as_ref()
                         .and_then(|info| crate::ari::selected_time(&entry.certificate, info));
-                    Arc::make_mut(&mut entry.certificate).ari = info.clone();
+                    entry.ari = info.clone();
                     entry.ari_unpersisted = unpersisted.clone();
                     if old != new {
                         scheduled.get_or_insert_with(|| hash.clone());
@@ -1388,7 +1581,7 @@ impl CertCache {
                         .as_ref()
                         .is_some_and(|original| !Arc::ptr_eq(original, &current.certificate)))
             {
-                cert.ari = current.certificate.ari.clone();
+                cert.ari = current.ari.clone();
             }
             if leaf_hash
                 .as_ref()
@@ -1755,7 +1948,7 @@ impl CertCache {
             .matching(name)
             .into_iter()
             .min_by(|a, b| compare_certificates(&a.certificate, &b.certificate, now))
-            .map(|entry| entry.certificate.as_ref().clone())
+            .map(|entry| entry.to_certificate())
     }
 
     /// Synchronous hot path for rustls, independent of any async runtime.
@@ -1832,21 +2025,25 @@ impl CertCache {
         &self,
         name: &str,
         accepts: impl Fn(&CertifiedKey) -> bool,
-    ) -> Option<String> {
+    ) -> Option<Arc<str>> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let now = OffsetDateTime::now_utc();
-        state
-            .matching(name)
-            .into_iter()
-            .find(|entry| {
-                entry.must_staple
-                    && entry.certificate.ocsp_status != Some(crate::ocsp::OcspStatus::Revoked)
-                    && entry.certificate.not_before <= now
-                    && now < entry.certificate.not_after
-                    && entry.needs_ocsp(now)
-                    && entry.key.as_ref().is_some_and(|key| accepts(key))
-            })
-            .map(|entry| entry.certificate.hash.clone())
+        let lower = ascii_lower(name);
+        let mut found = None;
+        state.for_each_matching_lower(&lower, |entry| {
+            if entry.must_staple
+                && entry.certificate.ocsp_status != Some(crate::ocsp::OcspStatus::Revoked)
+                && entry.certificate.not_before <= now
+                && now < entry.certificate.not_after
+                && entry.needs_ocsp(now)
+                && entry.key.as_ref().is_some_and(|key| accepts(key))
+            {
+                found = Some(Arc::clone(&entry.hash_arc));
+                return false;
+            }
+            true
+        });
+        found
     }
 
     /// Filter time-invalid and client-incompatible keys before preferences.
@@ -1857,20 +2054,37 @@ impl CertCache {
     ) -> CachedKeyLookup {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let now = OffsetDateTime::now_utc();
-        let candidates = state.matching(name);
-        let matched = !candidates.is_empty();
-        let selected = candidates
-            .into_iter()
-            .filter(|e| e.certificate.not_before <= now && now < e.certificate.not_after)
-            .filter(|e| e.serving_key(now).is_some_and(|key| accepts(key)))
-            .min_by(|a, b| compare_certificates(&a.certificate, &b.certificate, now))
-            .and_then(|entry| {
-                Some(CachedKey {
-                    key: Arc::clone(entry.serving_key(now)?),
-                    hash: entry.certificate.hash.clone(),
-                    needs_ocsp: entry.needs_ocsp(now),
-                })
-            });
+        let lower = ascii_lower(name);
+        let mut matched = false;
+        let mut best: Option<(&CachedCertificate, &Arc<CertifiedKey>)> = None;
+        state.for_each_matching_lower(&lower, |entry| {
+            matched = true;
+            if entry.certificate.not_before <= now
+                && now < entry.certificate.not_after
+                && let Some(serving) = entry.serving_key(now)
+                && accepts(serving)
+            {
+                let replace = match best {
+                    None => true,
+                    Some((current_best, _)) => {
+                        compare_certificates(&entry.certificate, &current_best.certificate, now)
+                            == std::cmp::Ordering::Less
+                    }
+                };
+                if replace {
+                    best = Some((entry, serving));
+                }
+            }
+            true
+        });
+        let selected = best.map(|(entry, serving)| {
+            entry.referenced.store(true, Ordering::Relaxed);
+            CachedKey {
+                key: Arc::clone(serving),
+                hash: Arc::clone(&entry.hash_arc),
+                needs_ocsp: entry.needs_ocsp(now),
+            }
+        });
         CachedKeyLookup { matched, selected }
     }
 
@@ -1882,7 +2096,8 @@ impl CertCache {
         accepts: impl Fn(&CertifiedKey) -> bool,
     ) -> (bool, Vec<CachedKeyCandidate>) {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let matches = state.matching(name);
+        let lower = ascii_lower(name);
+        let matches = state.matching_lower(&lower);
         let matched = !matches.is_empty();
         let now = OffsetDateTime::now_utc();
         let mut candidates: Vec<_> = matches
@@ -1892,11 +2107,12 @@ impl CertCache {
             })
             .filter(|entry| entry.serving_key(now).is_some_and(|key| accepts(key)))
             .filter_map(|entry| {
+                entry.referenced.store(true, Ordering::Relaxed);
                 Some(CachedKeyCandidate {
                     certificate: Arc::clone(&entry.certificate),
                     key: CachedKey {
                         key: Arc::clone(entry.serving_key(now)?),
-                        hash: entry.certificate.hash.clone(),
+                        hash: Arc::clone(&entry.hash_arc),
                         needs_ocsp: entry.needs_ocsp(now),
                     },
                 })
@@ -1914,7 +2130,7 @@ impl CertCache {
             .unwrap_or_else(|e| e.into_inner())
             .certificates
             .get(hash)
-            .map(|e| e.certificate.as_ref().clone())
+            .map(CachedCertificate::to_certificate)
     }
 
     /// All exact and valid single leftmost-label wildcard matches.
@@ -1924,7 +2140,7 @@ impl CertCache {
             .unwrap_or_else(|e| e.into_inner())
             .matching(name)
             .into_iter()
-            .map(|e| e.certificate.as_ref().clone())
+            .map(|e| e.to_certificate())
             .collect()
     }
 
@@ -1944,7 +2160,7 @@ impl CertCache {
             .unwrap_or_else(|e| e.into_inner())
             .certificates
             .values()
-            .map(|e| e.certificate.as_ref().clone())
+            .map(CachedCertificate::to_certificate)
             .collect()
     }
 
@@ -1956,7 +2172,7 @@ impl CertCache {
             .certificates
             .values()
             .filter(|e| e.certificate.managed)
-            .map(|e| e.certificate.as_ref().clone())
+            .map(CachedCertificate::to_certificate)
             .collect()
     }
 
@@ -2109,6 +2325,18 @@ impl CertCache {
         self.notify_ocsp_schedule();
         dispatch_events(&options, events);
         Ok(())
+    }
+}
+
+fn ascii_lower(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+            Cow::Borrowed(s)
+        } else {
+            Cow::Owned(s.to_ascii_lowercase())
+        }
+    } else {
+        Cow::Owned(s.to_lowercase())
     }
 }
 
@@ -2331,9 +2559,9 @@ pub(crate) mod tests {
             let (matched, candidates) = cache.selection_candidates("ocsp.example.com", |_| true);
             assert!(matched);
             if sibling {
-                assert_eq!(lookup.selected.unwrap().hash, normal.hash);
+                assert_eq!(lookup.selected.unwrap().hash.as_ref(), normal.hash);
                 assert_eq!(candidates.len(), 1);
-                assert_eq!(candidates[0].key.hash, normal.hash);
+                assert_eq!(candidates[0].key.hash.as_ref(), normal.hash);
                 assert_eq!(
                     signed_cache_handshake(cache, normal.cert_chain[1].clone())
                         .await
@@ -3277,10 +3505,13 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 cache.add(valid.clone()).await;
-                assert_eq!(cache.resolve("a.example.com").unwrap().hash, valid.hash);
+                assert_eq!(
+                    cache.resolve("a.example.com").unwrap().hash.as_ref(),
+                    valid.hash
+                );
                 let (_, candidates) = cache.selection_candidates("a.example.com", |_| true);
                 assert_eq!(candidates.len(), 1);
-                assert_eq!(candidates[0].key.hash, valid.hash);
+                assert_eq!(candidates[0].key.hash.as_ref(), valid.hash);
                 assert!(cache.get_by_hash(&invalid.hash).await.is_some());
             }
         }
@@ -4471,5 +4702,77 @@ pub(crate) mod tests {
             }
             report(size, "maintenance_snapshot_4", samples);
         }
+    }
+
+    #[tokio::test]
+    async fn wildcard_suffix_index_lookup_and_cleanup() {
+        let cache = CertCache::new(CacheOptions::default());
+        let wild_root = make_cert(&["*.example.com"], "wild-root", true);
+        let wild_sub = make_cert(&["*.sub.example.com"], "wild-sub", true);
+        cache.add(wild_root).await;
+        cache.add(wild_sub).await;
+
+        assert_eq!(
+            cache.get_by_name("foo.example.com").await.unwrap().hash,
+            "wild-root"
+        );
+        assert_eq!(
+            cache.get_by_name("FOO.EXAMPLE.COM").await.unwrap().hash,
+            "wild-root"
+        );
+        assert_eq!(
+            cache.get_by_name("bar.sub.example.com").await.unwrap().hash,
+            "wild-sub"
+        );
+        assert!(cache.get_by_name("a.b.example.com").await.is_none());
+        assert!(cache.get_by_name("example.com").await.is_none());
+
+        cache.remove("wild-root").await;
+        assert!(cache.get_by_name("foo.example.com").await.is_none());
+        assert!(
+            !cache
+                .state
+                .read()
+                .unwrap()
+                .wildcard_index
+                .contains_key("example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn clock_eviction_preserves_referenced_entries() {
+        let cache = CertCache::new(CacheOptions {
+            capacity: 2,
+            ..Default::default()
+        });
+        fn make_valid_managed_cert(domain: &str) -> Certificate {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec![domain.to_owned()]).unwrap();
+            let now = OffsetDateTime::now_utc();
+            params.not_before = rcgen::date_time_ymd(now.year() - 1, 1, 1);
+            params.not_after = rcgen::date_time_ymd(now.year() + 2, 1, 1);
+            let leaf = params.self_signed(&key).unwrap();
+            let mut cert =
+                Certificate::from_pem(leaf.pem().as_bytes(), key.serialize_pem().as_bytes())
+                    .unwrap();
+            cert.managed = true;
+            cert
+        }
+        let cert_a = make_valid_managed_cert("a.example.com");
+        let cert_b = make_valid_managed_cert("b.example.com");
+        let cert_c = make_valid_managed_cert("c.example.com");
+
+        cache.add(cert_a).await;
+        cache.add(cert_b).await;
+
+        // Reference `a.example.com` on the handshake hot path so Clock gives it
+        // a second chance and evicts unreferenced `b.example.com`.
+        assert!(cache.resolve("a.example.com").is_some());
+
+        cache.add(cert_c).await;
+        assert_eq!(cache.count().await, 2);
+        assert!(cache.get_by_name("a.example.com").await.is_some());
+        assert!(cache.get_by_name("b.example.com").await.is_none());
+        assert!(cache.get_by_name("c.example.com").await.is_some());
     }
 }

@@ -2600,7 +2600,7 @@ mod tests {
                         "queued={queued} due={due} status={status:?} warm={warm}"
                     );
                     let current = fixture.manager.cache.resolve(DOMAIN).unwrap();
-                    assert_ne!(current.hash, fixture.old.hash);
+                    assert_ne!(current.hash.as_ref(), fixture.old.hash);
                     assert!(current.key.ocsp.is_some());
                     assert_eq!(
                         fixture.handshake().await.unwrap(),
@@ -2624,7 +2624,7 @@ mod tests {
                 fixture.manage(queued).await.unwrap();
                 assert_eq!(fixture.issuer.calls.load(Ordering::SeqCst), 1);
                 let current = fixture.manager.cache.resolve(DOMAIN).unwrap();
-                assert_ne!(current.hash, fixture.old.hash);
+                assert_ne!(current.hash.as_ref(), fixture.old.hash);
                 assert_eq!(
                     fixture.handshake().await.unwrap(),
                     current.key.cert[0].as_ref()

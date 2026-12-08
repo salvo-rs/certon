@@ -190,7 +190,6 @@ async fn serve_redirect(listener: TcpListener, handler: HttpsRedirectHandler) {
     let handler = Arc::new(handler);
     loop {
         tokio::select! {
-            biased;
             result = connections.join_next(), if !connections.is_empty() => {
                 if let Some(Err(e)) = result { debug!(error = %e, "redirect connection task ended"); }
             }
@@ -243,12 +242,17 @@ async fn redirect_exchange<S: AsyncRead + AsyncWrite + Unpin>(
 ) {
     let mut request = Vec::with_capacity(handler.limits.max_header_bytes.min(4096));
     let mut chunk = [0; 1024];
+    let mut search_from = 0usize;
     let header_end = loop {
         // A read may also contain body bytes. Find the header terminator before
         // checking the cap, and never parse or count that body as header text.
-        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-            break end + 4;
+        if let Some(rel_end) = request[search_from..]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+        {
+            break search_from + rel_end + 4;
         }
+        search_from = request.len().saturating_sub(3);
         let remaining = handler.limits.max_header_bytes - request.len();
         if remaining == 0 {
             let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;

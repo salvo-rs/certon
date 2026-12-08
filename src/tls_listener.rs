@@ -98,7 +98,6 @@ impl BoundTlsListener {
         let mut handshakes = self.handshakes.lock().await;
         loop {
             tokio::select! {
-                biased;
                 completed = handshakes.join_next(), if !handshakes.is_empty() => {
                     match completed {
                         Some(Ok(Ok(connection))) => return Ok(connection),
@@ -108,7 +107,15 @@ impl BoundTlsListener {
                     }
                 }
                 incoming = self.listener.accept(), if handshakes.len() < self.limits.max_handshakes => {
-                    let (stream, address) = incoming?;
+                    let (stream, address) = match incoming {
+                        Ok(accepted) => accepted,
+                        Err(error) if is_transient_accept_error(&error) => {
+                            tracing::debug!(%error, "transient TCP accept error; backing off");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let acceptor = self.acceptor.clone();
                     let deadline = tokio::time::Instant::now() + self.limits.handshake_timeout;
                     handshakes.spawn(async move {
@@ -127,4 +134,13 @@ impl BoundTlsListener {
     pub fn into_parts(self) -> (TcpListener, TlsAcceptor) {
         (self.listener, self.acceptor)
     }
+}
+
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+    )
 }
