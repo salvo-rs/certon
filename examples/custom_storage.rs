@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use certon::{CertManager, CertResolver, KeyInfo, Result, Storage};
+use certon::{CertManager, CertResolver, KeyInfo, LockToken, Result, Storage};
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
@@ -121,7 +121,7 @@ impl Storage for MemoryStorage {
         }
     }
 
-    async fn lock(&self, name: &str) -> Result<()> {
+    async fn lock(&self, name: &str) -> Result<LockToken> {
         // Simple spin lock. In production, use a proper distributed lock
         // (e.g. Redis SETNX, PostgreSQL advisory locks, DynamoDB conditional
         // writes, etc.).
@@ -130,14 +130,14 @@ impl Storage for MemoryStorage {
                 let mut locks = self.locks.write().await;
                 if !locks.contains_key(name) {
                     locks.insert(name.to_string(), true);
-                    return Ok(());
+                    return Ok(LockToken::new());
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 
-    async fn unlock(&self, name: &str) -> Result<()> {
+    async fn unlock(&self, name: &str, _token: &LockToken) -> Result<()> {
         let mut locks = self.locks.write().await;
         locks.remove(name);
         Ok(())

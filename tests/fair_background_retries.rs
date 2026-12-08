@@ -211,7 +211,7 @@ impl Storage for ObservedStorage {
     async fn stat(&self, key: &str) -> Result<certon::storage::KeyInfo> {
         self.files.stat(key).await
     }
-    async fn lock(&self, key: &str) -> Result<()> {
+    async fn lock(&self, key: &str) -> Result<certon::LockToken> {
         if key == "issue_cert_a.example.com"
             && self
                 .a_domain_requests
@@ -226,8 +226,8 @@ impl Storage for ObservedStorage {
         }
         self.files.lock(key).await
     }
-    async fn unlock(&self, key: &str) -> Result<()> {
-        self.files.unlock(key).await
+    async fn unlock(&self, key: &str, token: &certon::LockToken) -> Result<()> {
+        self.files.unlock(key, token).await
     }
 }
 

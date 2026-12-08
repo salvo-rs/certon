@@ -314,11 +314,11 @@ impl Storage for ReceiptStorage {
     async fn stat(&self, key: &str) -> certon::Result<certon::KeyInfo> {
         self.files.stat(key).await
     }
-    async fn lock(&self, key: &str) -> certon::Result<()> {
+    async fn lock(&self, key: &str) -> certon::Result<certon::LockToken> {
         self.files.lock(key).await
     }
-    async fn unlock(&self, key: &str) -> certon::Result<()> {
-        self.files.unlock(key).await
+    async fn unlock(&self, key: &str, token: &certon::LockToken) -> certon::Result<()> {
+        self.files.unlock(key, token).await
     }
 }
 

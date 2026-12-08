@@ -60,11 +60,11 @@ impl Storage for MarkerStorage {
     async fn stat(&self, key: &str) -> Result<certon::KeyInfo> {
         self.files.stat(key).await
     }
-    async fn lock(&self, key: &str) -> Result<()> {
+    async fn lock(&self, key: &str) -> Result<certon::LockToken> {
         self.files.lock(key).await
     }
-    async fn unlock(&self, key: &str) -> Result<()> {
-        self.files.unlock(key).await
+    async fn unlock(&self, key: &str, token: &certon::LockToken) -> Result<()> {
+        self.files.unlock(key, token).await
     }
 }
 

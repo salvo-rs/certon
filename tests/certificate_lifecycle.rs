@@ -569,11 +569,11 @@ impl Storage for IssuanceFaultStorage {
     async fn stat(&self, key: &str) -> Result<certon::storage::KeyInfo> {
         self.inner.stat(key).await
     }
-    async fn lock(&self, name: &str) -> Result<()> {
+    async fn lock(&self, name: &str) -> Result<certon::LockToken> {
         self.inner.lock(name).await
     }
-    async fn unlock(&self, name: &str) -> Result<()> {
-        self.inner.unlock(name).await
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> Result<()> {
+        self.inner.unlock(name, token).await
     }
 }
 

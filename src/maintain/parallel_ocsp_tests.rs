@@ -340,10 +340,10 @@ impl Storage for GatedReads {
     async fn stat(&self, _: &str) -> Result<crate::storage::KeyInfo> {
         unreachable!()
     }
-    async fn lock(&self, _: &str) -> Result<()> {
-        Ok(())
+    async fn lock(&self, _: &str) -> Result<crate::LockToken> {
+        Ok(crate::LockToken::new())
     }
-    async fn unlock(&self, _: &str) -> Result<()> {
+    async fn unlock(&self, _: &str, _: &crate::LockToken) -> Result<()> {
         Ok(())
     }
 }
@@ -507,7 +507,7 @@ async fn queued_force_renewals_skip_removed_or_retagged_certificates() {
         observed.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     });
-    run_forced_renewals(&cache, renew.as_ref(), None, receiver).await;
+    run_forced_renewals(&cache, renew.as_ref(), None, None, receiver).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -630,10 +630,9 @@ async fn cancelling_force_workers_drops_callbacks_before_releasing_deduplication
             drops: observed_drops.clone(),
         })
     });
-    let worker =
-        tokio::spawn(
-            async move { run_forced_renewals(&cache, renew.as_ref(), None, receiver).await },
-        );
+    let worker = tokio::spawn(async move {
+        run_forced_renewals(&cache, renew.as_ref(), None, None, receiver).await
+    });
     wait_for(|| active.load(Ordering::SeqCst) == FORCED_RENEWAL_CONCURRENCY).await;
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
@@ -863,4 +862,49 @@ async fn a_shared_revoked_replacement_keeps_its_retry_deadline_after_one_failed_
         assert!(deadline > OffsetDateTime::now_utc());
         assert!(deadline <= OffsetDateTime::now_utc() + TimeDuration::seconds(30));
     }
+}
+
+#[tokio::test]
+async fn forced_renewal_backoff_suppresses_repeated_failures() {
+    let cache = Arc::new(CertCache::new(CacheOptions::default()));
+    let backoff = Arc::new(RenewalBackoff::default());
+    let (queue, receiver) = ForcedRenewals::new();
+    let (mut cert, _) = certificate("revoked-backoff.example.com", false);
+    cert.ocsp_status = Some(ocsp::OcspStatus::Revoked);
+    cache.add(cert.clone()).await;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed_calls = calls.clone();
+    let renew: Arc<ReasonedRenewFn> = Arc::new(move |_domain, reason| {
+        assert_eq!(reason, RenewalReason::Revoked);
+        observed_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(crate::Error::Config("permanent acme error".into())) })
+    });
+
+    let worker = tokio::spawn({
+        let cache = cache.clone();
+        let backoff = backoff.clone();
+        let renew = renew.clone();
+        async move {
+            run_forced_renewals(
+                &cache,
+                renew.as_ref(),
+                None,
+                Some((&cache, &backoff)),
+                receiver,
+            )
+            .await;
+        }
+    });
+
+    queue.try_submit(&cert, cert.names[0].clone());
+    wait_for(|| calls.load(Ordering::SeqCst) == 1).await;
+    // Wait briefly so RenewalAttempt::drop records the failure in backoff.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // A second submission for the same revoked leaf must be suppressed by backoff.
+    queue.try_submit(&cert, cert.names[0].clone());
+    drop(queue);
+    worker.await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

@@ -109,8 +109,11 @@ async fn cancelled_writer(
     })
     .await
     .unwrap();
-    // Awaiting unlock can complete with a write lease still outstanding.
-    first.unlock(LOCK).await.unwrap();
+    // Awaiting unlock with a stale token is a no-op; the write lease may still be outstanding.
+    first
+        .unlock(LOCK, &crate::storage::LockToken::new())
+        .await
+        .unwrap();
     (release, a)
 }
 

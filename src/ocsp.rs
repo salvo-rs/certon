@@ -1958,10 +1958,10 @@ pub(crate) mod tests {
             async fn stat(&self, _: &str) -> Result<storage::KeyInfo> {
                 unreachable!()
             }
-            async fn lock(&self, _: &str) -> Result<()> {
+            async fn lock(&self, _: &str) -> Result<crate::LockToken> {
                 unreachable!()
             }
-            async fn unlock(&self, _: &str) -> Result<()> {
+            async fn unlock(&self, _: &str, _: &crate::LockToken) -> Result<()> {
                 unreachable!()
             }
         }
