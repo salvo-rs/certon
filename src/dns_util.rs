@@ -102,6 +102,7 @@ pub fn from_fqdn(fqdn: &str) -> String {
 /// ```
 pub fn challenge_record_name(domain: &str) -> String {
     let clean = from_fqdn(domain);
+    let clean = clean.strip_prefix("*.").unwrap_or(&clean);
     to_fqdn(&format!("{ACME_CHALLENGE_PREFIX}{clean}"))
 }
 
@@ -582,46 +583,120 @@ pub(crate) async fn find_zone_by_fqdn_with_resolvers(
     {
         return Ok(cached);
     }
+    const MAX_CNAME_HOPS: usize = 8;
+
     let resolver = propagation_resolver(resolvers)?;
     let discovery = async {
-        for i in 0..labels.len() - 1 {
-            // A trailing dot disables search-domain expansion. A CNAME's SOA
-            // belongs to its target, not necessarily to the provider's zone.
-            let candidate = to_fqdn(&labels[i..].join("."));
-            match resolver.soa_lookup(candidate.as_str()).await {
-                Ok(answer) => {
-                    if answer.answers().iter().any(|record| {
-                        matches!(record.data, hickory_resolver::proto::rr::RData::SOA(_))
-                            && record.name.to_ascii().eq_ignore_ascii_case(&candidate)
-                    }) {
-                        return Ok(Some(candidate));
+        let mut current = domain.clone();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(current.to_ascii_lowercase());
+        let mut hops = 0usize;
+
+        'walk: loop {
+            let labels: Vec<&str> = current.split('.').collect();
+            if labels.len() < 2 {
+                return Ok(None);
+            }
+            for i in 0..labels.len() - 1 {
+                // A trailing dot disables search-domain expansion. A CNAME's SOA
+                // belongs to its target, not necessarily to the provider's zone.
+                let candidate = to_fqdn(&labels[i..].join("."));
+                match resolver.soa_lookup(candidate.as_str()).await {
+                    Ok(answer) => {
+                        if answer.answers().iter().any(|record| {
+                            matches!(record.data, hickory_resolver::proto::rr::RData::SOA(_))
+                                && record.name.to_ascii().eq_ignore_ascii_case(&candidate)
+                        }) {
+                            return Ok(Some(candidate));
+                        }
+                        if i == 0
+                            && let Some(target) = answer.answers().iter().find_map(|record| {
+                                if record.name.to_ascii().eq_ignore_ascii_case(&candidate)
+                                    && let hickory_resolver::proto::rr::RData::CNAME(cname) =
+                                        &record.data
+                                {
+                                    Some(cname.0.to_ascii())
+                                } else {
+                                    None
+                                }
+                            })
+                        {
+                            hops += 1;
+                            if hops > MAX_CNAME_HOPS {
+                                return Err(Error::Other(format!(
+                                    "DNS CNAME delegation for {absolute} exceeded {MAX_CNAME_HOPS} hops"
+                                )));
+                            }
+                            let next = from_fqdn(&target).to_ascii_lowercase();
+                            if !visited.insert(next.clone()) {
+                                return Err(Error::Other(format!(
+                                    "DNS CNAME delegation cycle detected for {absolute} at {target}"
+                                )));
+                            }
+                            current = next;
+                            continue 'walk;
+                        }
+                        if answer.answers().iter().any(|record| {
+                            matches!(
+                                record.data,
+                                hickory_resolver::proto::rr::RData::SOA(_)
+                                    | hickory_resolver::proto::rr::RData::CNAME(_)
+                            )
+                        }) {
+                            return Err(Error::Other(format!(
+                                "SOA lookup for {candidate} returned an unrelated owner; configure the challenge override domain explicitly"
+                            )));
+                        }
                     }
-                    if answer.answers().iter().any(|record| {
-                        matches!(
-                            record.data,
-                            hickory_resolver::proto::rr::RData::SOA(_)
-                                | hickory_resolver::proto::rr::RData::CNAME(_)
-                        )
-                    }) {
+                    Err(error) if error.is_no_records_found() => {
+                        if i == 0
+                            && let Ok(cname_answer) = resolver
+                                .lookup(
+                                    candidate.as_str(),
+                                    hickory_resolver::proto::rr::RecordType::CNAME,
+                                )
+                                .await
+                            && let Some(target) = cname_answer.answers().iter().find_map(|record| {
+                                if record.name.to_ascii().eq_ignore_ascii_case(&candidate)
+                                    && let hickory_resolver::proto::rr::RData::CNAME(cname) =
+                                        &record.data
+                                {
+                                    Some(cname.0.to_ascii())
+                                } else {
+                                    None
+                                }
+                            })
+                        {
+                            hops += 1;
+                            if hops > MAX_CNAME_HOPS {
+                                return Err(Error::Other(format!(
+                                    "DNS CNAME delegation for {absolute} exceeded {MAX_CNAME_HOPS} hops"
+                                )));
+                            }
+                            let next = from_fqdn(&target).to_ascii_lowercase();
+                            if !visited.insert(next.clone()) {
+                                return Err(Error::Other(format!(
+                                    "DNS CNAME delegation cycle detected for {absolute} at {target}"
+                                )));
+                            }
+                            current = next;
+                            continue 'walk;
+                        }
+                    }
+                    Err(hickory_resolver::net::NetError::Timeout) => {
+                        return Err(Error::Timeout(format!(
+                            "DNS SOA lookup for {candidate} timed out"
+                        )));
+                    }
+                    Err(error) => {
                         return Err(Error::Other(format!(
-                            "SOA lookup for {candidate} returned an unrelated owner; configure the challenge override domain explicitly"
+                            "DNS SOA lookup for {candidate} failed: {error}"
                         )));
                     }
                 }
-                Err(error) if error.is_no_records_found() => {}
-                Err(hickory_resolver::net::NetError::Timeout) => {
-                    return Err(Error::Timeout(format!(
-                        "DNS SOA lookup for {candidate} timed out"
-                    )));
-                }
-                Err(error) => {
-                    return Err(Error::Other(format!(
-                        "DNS SOA lookup for {candidate} failed: {error}"
-                    )));
-                }
             }
+            return Ok(None);
         }
-        Ok(None)
     };
     let result = tokio::time::timeout(DNS_TIMEOUT, discovery)
         .await
@@ -915,6 +990,112 @@ mod tests {
             find_zone_by_fqdn("example.com."),
             Some("example.com.".to_string())
         );
+    }
+
+    #[test]
+    fn test_challenge_record_name_strips_wildcard() {
+        assert_eq!(
+            challenge_record_name("*.example.com"),
+            "_acme-challenge.example.com."
+        );
+        assert_eq!(
+            challenge_record_name("*.sub.example.com."),
+            "_acme-challenge.sub.example.com."
+        );
+    }
+
+    #[tokio::test]
+    async fn find_zone_follows_cname_delegation_and_guards_cycles() {
+        use hickory_resolver::proto::op::{Message, OpCode};
+        use hickory_resolver::proto::rr::rdata::{CNAME, SOA};
+        use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = Message::from_vec(&buf[..len]).unwrap();
+                let q = &query.queries[0];
+                let qname = q.name.to_ascii().to_lowercase();
+                let mut resp = Message::response(query.metadata.id, OpCode::Query);
+                resp.metadata.authoritative = true;
+                resp.queries = query.queries.clone();
+                resp.edns = query.edns.clone();
+
+                if matches!(q.query_type, RecordType::SOA | RecordType::CNAME) {
+                    match qname.as_str() {
+                        "_acme-challenge.app.example.test." => {
+                            resp.answers.push(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("_acme-challenge.app.delegated.test.")
+                                        .unwrap(),
+                                )),
+                            ));
+                        }
+                        "delegated.test." => {
+                            resp.answers.push(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::SOA(SOA::new(
+                                    Name::from_ascii("ns.delegated.test.").unwrap(),
+                                    Name::from_ascii("hostmaster.delegated.test.").unwrap(),
+                                    1,
+                                    3600,
+                                    60,
+                                    86400,
+                                    60,
+                                )),
+                            ));
+                        }
+                        "_acme-challenge.loop-a.test." => {
+                            resp.answers.push(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("_acme-challenge.loop-b.test.").unwrap(),
+                                )),
+                            ));
+                        }
+                        "_acme-challenge.loop-b.test." => {
+                            resp.answers.push(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("_acme-challenge.loop-a.test.").unwrap(),
+                                )),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = socket.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let resolvers = [addr];
+        let zone =
+            find_zone_by_fqdn_with_resolvers("_acme-challenge.app.example.test.", Some(&resolvers))
+                .await
+                .unwrap();
+        assert_eq!(zone.as_deref(), Some("delegated.test."));
+
+        let cycle_err =
+            find_zone_by_fqdn_with_resolvers("_acme-challenge.loop-a.test.", Some(&resolvers))
+                .await
+                .unwrap_err();
+        assert!(
+            cycle_err.to_string().contains("cycle"),
+            "expected cycle error, got: {cycle_err}"
+        );
+
+        server.abort();
     }
 
     #[test]

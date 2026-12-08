@@ -117,7 +117,7 @@ const CHALLENGE_TYPE_DNS01: &str = "dns-01";
 const CHALLENGE_TYPE_TLSALPN01: &str = "tls-alpn-01";
 
 /// Default timeout for the entire certificate obtain operation.
-const DEFAULT_CERT_OBTAIN_TIMEOUT: Duration = Duration::from_secs(90);
+const DEFAULT_CERT_OBTAIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Default timeout for polling a single authorization.
 const DEFAULT_AUTHZ_POLL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -628,6 +628,34 @@ impl AcmeIssuerBuilder {
             "AcmeIssuer requires a Storage implementation — call .storage() on the builder",
         );
 
+        let http01_solver = self.http01_solver.or_else(|| {
+            if !self.disable_http_challenge
+                && let Some(port) = self.alt_http_port
+            {
+                let mut solver = crate::solvers::Http01Solver::new(port);
+                if let Some(ref host) = self.listen_host {
+                    solver = solver.with_listen_host(host);
+                }
+                Some(Arc::new(solver) as Arc<dyn Solver>)
+            } else {
+                None
+            }
+        });
+
+        let tlsalpn01_solver = self.tlsalpn01_solver.or_else(|| {
+            if !self.disable_tlsalpn_challenge
+                && let Some(port) = self.alt_tlsalpn_port
+            {
+                let mut solver = crate::solvers::TlsAlpn01Solver::new(port);
+                if let Some(ref host) = self.listen_host {
+                    solver = solver.with_listen_host(host);
+                }
+                Some(Arc::new(solver) as Arc<dyn Solver>)
+            } else {
+                None
+            }
+        });
+
         AcmeIssuer {
             ca: self.ca,
             test_ca: self.test_ca,
@@ -637,8 +665,8 @@ impl AcmeIssuerBuilder {
             disable_http_challenge: self.disable_http_challenge,
             disable_tlsalpn_challenge: self.disable_tlsalpn_challenge,
             dns01_solver: self.dns01_solver,
-            http01_solver: self.http01_solver,
-            tlsalpn01_solver: self.tlsalpn01_solver,
+            http01_solver,
+            tlsalpn01_solver,
             alt_http_port: self.alt_http_port,
             alt_tlsalpn_port: self.alt_tlsalpn_port,
             listen_host: self.listen_host,
@@ -673,7 +701,7 @@ impl AcmeIssuer {
     /// - CA: Let's Encrypt production
     /// - Test CA: Let's Encrypt staging
     /// - Key type: ECDSA P-256
-    /// - Timeout: 90 seconds
+    /// - Timeout: 300 seconds
     pub fn builder() -> AcmeIssuerBuilder {
         AcmeIssuerBuilder {
             ca: DEFAULT_CA.to_owned(),

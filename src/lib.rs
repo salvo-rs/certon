@@ -103,7 +103,10 @@ pub use policy::{CertificateSelector, IssuerPolicy, Policy};
 pub use redirect::{
     HttpsRedirectHandler, RedirectLimits, start_https_redirect, start_https_redirect_to_host,
 };
-pub use solvers::{DistributedSolver, Http01Solver, Solver, TlsAlpn01Solver};
+pub use solvers::{
+    DistributedSolver, EmbeddedHttp01Solver, EmbeddedTlsAlpn01Solver, Http01Solver, Solver,
+    TlsAlpn01Solver,
+};
 #[cfg(feature = "dns-01")]
 pub use solvers::{Dns01Solver, DnsProvider};
 pub use storage::{
@@ -161,13 +164,8 @@ pub async fn manage_with_agreement(
     ensure_default_agreement(&config, domains, agreed).await?;
     config.manage(domains).await?;
 
-    // Build a rustls ServerConfig with the CertResolver backed by the
-    // config's in-memory certificate cache.
-    let resolver = CertResolver::new(config.cache.clone());
-    let tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(resolver));
-    Ok(tls_config)
+    let maintenance = start_maintenance(&config);
+    Ok(config.server_config_with_maintenance(maintenance))
 }
 
 /// Obtain/load certificates for `domains` and bind a TLS listener on `addr`.

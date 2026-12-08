@@ -118,6 +118,34 @@ struct ChallengeServer {
 }
 
 impl ChallengeServer {
+    fn spawn_listeners<F, Fut>(
+        mut listeners: Vec<TcpListener>,
+        limits: ChallengeLimits,
+        handler: F,
+    ) -> Self
+    where
+        F: FnMut(TcpStream, SocketAddr) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        if listeners.len() <= 1 {
+            return Self::spawn(listeners.remove(0), limits, handler);
+        }
+        let listeners: Vec<Arc<TcpListener>> = listeners.into_iter().map(Arc::new).collect();
+        Self::spawn_with_accept(
+            move || {
+                let listeners = listeners.clone();
+                async move {
+                    tokio::select! {
+                        res = listeners[0].accept() => res,
+                        res = listeners[1].accept() => res,
+                    }
+                }
+            },
+            limits,
+            handler,
+        )
+    }
+
     fn spawn<F, Fut>(listener: TcpListener, limits: ChallengeLimits, handler: F) -> Self
     where
         F: FnMut(TcpStream, SocketAddr) -> Fut + Send + 'static,
@@ -337,15 +365,62 @@ fn challenge_tokens_key(issuer_prefix: &str, domain: &str) -> String {
 /// all accepted connections to be released. Dropping the solver requests the
 /// same shutdown without blocking for the runtime to finish it.
 ///
+/// Format a `host:port` socket address string, bracketing IPv6 literals.
+fn format_listen_addr(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Bind challenge listener(s) for `listen_host` (or dual-stack `[::]` + `0.0.0.0`
+/// fallback when `listen_host` is `None`).
+async fn bind_challenge_listeners(
+    listen_host: Option<&str>,
+    port: u16,
+) -> std::io::Result<(Vec<TcpListener>, String)> {
+    if let Some(host) = listen_host {
+        let addr = format_listen_addr(host, port);
+        let listener = TcpListener::bind(&addr).await?;
+        return Ok((vec![listener], addr));
+    }
+
+    let v6_addr = format!("[::]:{port}");
+    match TcpListener::bind(&v6_addr).await {
+        Ok(v6) => {
+            let bound_port = v6.local_addr().map(|a| a.port()).unwrap_or(port);
+            let v4_addr = format!("0.0.0.0:{bound_port}");
+            match TcpListener::bind(&v4_addr).await {
+                Ok(v4) => Ok((vec![v6, v4], format!("[::]:{bound_port} + {v4_addr}"))),
+                Err(_) => Ok((vec![v6], format!("[::]:{bound_port}"))),
+            }
+        }
+        Err(v6_err) => {
+            let v4_addr = format!("0.0.0.0:{port}");
+            match TcpListener::bind(&v4_addr).await {
+                Ok(v4) => Ok((vec![v4], v4_addr)),
+                Err(v4_err) => {
+                    if v6_err.kind() == std::io::ErrorKind::AddrInUse {
+                        Err(v6_err)
+                    } else {
+                        Err(v4_err)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// **Important**: Port 80 must be reachable from the internet for the ACME
 /// CA's validation server to reach this solver.
-/// The built-in listener binds IPv4; native IPv6 validation requires an
-/// IPv6-facing proxy or a custom solver/listener.
 pub struct Http01Solver {
     /// In-memory map of token -> key_auth for currently active challenges.
     challenges: Arc<RwLock<HashMap<String, String>>>,
     /// The port to listen on (default: 80).
     pub port: u16,
+    /// Optional host/IP address to bind to (default: `None` for dual-stack).
+    pub listen_host: Option<String>,
     /// Serializes HTTP challenge publication, cleanup and listener lifetime.
     /// Holds the background HTTP server task while it is running.
     server_handle: Mutex<Option<ChallengeServer>>,
@@ -361,9 +436,34 @@ impl Http01Solver {
         Self {
             challenges: Arc::new(RwLock::new(HashMap::new())),
             port,
+            listen_host: None,
             server_handle: Mutex::new(None),
             limits: ChallengeLimits::default(),
         }
+    }
+
+    /// Bind the HTTP-01 listener to a specific host or IP address instead of
+    /// dual-stack wildcard.
+    pub fn with_listen_host(mut self, host: impl Into<String>) -> Self {
+        self.listen_host = Some(host.into());
+        self
+    }
+
+    /// Return a shared handle to the in-memory `token -> key_auth` map.
+    ///
+    /// Pass this to [`HttpChallengeHandler::new`](crate::http_handler::HttpChallengeHandler::new)
+    /// to serve challenges from an existing HTTP server.
+    pub fn challenges(&self) -> Arc<RwLock<HashMap<String, String>>> {
+        Arc::clone(&self.challenges)
+    }
+
+    /// Create an [`HttpChallengeHandler`](crate::http_handler::HttpChallengeHandler)
+    /// linked to this solver's challenge map.
+    pub fn handler(
+        &self,
+        storage: Option<Arc<dyn crate::storage::Storage>>,
+    ) -> crate::http_handler::HttpChallengeHandler {
+        crate::http_handler::HttpChallengeHandler::new(Arc::clone(&self.challenges), storage)
     }
 
     /// Use a custom accepted-connection budget and total connection timeout.
@@ -394,37 +494,38 @@ impl Http01Solver {
             return Ok(());
         }
 
-        let addr = format!("0.0.0.0:{}", self.port);
-        let listener = match TcpListener::bind(&addr).await {
-            Ok(l) => l,
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                debug!(addr = %addr, "address in use, retrying after 100ms");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                match TcpListener::bind(&addr).await {
-                    Ok(l) => l,
-                    Err(e2) => {
-                        warn!(
-                            addr = %addr,
-                            error = %e2,
-                            "failed to bind HTTP-01 challenge server after retry; \
-                             assuming an existing listener can handle it"
-                        );
-                        return Ok(());
+        let (listeners, addr) =
+            match bind_challenge_listeners(self.listen_host.as_deref(), self.port).await {
+                Ok(bound) => bound,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    debug!(port = self.port, "address in use, retrying after 100ms");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    match bind_challenge_listeners(self.listen_host.as_deref(), self.port).await {
+                        Ok(bound) => bound,
+                        Err(e2) => {
+                            warn!(
+                                port = self.port,
+                                error = %e2,
+                                "failed to bind HTTP-01 challenge server after retry; \
+                                 assuming an existing listener can handle it"
+                            );
+                            return Ok(());
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                return Err(Error::Other(format!(
-                    "failed to bind HTTP-01 challenge server on {addr}: {e}"
-                )));
-            }
-        };
+                Err(e) => {
+                    return Err(Error::Other(format!(
+                        "failed to bind HTTP-01 challenge server on port {}: {e}",
+                        self.port
+                    )));
+                }
+            };
 
         debug!(addr = %addr, "HTTP-01 challenge server started");
 
         let challenges = Arc::clone(&self.challenges);
-        *handle = Some(ChallengeServer::spawn(
-            listener,
+        *handle = Some(ChallengeServer::spawn_listeners(
+            listeners,
             self.limits,
             move |stream, peer| serve_http_challenge(stream, peer, Arc::clone(&challenges)),
         ));
@@ -571,6 +672,73 @@ impl Solver for Http01Solver {
     }
 }
 
+/// An in-process HTTP-01 [`Solver`] that shares a challenge map with an
+/// [`HttpChallengeHandler`](crate::http_handler::HttpChallengeHandler) without
+/// binding its own TCP listener.
+#[derive(Debug, Clone)]
+pub struct EmbeddedHttp01Solver {
+    challenges: Arc<RwLock<HashMap<String, String>>>,
+}
+
+impl EmbeddedHttp01Solver {
+    /// Create a new embedded HTTP-01 solver with an empty challenge map.
+    pub fn new() -> Self {
+        Self {
+            challenges: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Create an embedded HTTP-01 solver sharing an existing challenge map.
+    pub fn with_challenges(challenges: Arc<RwLock<HashMap<String, String>>>) -> Self {
+        Self { challenges }
+    }
+
+    /// Return a shared handle to the `token -> key_auth` challenge map.
+    pub fn challenges(&self) -> Arc<RwLock<HashMap<String, String>>> {
+        Arc::clone(&self.challenges)
+    }
+
+    /// Create an [`HttpChallengeHandler`](crate::http_handler::HttpChallengeHandler)
+    /// linked to this solver's challenge map.
+    pub fn handler(
+        &self,
+        storage: Option<Arc<dyn crate::storage::Storage>>,
+    ) -> crate::http_handler::HttpChallengeHandler {
+        crate::http_handler::HttpChallengeHandler::new(Arc::clone(&self.challenges), storage)
+    }
+}
+
+impl Default for EmbeddedHttp01Solver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl Solver for EmbeddedHttp01Solver {
+    async fn present(&self, _domain: &str, token: &str, key_auth: &str) -> Result<()> {
+        let mut registry = active_challenges().write().await;
+        let mut challenges = self.challenges.write().await;
+        challenges.insert(token.to_owned(), key_auth.to_owned());
+        registry.insert(token.to_owned(), ChallengeOwner::new(token, key_auth));
+        debug!(token, "embedded HTTP-01 challenge presented");
+        Ok(())
+    }
+
+    async fn cleanup(&self, _domain: &str, token: &str, key_auth: &str) -> Result<()> {
+        let mut registry = active_challenges().write().await;
+        let mut challenges = self.challenges.write().await;
+        if challenges
+            .get(token)
+            .is_some_and(|current| current == key_auth)
+        {
+            challenges.remove(token);
+        }
+        unregister_active_challenge_if_matching(&mut registry, token, token, key_auth);
+        Ok(())
+    }
+}
+
 // ===========================================================================
 // TLS-ALPN-01 Solver
 // ===========================================================================
@@ -613,6 +781,8 @@ pub struct TlsAlpn01Solver {
     challenges: ChallengeMap,
     /// The port to listen on (default: 443).
     pub port: u16,
+    /// Optional host/IP address to bind to (default: `None` for dual-stack).
+    pub listen_host: Option<String>,
     /// Handle to the background TLS server task, if running.
     server_handle: Mutex<Option<ChallengeServer>>,
     limits: ChallengeLimits,
@@ -627,9 +797,17 @@ impl TlsAlpn01Solver {
         Self {
             challenges: Arc::new(SyncRwLock::new(HashMap::new())),
             port,
+            listen_host: None,
             server_handle: Mutex::new(None),
             limits: ChallengeLimits::default(),
         }
+    }
+
+    /// Bind the TLS-ALPN-01 listener to a specific host or IP address instead
+    /// of dual-stack wildcard.
+    pub fn with_listen_host(mut self, host: impl Into<String>) -> Self {
+        self.listen_host = Some(host.into());
+        self
     }
 
     /// Use a custom accepted-connection budget and total connection timeout.
@@ -713,12 +891,14 @@ impl TlsAlpn01Solver {
         if handle.is_some() {
             return Ok(());
         }
-        let addr = format!("0.0.0.0:{}", self.port);
-        let listener = TcpListener::bind(&addr).await.map_err(|e| {
-            Error::Other(format!(
-                "failed to bind TLS-ALPN-01 challenge server on {addr}: {e}"
-            ))
-        })?;
+        let (listeners, addr) = bind_challenge_listeners(self.listen_host.as_deref(), self.port)
+            .await
+            .map_err(|e| {
+                Error::Other(format!(
+                    "failed to bind TLS-ALPN-01 challenge server on port {}: {e}",
+                    self.port
+                ))
+            })?;
         crate::install_default_crypto_provider();
         let resolver = ChallengeCertResolver {
             challenges: Arc::clone(&self.challenges),
@@ -728,8 +908,8 @@ impl TlsAlpn01Solver {
             .with_cert_resolver(Arc::new(resolver));
         config.alpn_protocols = vec![ACME_TLS_ALPN_PROTOCOL.to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        *handle = Some(ChallengeServer::spawn(
-            listener,
+        *handle = Some(ChallengeServer::spawn_listeners(
+            listeners,
             self.limits,
             move |stream, peer| {
                 let acceptor = acceptor.clone();
@@ -767,7 +947,7 @@ impl Solver for TlsAlpn01Solver {
             .parse::<std::net::IpAddr>()
             .map_or_else(|_| domain.to_owned(), |address| address.to_string());
         let domain = identifier.as_str();
-        let server_name = crate::challenge::tls_alpn_server_name(domain);
+        let server_name = crate::challenge::tls_alpn_server_name(domain).to_lowercase();
         let (certs, key_der) = Self::generate_challenge_cert(domain, key_auth)?;
         let key = crate::handshake::signing_key_from_der(&key_der)
             .map_err(|e| Error::Other(format!("failed to load challenge signing key: {e}")))?;
@@ -798,7 +978,7 @@ impl Solver for TlsAlpn01Solver {
             .parse::<std::net::IpAddr>()
             .map_or_else(|_| domain.to_owned(), |address| address.to_string());
         let domain = identifier.as_str();
-        let server_name = crate::challenge::tls_alpn_server_name(domain);
+        let server_name = crate::challenge::tls_alpn_server_name(domain).to_lowercase();
         let mut handle = self.server_handle.lock().await;
         let should_stop = {
             let mut registry = active_challenges().write().await;
@@ -842,12 +1022,84 @@ impl rustls::server::ResolvesServerCert for ChallengeCertResolver {
         &self,
         client_hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let sni = client_hello.server_name()?;
+        let sni = client_hello.server_name()?.to_lowercase();
 
         let challenges = self.challenges.read().unwrap_or_else(|e| e.into_inner());
-        let key = &challenges.get(sni)?.key;
+        let key = &challenges.get(&sni)?.key;
         key.key.choose_scheme(client_hello.signature_schemes())?;
         Some(Arc::clone(key))
+    }
+}
+
+/// An in-process TLS-ALPN-01 [`Solver`] that registers challenge certificates
+/// directly on a [`CertResolver`](crate::handshake::CertResolver) without
+/// binding a separate TCP listener.
+#[derive(Debug, Clone)]
+pub struct EmbeddedTlsAlpn01Solver {
+    resolver: Arc<crate::handshake::CertResolver>,
+    owners: Arc<SyncRwLock<HashMap<String, ChallengeOwner>>>,
+}
+
+impl EmbeddedTlsAlpn01Solver {
+    /// Create a new embedded TLS-ALPN-01 solver backed by `resolver`.
+    pub fn new(resolver: Arc<crate::handshake::CertResolver>) -> Self {
+        Self {
+            resolver,
+            owners: Arc::new(SyncRwLock::new(HashMap::new())),
+        }
+    }
+}
+
+#[async_trait]
+impl Solver for EmbeddedTlsAlpn01Solver {
+    async fn present(&self, domain: &str, token: &str, key_auth: &str) -> Result<()> {
+        let identifier = domain
+            .parse::<std::net::IpAddr>()
+            .map_or_else(|_| domain.to_owned(), |address| address.to_string());
+        let domain = identifier.as_str();
+        let (certs, key_der) = TlsAlpn01Solver::generate_challenge_cert(domain, key_auth)?;
+        let key = crate::handshake::signing_key_from_der(&key_der)
+            .map_err(|e| Error::Other(format!("failed to load challenge signing key: {e}")))?;
+        let cert = Arc::new(rustls::sign::CertifiedKey::new(certs, key));
+
+        let mut registry = active_challenges().write().await;
+        self.resolver
+            .set_challenge_cert(domain.to_owned(), cert)
+            .await;
+        let server_name = crate::challenge::tls_alpn_server_name(domain).to_lowercase();
+        self.owners
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(server_name, ChallengeOwner::new(token, key_auth));
+        registry.insert(domain.to_owned(), ChallengeOwner::new(token, key_auth));
+        debug!(domain, "embedded TLS-ALPN-01 challenge presented");
+        Ok(())
+    }
+
+    async fn cleanup(&self, domain: &str, token: &str, key_auth: &str) -> Result<()> {
+        let identifier = domain
+            .parse::<std::net::IpAddr>()
+            .map_or_else(|_| domain.to_owned(), |address| address.to_string());
+        let domain = identifier.as_str();
+        let server_name = crate::challenge::tls_alpn_server_name(domain).to_lowercase();
+
+        let should_remove = {
+            let mut registry = active_challenges().write().await;
+            let mut owners = self.owners.write().unwrap_or_else(|e| e.into_inner());
+            let matched = owners
+                .get(&server_name)
+                .is_some_and(|owner| owner.matches(token, key_auth));
+            if matched {
+                owners.remove(&server_name);
+            }
+            unregister_active_challenge_if_matching(&mut registry, domain, token, key_auth);
+            matched
+        };
+
+        if should_remove {
+            self.resolver.remove_challenge_cert(domain).await;
+        }
+        Ok(())
     }
 }
 
@@ -1905,6 +2157,184 @@ mod tests {
             }
             _ => panic!("expected PKCS#8 key"),
         }
+    }
+
+    #[derive(Debug)]
+    struct AcceptAnyCert;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+        {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![
+                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+                rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+                rustls::SignatureScheme::RSA_PSS_SHA256,
+                rustls::SignatureScheme::ED25519,
+            ]
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_tls_alpn01_solver_acme_tls_handshake() {
+        crate::install_default_crypto_provider();
+        let cache = crate::CertCache::new(crate::CacheOptions::default());
+        let resolver = Arc::new(crate::CertResolver::new(cache));
+        let solver = resolver.tls_alpn01_solver();
+
+        solver
+            .present("embedded.example.com", "tok1", "tok1.thumb")
+            .await
+            .unwrap();
+
+        let mut server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(
+                Arc::clone(&resolver) as Arc<dyn rustls::server::ResolvesServerCert>
+            );
+        server_config.alpn_protocols = vec![b"h2".to_vec(), b"acme-tls/1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        let mut client_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        client_config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_name = rustls::pki_types::ServerName::try_from("EMBEDDED.example.com").unwrap();
+        let (server_res, client_res) = tokio::join!(
+            acceptor.accept(server_io),
+            connector.connect(server_name, client_io)
+        );
+        server_res.unwrap();
+        let client_tls = client_res.unwrap();
+        assert_eq!(
+            client_tls.get_ref().1.alpn_protocol(),
+            Some(b"acme-tls/1".as_slice())
+        );
+        assert!(client_tls.get_ref().1.peer_certificates().is_some());
+
+        solver
+            .cleanup("embedded.example.com", "tok1", "tok1.thumb")
+            .await
+            .unwrap();
+        let (client_io2, server_io2) = tokio::io::duplex(64 * 1024);
+        let server_name2 = rustls::pki_types::ServerName::try_from("embedded.example.com").unwrap();
+        let (server_res2, _client_res2) = tokio::join!(
+            acceptor.accept(server_io2),
+            connector.connect(server_name2, client_io2)
+        );
+        assert!(server_res2.is_err());
+    }
+
+    #[tokio::test]
+    async fn challenge_cert_resolver_matches_mixed_case_sni() {
+        crate::install_default_crypto_provider();
+        let challenges: ChallengeMap = Arc::new(SyncRwLock::new(HashMap::new()));
+        let (certs, key_der) =
+            TlsAlpn01Solver::generate_challenge_cert("case.example.com", "tok.thumb").unwrap();
+        let key = crate::handshake::signing_key_from_der(&key_der).unwrap();
+        challenges.write().unwrap().insert(
+            "case.example.com".to_owned(),
+            TlsChallenge {
+                key: Arc::new(rustls::sign::CertifiedKey::new(certs, key)),
+                owner: ChallengeOwner::new("tok", "tok.thumb"),
+            },
+        );
+        let resolver = ChallengeCertResolver { challenges };
+        let mut server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver));
+        server_config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        let mut client_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        client_config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_name = rustls::pki_types::ServerName::try_from("CaSe.ExAmPlE.CoM").unwrap();
+        let (server_res, client_res) = tokio::join!(
+            acceptor.accept(server_io),
+            connector.connect(server_name, client_io)
+        );
+        server_res.unwrap();
+        client_res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_http01_solver_shares_challenge_map_with_handler() {
+        let solver = EmbeddedHttp01Solver::new();
+        let handler = solver.handler(None);
+        solver
+            .present("example.com", "embedded-tok", "embedded-tok.thumb")
+            .await
+            .unwrap();
+        assert_eq!(
+            handler
+                .handle_request("/.well-known/acme-challenge/embedded-tok")
+                .await,
+            Some("embedded-tok.thumb".to_owned())
+        );
+        solver
+            .cleanup("example.com", "embedded-tok", "embedded-tok.thumb")
+            .await
+            .unwrap();
+        assert_eq!(
+            handler
+                .handle_request("/.well-known/acme-challenge/embedded-tok")
+                .await,
+            None
+        );
+
+        let standalone = Http01Solver::new(0);
+        let shared = standalone.challenges();
+        shared
+            .write()
+            .await
+            .insert("linked-tok".to_owned(), "linked-tok.thumb".to_owned());
+        let linked_handler = standalone.handler(None);
+        assert_eq!(
+            linked_handler
+                .handle_request("/.well-known/acme-challenge/linked-tok")
+                .await,
+            Some("linked-tok.thumb".to_owned())
+        );
     }
 
     // Behind the same feature as the solver they exercise.

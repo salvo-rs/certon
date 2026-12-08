@@ -194,6 +194,22 @@ pub struct CertResolver {
     /// Without an active Tokio runtime, cached certificates are served without
     /// scheduling a refresh.
     pub ocsp_refresh_func: Option<OcspRefreshFunc>,
+
+    /// Optional RAII guard keeping background maintenance alive for the
+    /// lifetime of this resolver (used by `certon::manage` / `certon::listen`).
+    maintenance_guard: Option<Arc<MaintenanceHandle>>,
+}
+
+struct MaintenanceHandle {
+    cache: Arc<CertCache>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MaintenanceHandle {
+    fn drop(&mut self) {
+        self.cache.stop();
+        self.handle.abort();
+    }
 }
 
 impl fmt::Debug for CertResolver {
@@ -227,6 +243,7 @@ impl CertResolver {
             pending_obtains: Arc::new(Mutex::new(BackgroundTasks::default())),
             pending_ocsp: Arc::new(Mutex::new(BackgroundTasks::default())),
             ocsp_refresh_func: None,
+            maintenance_guard: None,
         }
     }
 
@@ -258,7 +275,21 @@ impl CertResolver {
             pending_obtains: Arc::new(Mutex::new(BackgroundTasks::default())),
             pending_ocsp: Arc::new(Mutex::new(BackgroundTasks::default())),
             ocsp_refresh_func: None,
+            maintenance_guard: None,
         }
+    }
+
+    /// Create an in-process [`EmbeddedTlsAlpn01Solver`](crate::solvers::EmbeddedTlsAlpn01Solver)
+    /// that registers TLS-ALPN-01 challenge certificates directly on this resolver.
+    pub fn tls_alpn01_solver(self: &Arc<Self>) -> crate::solvers::EmbeddedTlsAlpn01Solver {
+        crate::solvers::EmbeddedTlsAlpn01Solver::new(Arc::clone(self))
+    }
+
+    pub(crate) fn attach_maintenance(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.maintenance_guard = Some(Arc::new(MaintenanceHandle {
+            cache: Arc::clone(&self.cache),
+            handle,
+        }));
     }
 
     /// Set the default server name to use when the ClientHello has no SNI.
