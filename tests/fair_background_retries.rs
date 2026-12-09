@@ -7,8 +7,8 @@ use certon::{
     CertIssuer, CertManager, CertStore, CertificateResource, FileStorage, IssuedCertificate,
     KeyValueCertStore, OcspConfig, Result, Storage,
 };
-use chrono::Datelike;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PublicKeyData};
+use time::OffsetDateTime;
 use x509_parser::prelude::FromDer;
 
 struct CsrKey(Vec<u8>);
@@ -73,7 +73,7 @@ impl Issuer {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         params.not_before = rcgen::date_time_ymd(year - 4, 1, 1);
         params.not_after = rcgen::date_time_ymd(year + 1, 1, 1);
         let cert = params.signed_by(&key, &self.ca).unwrap();

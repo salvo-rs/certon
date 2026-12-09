@@ -530,7 +530,7 @@ impl CertManager {
         let mut selected = None;
         let mut validation_errors = Vec::new();
         let mut revoked = Vec::new();
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         for issuer in &self.issuers {
             let issuer_key = issuer.issuer_key();
             // Backend failures must remain failures even if another issuer has
@@ -795,7 +795,7 @@ impl CertManager {
     }
 
     fn certificate_needs_renewal(&self, cert: &Certificate) -> bool {
-        cert.not_before > chrono::Utc::now()
+        cert.not_before > time::OffsetDateTime::now_utc()
             || cert.expired()
             || crate::ari::needs_renewal(
                 cert,
@@ -908,7 +908,7 @@ impl CertManager {
     }
 
     fn validate_certificate_time(cert: &Certificate, domain: &str) -> Result<()> {
-        if cert.not_before > chrono::Utc::now() {
+        if cert.not_before > time::OffsetDateTime::now_utc() {
             return Err(CertError::NotYetValid(domain.to_owned()).into());
         }
         if cert.expired() {
@@ -1830,7 +1830,7 @@ impl CertManager {
         domain: &str,
         issuer_key: Option<&str>,
     ) -> Result<(Arc<dyn CertIssuer>, CertificateResource)> {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let mut selected = None;
         let mut validation_errors = Vec::new();
         let mut found_issuer = false;
@@ -2199,7 +2199,7 @@ impl CertManager {
     }
 
     fn validate_client_time(cert: &Certificate, domain: &str) -> Result<()> {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         if cert.not_before > now {
             return Err(CertError::NotYetValid(domain.to_owned()).into());
         }
@@ -2255,7 +2255,7 @@ impl CertManager {
 mod tests {
     use std::collections::HashMap;
 
-    use chrono::Utc;
+    use time::OffsetDateTime;
     use tokio::sync::RwLock;
 
     use super::*;
@@ -2324,7 +2324,7 @@ mod tests {
             match data.get(key) {
                 Some(v) => Ok(KeyInfo {
                     key: key.to_owned(),
-                    modified: Utc::now(),
+                    modified: OffsetDateTime::now_utc(),
                     size: v.len() as u64,
                     is_terminal: true,
                 }),
@@ -2378,7 +2378,11 @@ mod tests {
             params.distinguished_name = rcgen::DistinguishedName::new();
             let date = |offset: i64| {
                 rcgen::date_time_ymd(1970, 1, 1)
-                    + Duration::from_secs((Utc::now().timestamp() + offset).try_into().unwrap())
+                    + Duration::from_secs(
+                        (OffsetDateTime::now_utc().unix_timestamp() + offset)
+                            .try_into()
+                            .unwrap(),
+                    )
             };
             params.not_before = date(before);
             params.not_after = date(after);
@@ -2426,8 +2430,8 @@ mod tests {
                     &chain,
                     self.ca.key(),
                     0,
-                    Utc::now(),
-                    Utc::now() + chrono::Duration::hours(4),
+                    OffsetDateTime::now_utc(),
+                    OffsetDateTime::now_utc() + time::Duration::hours(4),
                 );
                 self.storage
                     .store(
@@ -2511,8 +2515,8 @@ mod tests {
                         &old.cert_chain,
                         issuer.ca.key(),
                         status,
-                        Utc::now(),
-                        Utc::now() + chrono::Duration::hours(4),
+                        OffsetDateTime::now_utc(),
+                        OffsetDateTime::now_utc() + time::Duration::hours(4),
                     );
                     storage
                         .store(&crate::storage::ocsp_key(DOMAIN, &old.hash), &response)
@@ -2676,8 +2680,8 @@ mod tests {
                 &alternate.cert_chain,
                 fixture.issuer.ca.key(),
                 0,
-                Utc::now(),
-                Utc::now() + chrono::Duration::hours(4),
+                OffsetDateTime::now_utc(),
+                OffsetDateTime::now_utc() + time::Duration::hours(4),
             );
             assert_eq!(
                 crate::ocsp::parse_ocsp_response_for_cert_chain(&response, &alternate.cert_chain)
@@ -2743,8 +2747,8 @@ mod tests {
                 &replacement.cert_chain,
                 fixture.issuer.ca.key(),
                 0,
-                Utc::now(),
-                Utc::now() + chrono::Duration::hours(4),
+                OffsetDateTime::now_utc(),
+                OffsetDateTime::now_utc() + time::Duration::hours(4),
             );
             fixture
                 .storage
@@ -2903,7 +2907,9 @@ mod tests {
                 let mut params = rcgen::CertificateParams::new(names.to_vec()).unwrap();
                 params.not_before = rcgen::date_time_ymd(1970, 1, 1)
                     + std::time::Duration::from_secs(
-                        (Utc::now().timestamp() - 60).try_into().unwrap(),
+                        (OffsetDateTime::now_utc().unix_timestamp() - 60)
+                            .try_into()
+                            .unwrap(),
                     );
                 params.not_after =
                     params.not_before + std::time::Duration::from_secs(2 * 24 * 60 * 60);
@@ -2923,8 +2929,8 @@ mod tests {
                         &chain,
                         self.ca.key(),
                         status,
-                        Utc::now(),
-                        Utc::now() + chrono::Duration::hours(4),
+                        OffsetDateTime::now_utc(),
+                        OffsetDateTime::now_utc() + time::Duration::hours(4),
                     );
                     self.storage
                         .store(
@@ -3049,8 +3055,8 @@ mod tests {
             &cert.cert_chain,
             &issuer_key,
             1,
-            Utc::now(),
-            Utc::now() + chrono::Duration::hours(1),
+            OffsetDateTime::now_utc(),
+            OffsetDateTime::now_utc() + time::Duration::hours(1),
         ));
         assert!(cert.ocsp_status.is_none());
         let manager = CertManager::builder()

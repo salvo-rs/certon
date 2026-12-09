@@ -5,8 +5,8 @@ use certon::{
     CertIssuer, CertManager, CertStore, CertificateResource, FileStorage, IssuedCertificate,
     KeyValueCertStore, OcspConfig, Result, Storage,
 };
-use chrono::Datelike;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PublicKeyData};
+use time::OffsetDateTime;
 use tokio::sync::Notify;
 use x509_parser::prelude::FromDer;
 
@@ -47,8 +47,8 @@ impl TestIssuer {
             requests: std::sync::Mutex::new(Vec::new()),
             csr_public_keys: std::sync::Mutex::new(Vec::new()),
             name: "test-ca",
-            not_before_year: chrono::Utc::now().year() - 2,
-            not_after_year: chrono::Utc::now().year() + 4,
+            not_before_year: OffsetDateTime::now_utc().year() - 2,
+            not_after_year: OffsetDateTime::now_utc().year() + 4,
         }
     }
 }
@@ -94,9 +94,9 @@ impl CertIssuer for TestIssuer {
         params.not_before = rcgen::date_time_ymd(self.not_before_year, 1, 1);
         params.not_after = rcgen::date_time_ymd(self.not_after_year, 1, 1);
         if mode == 6 {
-            params.not_before = rcgen::date_time_ymd(chrono::Utc::now().year() + 1, 1, 1);
+            params.not_before = rcgen::date_time_ymd(OffsetDateTime::now_utc().year() + 1, 1, 1);
         } else if mode == 7 {
-            params.not_after = rcgen::date_time_ymd(chrono::Utc::now().year() - 1, 1, 1);
+            params.not_after = rcgen::date_time_ymd(OffsetDateTime::now_utc().year() - 1, 1, 1);
         }
         let cert = if mode == 1 {
             params
@@ -228,11 +228,11 @@ async fn restart_uses_the_new_certificate_from_a_fallback_issuer() {
     let directory = tempfile::tempdir().unwrap();
     let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
     let mut preferred = TestIssuer::new();
-    preferred.not_after_year = chrono::Utc::now().year() + 30; // The older certificate expires later.
+    preferred.not_after_year = OffsetDateTime::now_utc().year() + 30; // The older certificate expires later.
     let preferred = Arc::new(preferred);
     let mut fallback = TestIssuer::new();
     fallback.name = "fallback-ca";
-    fallback.not_before_year = chrono::Utc::now().year() - 1;
+    fallback.not_before_year = OffsetDateTime::now_utc().year() - 1;
     let fallback = Arc::new(fallback);
     let make_manager = || {
         CertManager::builder()
@@ -346,7 +346,7 @@ async fn invalid_issuer_results_fall_back_for_obtain_and_renew() {
             let primary = Arc::new(TestIssuer::new());
             let mut fallback = TestIssuer::new();
             fallback.name = "fallback-ca";
-            fallback.not_before_year = chrono::Utc::now().year() - 1;
+            fallback.not_before_year = OffsetDateTime::now_utc().year() - 1;
             let fallback = Arc::new(fallback);
             let manager = multiple_issuer_manager(
                 storage.clone(),
@@ -402,7 +402,7 @@ async fn incomplete_renewal_coverage_tries_the_next_issuer() {
     let primary = Arc::new(TestIssuer::new());
     let mut fallback = TestIssuer::new();
     fallback.name = "fallback-ca";
-    fallback.not_before_year = chrono::Utc::now().year() - 1;
+    fallback.not_before_year = OffsetDateTime::now_utc().year() - 1;
     let fallback = Arc::new(fallback);
     let resource = resource_with_names(
         &primary,
@@ -832,7 +832,7 @@ async fn partial_publication_keeps_all_uncovered_overlap_names_serving() {
         let directory = tempfile::tempdir().unwrap();
         let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
         let mut issuer = TestIssuer::new();
-        issuer.not_after_year = chrono::Utc::now().year() + 2;
+        issuer.not_after_year = OffsetDateTime::now_utc().year() + 2;
         let ab = resource_with_names(
             &issuer,
             &["a.example.com", "b.example.com"],
@@ -903,16 +903,16 @@ async fn maintenance_repairs_fresh_partial_storage_and_keeps_the_lookup_key_on_r
     let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
     let mut issuer = TestIssuer::new();
     // An explicitly expired leaf makes this independent of the current month.
-    issuer.not_before_year = chrono::Utc::now().year() - 4;
-    issuer.not_after_year = chrono::Utc::now().year() - 1;
+    issuer.not_before_year = OffsetDateTime::now_utc().year() - 4;
+    issuer.not_after_year = OffsetDateTime::now_utc().year() - 1;
     let ab = resource_with_names(
         &issuer,
         &["a.example.com", "b.example.com"],
         "a.example.com",
     )
     .await;
-    issuer.not_before_year = chrono::Utc::now().year() - 2;
-    issuer.not_after_year = chrono::Utc::now().year() + 4;
+    issuer.not_before_year = OffsetDateTime::now_utc().year() - 2;
+    issuer.not_after_year = OffsetDateTime::now_utc().year() + 4;
     let ac = resource_with_names(
         &issuer,
         &["a.example.com", "c.example.com"],

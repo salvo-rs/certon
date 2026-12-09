@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use rcgen::{CertificateParams, KeyPair, SigningKey};
 use sha1::{Digest, Sha1};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -76,8 +76,17 @@ fn der(tag: u8, bytes: &[u8]) -> Vec<u8> {
     output.extend_from_slice(bytes);
     output
 }
-fn time(value: DateTime<Utc>) -> Vec<u8> {
-    der(0x18, value.format("%Y%m%d%H%M%SZ").to_string().as_bytes())
+fn time(value: OffsetDateTime) -> Vec<u8> {
+    let formatted = format!(
+        "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+        value.year(),
+        u8::from(value.month()),
+        value.day(),
+        value.hour(),
+        value.minute(),
+        value.second(),
+    );
+    der(0x18, formatted.as_bytes())
 }
 
 struct Fixture {
@@ -89,7 +98,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new(ocsp_url: &str, issuer_url: Option<&str>) -> Self {
-        let ca_key = KeyPair::generate().unwrap();
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         ca.key_usages = vec![
@@ -100,7 +109,7 @@ impl Fixture {
             .push(rcgen::DnType::CommonName, "OCSP redaction CA");
         let root = ca.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::new(ca, &ca_key);
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut leaf = CertificateParams::new(vec!["ocsp-secret.example".into()]).unwrap();
         leaf.serial_number = Some(123u64.into());
         let mut access = vec![der(
@@ -145,14 +154,14 @@ impl Fixture {
             ]
             .concat(),
         );
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let single = der(
             0x30,
             &[
                 id,
                 der(0x80, &[]),
-                time(now - chrono::Duration::minutes(1)),
-                der(0xa0, &time(now + chrono::Duration::hours(4))),
+                time(now - TimeDuration::minutes(1)),
+                der(0xa0, &time(now + TimeDuration::hours(4))),
             ]
             .concat(),
         );

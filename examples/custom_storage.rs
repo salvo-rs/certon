@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use certon::{CertManager, CertResolver, KeyInfo, Result, Storage};
-use chrono::Utc;
+use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
 // ---------------------------------------------------------------------------
@@ -98,7 +98,7 @@ impl Storage for MemoryStorage {
         match data.get(key) {
             Some(value) => Ok(KeyInfo {
                 key: key.to_string(),
-                modified: Utc::now(),
+                modified: OffsetDateTime::now_utc(),
                 size: value.len() as u64,
                 is_terminal: true,
             }),
@@ -108,7 +108,7 @@ impl Storage for MemoryStorage {
                 if data.keys().any(|k| k.starts_with(&prefix)) {
                     Ok(KeyInfo {
                         key: key.to_string(),
-                        modified: Utc::now(),
+                        modified: OffsetDateTime::now_utc(),
                         size: 0,
                         is_terminal: false,
                     })

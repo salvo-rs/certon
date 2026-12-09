@@ -7,13 +7,14 @@ use async_trait::async_trait;
 use certon::error::StorageError;
 use certon::maintain::{CleanStorageOptions, clean_storage};
 use certon::{CertificateResource, KeyInfo, Result, Storage};
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration as TimeDuration, OffsetDateTime};
 
 struct Entry {
     bytes: Vec<u8>,
-    modified: DateTime<Utc>,
+    modified: OffsetDateTime,
 }
 
 #[derive(Default)]
@@ -26,14 +27,19 @@ struct MemoryStorage {
 }
 
 impl MemoryStorage {
-    fn insert(&self, key: impl Into<String>, bytes: Vec<u8>, modified: DateTime<Utc>) {
+    fn insert(&self, key: impl Into<String>, bytes: Vec<u8>, modified: OffsetDateTime) {
         self.entries
             .lock()
             .unwrap()
             .insert(key.into(), Entry { bytes, modified });
     }
 
-    async fn put_record(&self, issuer: &str, label: &str, expiry: Option<DateTime<Utc>>) -> String {
+    async fn put_record(
+        &self,
+        issuer: &str,
+        label: &str,
+        expiry: Option<OffsetDateTime>,
+    ) -> String {
         let leaf = digest(label);
         let key = ari_key(issuer, &leaf);
         self.store(
@@ -58,7 +64,7 @@ impl MemoryStorage {
 #[async_trait]
 impl Storage for MemoryStorage {
     async fn store(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.insert(key, bytes.to_vec(), Utc::now());
+        self.insert(key, bytes.to_vec(), OffsetDateTime::now_utc());
         Ok(())
     }
 
@@ -162,13 +168,13 @@ fn ari_key(issuer: &str, leaf: &str) -> String {
     format!("ari/{}/{leaf}/state.json", digest(issuer))
 }
 
-fn record(issuer: &str, leaf: &str, expiry: Option<DateTime<Utc>>) -> Value {
+fn record(issuer: &str, leaf: &str, expiry: Option<OffsetDateTime>) -> Value {
     let mut value = json!({
         "version": 1, "issuer": issuer, "leaf": leaf, "info": null,
-        "selected_time": null, "next_check": Utc::now() + chrono::Duration::hours(6), "failures": 0,
+        "selected_time": null, "next_check": (OffsetDateTime::now_utc() + TimeDuration::hours(6)).format(&Rfc3339).unwrap(), "failures": 0,
     });
     if let Some(expiry) = expiry {
-        value["leaf_not_after"] = json!(expiry);
+        value["leaf_not_after"] = json!(expiry.format(&Rfc3339).unwrap());
     }
     value
 }
@@ -176,19 +182,19 @@ fn record(issuer: &str, leaf: &str, expiry: Option<DateTime<Utc>>) -> Value {
 #[tokio::test]
 async fn expired_orphan_ari_is_collected_without_polluting_certificate_or_ocsp_counts() {
     let storage = MemoryStorage::default();
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let orphan_a = storage
         .put_record(
             "historic-ca-a",
             "old-leaf-a",
-            Some(now - chrono::Duration::days(3)),
+            Some(now - TimeDuration::days(3)),
         )
         .await;
     let orphan_b = storage
         .put_record(
             "historic-ca-b",
             "old-leaf-b",
-            Some(now - chrono::Duration::days(100)),
+            Some(now - TimeDuration::days(100)),
         )
         .await;
     // Neither ARI identity has a corresponding certificate resource. A separate
@@ -208,7 +214,7 @@ async fn expired_orphan_ari_is_collected_without_polluting_certificate_or_ocsp_c
     certon::storage::store_certificate(&storage, "unrelated-ca", &resource)
         .await
         .unwrap();
-    storage.insert("ocsp/old", vec![1], now - chrono::Duration::days(30));
+    storage.insert("ocsp/old", vec![1], now - TimeDuration::days(30));
     storage.insert("ocsp/current", vec![2], now);
     storage
         .store("acme/account.json", b"keep-account")
@@ -239,15 +245,23 @@ async fn expired_orphan_ari_is_collected_without_polluting_certificate_or_ocsp_c
 #[tokio::test]
 async fn live_uncertain_and_noncanonical_ari_records_are_retained_verbatim() {
     let storage = MemoryStorage::default();
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     let issuer = "retained-ca";
-    let expired = Some(now - chrono::Duration::days(3));
+    let expired = Some(now - TimeDuration::days(3));
     let mut retained = Vec::new();
     for (label, expiry) in [
-        ("live", Some(now + chrono::Duration::days(2))),
-        ("within-grace", Some(now - chrono::Duration::hours(12))),
+        ("live", Some(now + TimeDuration::days(2))),
+        ("within-grace", Some(now - TimeDuration::hours(12))),
         ("legacy-missing-expiry", None),
-        ("date-addition-overflow", Some(DateTime::<Utc>::MAX_UTC)),
+        (
+            "date-addition-overflow",
+            Some(
+                time::Date::MAX
+                    .with_hms_nano(23, 59, 59, 999_999_999)
+                    .unwrap()
+                    .assume_utc(),
+            ),
+        ),
     ] {
         let leaf = digest(label);
         retained.push((
@@ -256,9 +270,13 @@ async fn live_uncertain_and_noncanonical_ari_records_are_retained_verbatim() {
         ));
     }
     // MAX_UTC is a valid serialized timestamp, not merely malformed input.
+    let max_utc = time::Date::MAX
+        .with_hms_nano(23, 59, 59, 999_999_999)
+        .unwrap()
+        .assume_utc();
     assert_eq!(
-        serde_json::from_value::<DateTime<Utc>>(json!(DateTime::<Utc>::MAX_UTC)).unwrap(),
-        DateTime::<Utc>::MAX_UTC
+        OffsetDateTime::parse(&max_utc.format(&Rfc3339).unwrap(), &Rfc3339).unwrap(),
+        max_utc
     );
     for label in [
         "null-expiry",
@@ -337,7 +355,7 @@ async fn overflowing_grace_retains_history_and_zero_grace_reclaims_it() {
         .put_record(
             "grace-ca",
             "expired",
-            Some(Utc::now() - chrono::Duration::hours(12)),
+            Some(OffsetDateTime::now_utc() - TimeDuration::hours(12)),
         )
         .await;
     let result = clean_storage(
@@ -371,7 +389,7 @@ async fn overflowing_grace_retains_history_and_zero_grace_reclaims_it() {
 #[tokio::test]
 async fn failed_ari_deletion_retries_without_blocking_other_cleanup() {
     let storage = MemoryStorage::default();
-    let expired = Some(Utc::now() - chrono::Duration::days(3));
+    let expired = Some(OffsetDateTime::now_utc() - TimeDuration::days(3));
     let failed = storage
         .put_record("retry-ca", "delete-fails-once", expired)
         .await;
@@ -383,7 +401,11 @@ async fn failed_ari_deletion_retries_without_blocking_other_cleanup() {
         .lock()
         .unwrap()
         .insert(failed.clone());
-    storage.insert("ocsp/old", vec![1], Utc::now() - chrono::Duration::days(30));
+    storage.insert(
+        "ocsp/old",
+        vec![1],
+        OffsetDateTime::now_utc() - TimeDuration::days(30),
+    );
 
     let first = clean_storage(&storage, &CleanStorageOptions::default())
         .await
@@ -408,7 +430,7 @@ async fn ari_list_and_read_faults_preserve_records_until_a_later_successful_run(
         .put_record(
             "fault-ca",
             "read-fails-once",
-            Some(Utc::now() - chrono::Duration::days(3)),
+            Some(OffsetDateTime::now_utc() - TimeDuration::days(3)),
         )
         .await;
     storage.fail_ari_list.store(true, Ordering::SeqCst);

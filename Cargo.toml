@@ -86,7 +86,7 @@ tracing = "0.1"
 rand = "0.10.0"
 
 # Time
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 
 # URL parsing
 url = "2"

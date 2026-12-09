@@ -84,7 +84,9 @@ impl Server {
                                 response.answers.push(Record::from_rdata(
                                     question.name.clone(),
                                     60,
-                                    RData::TXT(TXT::new(vec![value.clone()])),
+                                    RData::TXT(
+                                        TXT::try_new(std::iter::once(value.as_bytes())).unwrap(),
+                                    ),
                                 ));
                             }
                         }

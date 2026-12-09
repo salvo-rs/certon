@@ -200,11 +200,15 @@ async fn withdraw(cache: &CertCache, old: &Certificate, mutation: &str) {
                 "issuer" => current.issuer_key = "different-ca".into(),
                 "alias" => current.names.insert(0, "alias.stale.example".into()),
                 "ari" => {
-                    let start = chrono::Utc::now() + chrono::Duration::hours(1);
+                    let start = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
                     current.ari = Some(crate::RenewalInfo {
                         suggested_window: Some(crate::RenewalWindow {
-                            start: start.to_rfc3339(),
-                            end: (start + chrono::Duration::hours(1)).to_rfc3339(),
+                            start: start
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .unwrap(),
+                            end: (start + time::Duration::hours(1))
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .unwrap(),
                         }),
                         selected_time: Some(start),
                         ..Default::default()
@@ -545,11 +549,15 @@ async fn ari_notification_renews_a_healthy_leaf_while_an_unrelated_marker_scan_i
     );
     markers.wait_started(2).await;
     assert_eq!(markers.active.load(Ordering::SeqCst), 1);
-    let selected = chrono::Utc::now() - chrono::Duration::minutes(1);
+    let selected = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
     healthy.ari = Some(crate::RenewalInfo {
         suggested_window: Some(crate::RenewalWindow {
-            start: (selected - chrono::Duration::minutes(1)).to_rfc3339(),
-            end: (selected + chrono::Duration::minutes(1)).to_rfc3339(),
+            start: (selected - time::Duration::minutes(1))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+            end: (selected + time::Duration::minutes(1))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
         }),
         selected_time: Some(selected),
         ..Default::default()

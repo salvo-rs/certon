@@ -7,7 +7,8 @@ use std::time::Duration;
 use certon::{
     CacheOptions, CertCache, CertManager, Certificate, KeyInfo, OcspConfig, Result, Storage,
 };
-use chrono::Utc;
+use time::format_description::well_known::Rfc3339;
+use time::{Duration as TimeDuration, OffsetDateTime};
 #[derive(Default)]
 struct Memory {
     marker_reads: Mutex<HashMap<String, usize>>,
@@ -99,27 +100,32 @@ async fn real_failure_scenario(k: usize, staggered: bool, disabled: bool) {
     let storage = Arc::new(Memory::default());
     let cache = CertCache::new(CacheOptions::default());
     let issuer = Arc::new(FailingIssuer::default());
-    let first_due = Utc::now() + chrono::Duration::seconds(2);
+    let first_due = OffsetDateTime::now_utc() + TimeDuration::seconds(2);
     for index in 0..k {
         let name = format!("real-{index}.example");
         let mut params = rcgen::CertificateParams::new(vec![name.clone()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
         let epoch = rcgen::date_time_ymd(1970, 1, 1);
-        params.not_before = epoch + Duration::from_secs((Utc::now().timestamp() - 86400) as u64);
-        params.not_after =
-            epoch + Duration::from_secs((Utc::now().timestamp() + 90 * 86400) as u64);
+        params.not_before = epoch
+            + Duration::from_secs((OffsetDateTime::now_utc().unix_timestamp() - 86400) as u64);
+        params.not_after = epoch
+            + Duration::from_secs((OffsetDateTime::now_utc().unix_timestamp() + 90 * 86400) as u64);
         let key = rcgen::KeyPair::generate().unwrap();
         let cert_pem = params.self_signed(&key).unwrap().pem().into_bytes();
         let key_pem = key.serialize_pem().into_bytes();
         let mut cert = Certificate::from_pem(&cert_pem, &key_pem).unwrap();
         cert.managed = true;
         cert.issuer_key = "diagnostic-ca".into();
-        let selected = first_due
-            + chrono::Duration::milliseconds(if staggered { index as i64 * 200 } else { 0 });
+        let selected =
+            first_due + TimeDuration::milliseconds(if staggered { index as i64 * 200 } else { 0 });
         cert.ari = Some(certon::RenewalInfo {
             suggested_window: Some(certon::RenewalWindow {
-                start: (selected - chrono::Duration::seconds(1)).to_rfc3339(),
-                end: (selected + chrono::Duration::seconds(1)).to_rfc3339(),
+                start: (selected - TimeDuration::seconds(1))
+                    .format(&Rfc3339)
+                    .unwrap(),
+                end: (selected + TimeDuration::seconds(1))
+                    .format(&Rfc3339)
+                    .unwrap(),
             }),
             selected_time: Some(selected),
             retry_after: Some(3600),
@@ -153,8 +159,9 @@ async fn real_failure_scenario(k: usize, staggered: bool, disabled: bool) {
             format!("ari/{issuer_digest}/{leaf}/state.json"),
             serde_json::to_vec(&serde_json::json!({
                 "version": 1, "issuer": cert.issuer_key, "leaf": leaf, "info": cert.ari,
-                "selected_time": selected, "next_check": Utc::now()+chrono::Duration::hours(1),
-                "failures": 0, "leaf_not_after": cert.not_after,
+                "selected_time": selected.format(&Rfc3339).unwrap(),
+                "next_check": (OffsetDateTime::now_utc() + TimeDuration::hours(1)).format(&Rfc3339).unwrap(),
+                "failures": 0, "leaf_not_after": cert.not_after.format(&Rfc3339).unwrap(),
             }))
             .unwrap(),
         );
@@ -173,9 +180,11 @@ async fn real_failure_scenario(k: usize, staggered: bool, disabled: bool) {
     let handle = certon::start_maintenance(&manager);
     if disabled {
         tokio::time::sleep(
-            (first_due + chrono::Duration::milliseconds((k - 1) as i64 * 200) - Utc::now())
-                .to_std()
-                .unwrap_or_default()
+            Duration::try_from(
+                first_due + TimeDuration::milliseconds((k - 1) as i64 * 200)
+                    - OffsetDateTime::now_utc(),
+            )
+            .unwrap_or_default()
                 + Duration::from_millis(100),
         )
         .await;

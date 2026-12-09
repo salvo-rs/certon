@@ -30,13 +30,13 @@ fn timestamp(offset: i64) -> rcgen::CertificateParams {
     let epoch = rcgen::date_time_ymd(1970, 1, 1);
     params.not_before = epoch
         + Duration::from_secs(
-            (chrono::Utc::now().timestamp() + offset)
+            (time::OffsetDateTime::now_utc().unix_timestamp() + offset)
                 .try_into()
                 .unwrap(),
         );
     params.not_after = epoch
         + Duration::from_secs(
-            (chrono::Utc::now().timestamp() + 365 * 86400)
+            (time::OffsetDateTime::now_utc().unix_timestamp() + 365 * 86400)
                 .try_into()
                 .unwrap(),
         );
@@ -82,7 +82,11 @@ impl MockCa {
         let key = KeyPair::from_pem(&self.leaf_key).unwrap();
         let mut params = timestamp(before);
         params.not_after = rcgen::date_time_ymd(1970, 1, 1)
-            + Duration::from_secs((chrono::Utc::now().timestamp() + after).try_into().unwrap());
+            + Duration::from_secs(
+                (time::OffsetDateTime::now_utc().unix_timestamp() + after)
+                    .try_into()
+                    .unwrap(),
+            );
         params.subject_alt_names = names
             .iter()
             .map(|name| rcgen::SanType::DnsName(name.clone().try_into().unwrap()))

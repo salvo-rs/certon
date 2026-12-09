@@ -5,9 +5,9 @@ use certon::{
     CertIssuer, CertManager, CertStore, Certificate, CertificateResource, Error, FileStorage,
     IssuedCertificate, KeyValueCertStore, Result, Storage,
 };
-use chrono::Datelike;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use time::OffsetDateTime;
 
 struct StoredIssuer(&'static str);
 
@@ -136,7 +136,7 @@ impl Fixture {
     fn resource(&self, issuer: &str, validity: Validity, must_staple: bool) -> CertificateResource {
         let mut params = CertificateParams::new(vec!["client.example".into()]).unwrap();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         let (start, end) = match validity {
             Validity::Current => (year - 1, year + 1),
             Validity::Future => (year + 1, year + 2),

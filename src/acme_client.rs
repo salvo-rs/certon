@@ -16,7 +16,6 @@ use std::time::Duration;
 use aws_lc_rs as crypto_provider;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use crypto_provider::rand::SystemRandom;
 use crypto_provider::signature::{self, ECDSA_P256_SHA256_FIXED_SIGNING};
 use reqwest::header::HeaderValue;
@@ -24,6 +23,8 @@ use reqwest::header::HeaderValue;
 use ring as crypto_provider;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use time::format_description::well_known::{Rfc2822, Rfc3339};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, warn};
@@ -307,7 +308,7 @@ pub struct RenewalInfo {
     /// persists it explicitly in an issuer/leaf sidecar; an unchanged window
     /// keeps the same choice across refreshes and restarts.
     #[serde(skip)]
-    pub selected_time: Option<DateTime<Utc>>,
+    pub selected_time: Option<OffsetDateTime>,
 }
 
 /// A time window within which the server suggests the certificate should be
@@ -1999,11 +2000,9 @@ impl AcmeClient {
             .and_then(|h| h.to_str().ok())
             .and_then(|value| {
                 value.parse::<u64>().ok().or_else(|| {
-                    chrono::DateTime::parse_from_rfc2822(value)
-                        .ok()
-                        .map(|date| {
-                            (date.with_timezone(&Utc) - Utc::now()).num_seconds().max(0) as u64
-                        })
+                    OffsetDateTime::parse(value, &Rfc2822).ok().map(|date| {
+                        (date - OffsetDateTime::now_utc()).whole_seconds().max(0) as u64
+                    })
                 })
             });
         let body = read_body_limited(resp, MAX_JSON_BODY_BYTES, "ACME ARI")
@@ -2015,8 +2014,8 @@ impl AcmeClient {
         })?;
         info.retry_after = retry_after;
         if let Some(window) = &info.suggested_window {
-            let start = DateTime::parse_from_rfc3339(&window.start).ok();
-            let end = DateTime::parse_from_rfc3339(&window.end).ok();
+            let start = OffsetDateTime::parse(&window.start, &Rfc3339).ok();
+            let end = OffsetDateTime::parse(&window.end, &Rfc3339).ok();
             if !matches!((start, end), (Some(start), Some(end)) if start < end) {
                 return Err(AcmeError::Certificate("ARI renewal window is invalid".into()).into());
             }

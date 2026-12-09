@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Duration, Utc};
 use rcgen::{CertificateParams, KeyPair, SigningKey};
 use sha1::{Digest, Sha1};
+use time::{Duration, OffsetDateTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -20,8 +20,17 @@ fn der(tag: u8, value: &[u8]) -> Vec<u8> {
     out.extend_from_slice(value);
     out
 }
-fn time(value: DateTime<Utc>) -> Vec<u8> {
-    der(0x18, value.format("%Y%m%d%H%M%SZ").to_string().as_bytes())
+fn time(value: OffsetDateTime) -> Vec<u8> {
+    let formatted = format!(
+        "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+        value.year(),
+        u8::from(value.month()),
+        value.day(),
+        value.hour(),
+        value.minute(),
+        value.second(),
+    );
+    der(0x18, formatted.as_bytes())
 }
 
 struct Fixture {
@@ -31,14 +40,14 @@ struct Fixture {
     other_der: Vec<u8>,
     pem: Vec<u8>,
     target_key_pem: String,
-    produced_at: DateTime<Utc>,
+    produced_at: OffsetDateTime,
 }
 impl Fixture {
     fn new(url: &str) -> Self {
         Self::with_name(url, "target.example")
     }
     fn with_name(url: &str, name: &str) -> Self {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ca = CertificateParams::new(vec!["probe-ca".into()]).unwrap();
         ca.distinguished_name
             .push(rcgen::DnType::CommonName, "Batch OCSP CA");
@@ -77,12 +86,15 @@ impl Fixture {
                 &[1, 3, 6, 1, 5, 5, 7, 1, 24],
                 vec![0x30, 3, 2, 1, 5],
             ));
-        let target_key = KeyPair::generate().unwrap();
+        let target_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let target = leaf.signed_by(&target_key, &issuer).unwrap();
         let mut other = CertificateParams::new(vec!["other.example".into()]).unwrap();
         other.serial_number = Some(124u64.into());
         let other = other
-            .signed_by(&KeyPair::generate().unwrap(), &issuer)
+            .signed_by(
+                &KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+                &issuer,
+            )
             .unwrap();
         let pem = format!("{}{}", target.pem(), root.pem()).into_bytes();
         Self {
@@ -92,7 +104,7 @@ impl Fixture {
             other_der: other.der().to_vec(),
             pem,
             target_key_pem: target_key.serialize_pem(),
-            produced_at: Utc::now(),
+            produced_at: OffsetDateTime::now_utc(),
         }
     }
     fn single(&self, spec: &Single) -> Vec<u8> {
@@ -209,8 +221,8 @@ enum Identity {
 struct Single {
     id: Identity,
     status: u8,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
     invalid_time: bool,
     status_der: Option<Vec<u8>>,
 }
@@ -219,8 +231,8 @@ impl Single {
         Self {
             id,
             status: 0,
-            start: Utc::now() - Duration::minutes(1),
-            end: Utc::now() + Duration::hours(4),
+            start: OffsetDateTime::now_utc() - Duration::minutes(1),
+            end: OffsetDateTime::now_utc() + Duration::hours(4),
             invalid_time: false,
             status_der: None,
         }
@@ -318,8 +330,8 @@ async fn stale_unrelated_status_does_not_expire_the_fresh_target() {
     let server = Server::new().await;
     let fixture = Fixture::new(&server.url);
     let mut other = Single::new(Identity::Other);
-    other.start = Utc::now() - Duration::days(2);
-    other.end = Utc::now() - Duration::days(1);
+    other.start = OffsetDateTime::now_utc() - Duration::days(2);
+    other.end = OffsetDateTime::now_utc() - Duration::days(1);
     other.status = 1;
     server
         .responses
@@ -403,11 +415,11 @@ async fn target_freshness_status_and_complete_envelope_signature_are_still_enfor
         let mut changed = target.clone();
         match mode {
             "expired" => {
-                changed.start = Utc::now() - Duration::days(2);
-                changed.end = Utc::now() - Duration::days(1);
+                changed.start = OffsetDateTime::now_utc() - Duration::days(2);
+                changed.end = OffsetDateTime::now_utc() - Duration::days(1);
             }
             "future" => {
-                changed.start = Utc::now() + Duration::hours(1);
+                changed.start = OffsetDateTime::now_utc() + Duration::hours(1);
             }
             "backwards" => {
                 changed.end = changed.start - Duration::hours(1);
@@ -463,7 +475,7 @@ async fn moderate_batch_preserves_one_original_raw_envelope() {
 async fn signed_implicit_revoked_info_keeps_its_time_and_optional_reason() {
     let server = Server::new().await;
     let fixture = Fixture::new(&server.url);
-    let revoked_at = Utc::now() - Duration::days(1);
+    let revoked_at = OffsetDateTime::now_utc() - Duration::days(1);
     for reason in [None, Some(1), Some(6), Some(10)] {
         let mut payload = time(revoked_at);
         if let Some(reason) = reason {
@@ -479,10 +491,13 @@ async fn signed_implicit_revoked_info_keeps_its_time_and_optional_reason() {
         assert_eq!(parsed.raw, raw);
         assert_eq!(parsed.status, certon::ocsp::OcspStatus::Revoked);
         assert_eq!(
-            parsed.revoked_at.map(|time| time.timestamp()),
-            Some(revoked_at.timestamp())
+            parsed.revoked_at.map(|time| time.unix_timestamp()),
+            Some(revoked_at.unix_timestamp())
         );
-        assert_ne!(parsed.this_update.timestamp(), revoked_at.timestamp());
+        assert_ne!(
+            parsed.this_update.unix_timestamp(),
+            revoked_at.unix_timestamp()
+        );
     }
 }
 
@@ -494,7 +509,7 @@ async fn signed_bad_revocation_time_still_retains_the_revoked_status() {
         Vec::new(),
         der(0x05, &[]),
         der(0x18, b"invalid-time"),
-        der(0x30, &time(Utc::now())),
+        der(0x30, &time(OffsetDateTime::now_utc())),
         vec![0x18, 0x0f, b'2'],
     ] {
         let mut revoked = Single::new(Identity::Target);
@@ -515,7 +530,7 @@ async fn signed_bad_revocation_time_still_retains_the_revoked_status() {
 async fn changing_the_revocation_time_without_resigning_is_rejected() {
     let server = Server::new().await;
     let fixture = Fixture::new(&server.url);
-    let revoked_at = Utc::now() - Duration::days(1);
+    let revoked_at = OffsetDateTime::now_utc() - Duration::days(1);
     let mut revoked = Single::new(Identity::Target);
     revoked.status = 1;
     revoked.status_der = Some(der(0xa1, &time(revoked_at)));
@@ -782,8 +797,8 @@ async fn recover_expired_good(api: &str) {
         certon::Certificate::from_pem(&fixture.pem, fixture.target_key_pem.as_bytes()).unwrap();
     assert!(!parsed.needs_renewal(1.0 / 3.0));
     let mut short = Single::new(Identity::Target);
-    short.start = Utc::now() - Duration::seconds(1);
-    short.end = Utc::now() + Duration::seconds(6);
+    short.start = OffsetDateTime::now_utc() - Duration::seconds(1);
+    short.end = OffsetDateTime::now_utc() + Duration::seconds(6);
     let initial = fixture.response(&[short.clone()]);
     server.responses.lock().unwrap().push_back(initial.clone());
     storage
@@ -799,7 +814,7 @@ async fn recover_expired_good(api: &str) {
         "initial signed Good must serve"
     );
     tokio::time::sleep(
-        (short.end - Utc::now()).to_std().unwrap_or_default()
+        std::time::Duration::try_from(short.end - OffsetDateTime::now_utc()).unwrap_or_default()
             + std::time::Duration::from_millis(50),
     )
     .await;

@@ -6,8 +6,8 @@ use certon::{
     CertIssuer, CertManager, CertStore, CertificateResource, FileStorage, IssuedCertificate,
     KeyValueCertStore, OcspConfig, Result, Storage,
 };
-use chrono::Datelike;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PublicKeyData};
+use time::OffsetDateTime;
 use x509_parser::prelude::FromDer;
 
 struct CsrPublicKey(Vec<u8>);
@@ -70,11 +70,15 @@ impl CertIssuer for Issuer {
                 .to_vec(),
         );
         let mut params = CertificateParams::new(domains.to_vec()).unwrap();
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         // A successful renewal must leave even the takeover test's wide 95%
         // renewal window, so later ticks cannot race another publication.
         params.not_before = rcgen::date_time_ymd(1970, 1, 1)
-            + Duration::from_secs((chrono::Utc::now().timestamp() - 60).try_into().unwrap());
+            + Duration::from_secs(
+                (OffsetDateTime::now_utc().unix_timestamp() - 60)
+                    .try_into()
+                    .unwrap(),
+            );
         params.not_after = rcgen::date_time_ymd(year + 4, 1, 1);
         let cert = params.signed_by(&public, &self.ca).unwrap();
         Ok(IssuedCertificate {
@@ -102,7 +106,7 @@ impl Fixture {
         let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
         let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
         let issuer = Arc::new(Issuer::new());
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         let resource = issuer.resource(year - 4, year + 1);
         store.save(&issuer.issuer_key(), &resource).await.unwrap();
         let manager = Arc::new(
@@ -196,7 +200,7 @@ async fn maintenance_keeps_valid_leaf_when_future_or_expired_storage_and_renewal
             fixture.handshake().await,
             fixture.old.cert_chain[0].as_ref()
         );
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         let candidate = if future {
             fixture.issuer.resource(year + 1, year + 5)
         } else {
@@ -247,7 +251,7 @@ async fn maintenance_keeps_valid_leaf_when_future_or_expired_storage_and_renewal
 #[tokio::test]
 async fn maintenance_reloads_a_currently_valid_stored_leaf_without_issuance() {
     let fixture = Fixture::new().await;
-    let year = chrono::Utc::now().year();
+    let year = OffsetDateTime::now_utc().year();
     let resource = fixture.issuer.resource(year - 1, year + 4);
     let replacement =
         certon::Certificate::from_pem(&resource.certificate_pem, &resource.private_key_pem)
@@ -286,7 +290,7 @@ async fn maintenance_reloads_a_currently_valid_stored_leaf_without_issuance() {
 async fn public_reload_rejects_future_and_expired_leaves_before_replacing_live_cache() {
     for state in ["future", "expired", "valid"] {
         let fixture = Fixture::new().await;
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         let resource = match state {
             "future" => fixture.issuer.resource(year + 1, year + 5),
             "expired" => fixture.issuer.resource(year - 3, year - 1),
@@ -334,7 +338,7 @@ async fn unmanaged_import_is_taken_over_and_renewed_by_real_maintenance() {
     let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
     let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
     let issuer = Arc::new(Issuer::new());
-    let year = chrono::Utc::now().year();
+    let year = OffsetDateTime::now_utc().year();
     let resource = issuer.resource(year - 1, year + 4);
     store.save(&issuer.issuer_key(), &resource).await.unwrap();
     let manager = Arc::new(

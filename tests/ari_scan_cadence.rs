@@ -6,7 +6,7 @@ use std::time::Duration;
 use certon::{
     CacheOptions, CertCache, CertManager, Certificate, KeyInfo, OcspConfig, Result, Storage,
 };
-use chrono::{DateTime, Utc};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
@@ -138,11 +138,11 @@ impl<S: Subscriber> Layer<S> for ScanLayer {
     }
 }
 
-fn metadata(index: usize, selected: Option<DateTime<Utc>>) -> Certificate {
+fn metadata(index: usize, selected: Option<OffsetDateTime>) -> Certificate {
     // This isolates scheduling/storage work, not TLS or key generation. The
     // public metadata-only cache accepts absent keys; distinct leaf bytes give
     // independently indexed identities. No network, private-key work or disk IO.
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     Certificate {
         cert_chain: vec![rustls::pki_types::CertificateDer::from(
             index.to_be_bytes().to_vec(),
@@ -156,12 +156,16 @@ fn metadata(index: usize, selected: Option<DateTime<Utc>>) -> Certificate {
         hash: format!("metadata-{index}"),
         ocsp_response: None,
         ocsp_status: None,
-        not_before: now - chrono::Duration::days(1),
-        not_after: now + chrono::Duration::days(90),
+        not_before: now - TimeDuration::days(1),
+        not_after: now + TimeDuration::days(90),
         ari: selected.map(|selected| certon::RenewalInfo {
             suggested_window: Some(certon::RenewalWindow {
-                start: (selected - chrono::Duration::seconds(1)).to_rfc3339(),
-                end: (selected + chrono::Duration::seconds(1)).to_rfc3339(),
+                start: (selected - TimeDuration::seconds(1))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+                end: (selected + TimeDuration::seconds(1))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
             }),
             selected_time: Some(selected),
             retry_after: Some(3600),
@@ -176,12 +180,11 @@ async fn scenario(observed: &Arc<Observed>, n: usize, k: usize, staggered: bool,
     observed.denied.lock().unwrap().clear();
     let storage = Arc::new(Memory::default());
     let cache = CertCache::new(CacheOptions::default());
-    let first_due = Utc::now() + chrono::Duration::seconds(2);
+    let first_due = OffsetDateTime::now_utc() + TimeDuration::seconds(2);
     let mut never_due = Vec::new();
     for index in 0..n {
         let selected = (index < k).then(|| {
-            first_due
-                + chrono::Duration::milliseconds(if staggered { index as i64 * 200 } else { 0 })
+            first_due + TimeDuration::milliseconds(if staggered { index as i64 * 200 } else { 0 })
         });
         let cert = metadata(index, selected);
         if index >= k {
@@ -204,9 +207,10 @@ async fn scenario(observed: &Arc<Observed>, n: usize, k: usize, staggered: bool,
     if disabled {
         // A negative control has no callback to await. Observe it through all
         // selected points, still far before the normal ten-minute interval.
-        let last_due = first_due + chrono::Duration::milliseconds((k - 1) as i64 * 200);
+        let last_due = first_due + TimeDuration::milliseconds((k - 1) as i64 * 200);
         tokio::time::sleep(
-            (last_due - Utc::now()).to_std().unwrap_or_default() + Duration::from_millis(100),
+            Duration::try_from(last_due - OffsetDateTime::now_utc()).unwrap_or_default()
+                + Duration::from_millis(100),
         )
         .await;
     } else {
@@ -297,7 +301,10 @@ async fn denied_due_marker(observed: &Arc<Observed>, backend_error: bool) {
     observed.denied.lock().unwrap().clear();
     let storage = Arc::new(Memory::default());
     let cache = CertCache::new(CacheOptions::default());
-    let due = metadata(0, Some(Utc::now() + chrono::Duration::milliseconds(300)));
+    let due = metadata(
+        0,
+        Some(OffsetDateTime::now_utc() + TimeDuration::milliseconds(300)),
+    );
     let due_hash = due.hash.clone();
     let leaf = certon::certificates::hash_certificate_chain(&due.cert_chain[..1]);
     let key = format!("revocations/{leaf}.json");

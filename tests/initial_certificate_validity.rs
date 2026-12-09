@@ -6,8 +6,8 @@ use certon::{
     CertIssuer, CertManager, CertStore, CertificateResource, FileStorage, IssuedCertificate,
     KeyValueCertStore, OcspConfig, Result, Storage,
 };
-use chrono::Datelike;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PublicKeyData};
+use time::OffsetDateTime;
 use x509_parser::prelude::FromDer;
 
 struct CsrPublicKey(Vec<u8>);
@@ -78,11 +78,15 @@ impl CertIssuer for Issuer {
                 .to_vec(),
         );
         let mut params = CertificateParams::new(domains.to_vec()).unwrap();
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         // A successful renewal must leave even the takeover test's wide 95%
         // renewal window, so later ticks cannot race another publication.
         params.not_before = rcgen::date_time_ymd(1970, 1, 1)
-            + Duration::from_secs((chrono::Utc::now().timestamp() - 60).try_into().unwrap());
+            + Duration::from_secs(
+                (OffsetDateTime::now_utc().unix_timestamp() - 60)
+                    .try_into()
+                    .unwrap(),
+            );
         params.not_after = rcgen::date_time_ymd(year + 4, 1, 1);
         let cert = params.signed_by(&public, &self.ca).unwrap();
         Ok(IssuedCertificate {
@@ -110,7 +114,7 @@ impl Fixture {
         let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
         let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
         let issuer = Arc::new(Issuer::new());
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         let resource = issuer.resource(year - 4, year + 1);
         store.save(&issuer.issuer_key(), &resource).await.unwrap();
         let manager = Arc::new(
@@ -137,7 +141,7 @@ impl Fixture {
         }
     }
     async fn store_invalid(&self, future: bool) -> certon::Certificate {
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         let resource = if future {
             self.issuer.resource(year + 1, year + 5)
         } else {
@@ -226,7 +230,7 @@ async fn cold_repair(future: bool) {
             .await
             .unwrap();
         assert!(!current.expired());
-        assert!(current.not_before <= chrono::Utc::now());
+        assert!(current.not_before <= OffsetDateTime::now_utc());
         assert_eq!(served, current.cert_chain[0].as_ref());
     }
 }
@@ -262,7 +266,7 @@ async fn public_cache_rejects_invalid_storage_and_preserves_a_working_leaf() {
             fixture.handshake().await,
             fixture.old.cert_chain[0].as_ref()
         );
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         let valid = fixture.issuer.resource(year - 1, year + 4);
         fixture
             .store
@@ -389,7 +393,7 @@ async fn invalid_managed_siblings_remain_tracked_without_hiding_a_valid_cached_l
             // deliberately due for renewal, which background management must
             // submit even while that certificate is still valid for TLS.
             fixture.manager.cache.remove(&fixture.old.hash).await;
-            let year = chrono::Utc::now().year();
+            let year = OffsetDateTime::now_utc().year();
             let fresh = fixture.issuer.resource(year - 1, year + 4);
             fixture
                 .store
@@ -447,7 +451,7 @@ async fn current_valid_storage_is_loaded_without_extra_issuance() {
     for api in ["manage", "obtain", "cache"] {
         let fixture = Fixture::new().await;
         fixture.manager.cache.remove(&fixture.old.hash).await;
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         let resource = fixture.issuer.resource(year - 1, year + 4);
         fixture
             .store
@@ -570,7 +574,7 @@ async fn invalid_overlapping_managed_leaf_keeps_its_coverage_for_maintenance() {
     for future in [true, false] {
         let fixture = Fixture::new().await;
         fixture.manager.cache.remove(&fixture.old.hash).await;
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         let ab = fixture.issuer.resource_with_names(
             if future { year + 1 } else { year - 3 },
             if future { year + 5 } else { year - 1 },

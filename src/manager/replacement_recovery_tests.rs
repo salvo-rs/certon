@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
 use rcgen::{CertificateParams, KeyPair, PublicKeyData};
+use time::OffsetDateTime;
 use x509_parser::prelude::FromDer;
 
 use crate::{
@@ -69,10 +69,12 @@ impl Ca {
             .push(rcgen::DnType::CommonName, DOMAIN);
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let epoch = rcgen::date_time_ymd(1970, 1, 1);
-        params.not_before =
-            epoch + Duration::from_secs((Utc::now().timestamp() - seconds_ago) as u64);
-        params.not_after =
-            epoch + Duration::from_secs((Utc::now().timestamp() + 90 * 86400) as u64);
+        params.not_before = epoch
+            + Duration::from_secs(
+                (OffsetDateTime::now_utc().unix_timestamp() - seconds_ago) as u64,
+            );
+        params.not_after = epoch
+            + Duration::from_secs((OffsetDateTime::now_utc().unix_timestamp() + 90 * 86400) as u64);
         if must_staple {
             params
                 .custom_extensions
@@ -111,8 +113,8 @@ impl Ca {
             &cert.cert_chain,
             &self.key,
             status,
-            Utc::now() - chrono::Duration::minutes(1),
-            Utc::now() + chrono::Duration::hours(12),
+            OffsetDateTime::now_utc() - time::Duration::minutes(1),
+            OffsetDateTime::now_utc() + time::Duration::hours(12),
         );
         self.storage
             .store(&crate::storage::ocsp_key(DOMAIN, &cert.hash), &response)
@@ -179,8 +181,8 @@ impl CertIssuer for Ca {
             &chain,
             &self.key,
             0,
-            Utc::now() - chrono::Duration::minutes(1),
-            Utc::now() + chrono::Duration::hours(12),
+            OffsetDateTime::now_utc() - time::Duration::minutes(1),
+            OffsetDateTime::now_utc() + time::Duration::hours(12),
         );
         self.storage
             .store(
@@ -411,8 +413,8 @@ impl Fixture {
             &due.cert_chain,
             &self.ca.key,
             0,
-            Utc::now() - chrono::Duration::hours(4),
-            Utc::now() + chrono::Duration::hours(1),
+            OffsetDateTime::now_utc() - time::Duration::hours(4),
+            OffsetDateTime::now_utc() + time::Duration::hours(1),
         ));
         self.manager.cache.replace(&due.hash.clone(), due).await;
         self.ca.set_status(&self.a, 1).await;
@@ -913,7 +915,7 @@ async fn skipped_admission_preserves_verified_revocation_without_promoting_the_e
     assert_eq!(current.ocsp_status, Some(crate::ocsp::OcspStatus::Revoked));
     assert_eq!(updates.load(Ordering::SeqCst), 1);
     assert!(changed.has_changed().unwrap());
-    assert!(fixture.manager.cache.next_ocsp_deadline().unwrap() > Utc::now());
+    assert!(fixture.manager.cache.next_ocsp_deadline().unwrap() > OffsetDateTime::now_utc());
     assert!(handshake(&fixture.manager, &fixture.ca).await.is_err());
     changed.borrow_and_update();
     assert!(

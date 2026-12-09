@@ -59,7 +59,7 @@ impl Storage for Markers {
 }
 
 fn certificate(id: u8) -> Certificate {
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     Certificate {
         cert_chain: vec![vec![id].into()],
         private_key_der: None,
@@ -71,8 +71,8 @@ fn certificate(id: u8) -> Certificate {
         hash: format!("chain-{id}"),
         ocsp_response: None,
         ocsp_status: None,
-        not_before: now - chrono::Duration::days(89),
-        not_after: now + chrono::Duration::days(1),
+        not_before: now - time::Duration::days(89),
+        not_after: now + time::Duration::days(1),
         ari: None,
     }
 }
@@ -461,11 +461,15 @@ async fn successful_storage_reload_clears_history_for_same_leaf_chains_and_repla
         if same_leaf {
             old.cert_chain.push(old.cert_chain[0].clone());
             old.hash = crate::certificates::hash_certificate_chain(&old.cert_chain);
-            let selected = chrono::Utc::now() - chrono::Duration::seconds(2);
+            let selected = time::OffsetDateTime::now_utc() - time::Duration::seconds(2);
             old.ari = Some(crate::RenewalInfo {
                 suggested_window: Some(crate::RenewalWindow {
-                    start: (selected - chrono::Duration::seconds(1)).to_rfc3339(),
-                    end: (selected + chrono::Duration::seconds(1)).to_rfc3339(),
+                    start: (selected - time::Duration::seconds(1))
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap(),
+                    end: (selected + time::Duration::seconds(1))
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap(),
                 }),
                 selected_time: Some(selected),
                 ..Default::default()
@@ -543,8 +547,8 @@ async fn successful_callback_replacement_clears_history_and_new_due_leaf_is_inde
 async fn ari_moving_future_during_marker_wait_does_not_create_a_failure_penalty() {
     let cache = CertCache::new(Default::default());
     let mut cert = certificate(8);
-    cert.not_before = chrono::Utc::now() - chrono::Duration::days(70);
-    cert.not_after = chrono::Utc::now() + chrono::Duration::days(20);
+    cert.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(70);
+    cert.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(20);
     cache.add(cert.clone()).await;
     let markers = Arc::new(Markers::default());
     let gate = Arc::new(MarkerGate {
@@ -595,15 +599,19 @@ async fn ari_moving_future_during_marker_wait_does_not_create_a_failure_penalty(
     })
     .await
     .unwrap();
-    let selected = chrono::Utc::now() + chrono::Duration::seconds(5);
+    let selected = time::OffsetDateTime::now_utc() + time::Duration::seconds(5);
     let leaf = crate::storage::certificate_leaf_hash(&cert).unwrap();
     cache.update_ari(
         &cert.issuer_key,
         &leaf,
         Some(crate::RenewalInfo {
             suggested_window: Some(crate::RenewalWindow {
-                start: (selected - chrono::Duration::seconds(1)).to_rfc3339(),
-                end: (selected + chrono::Duration::seconds(1)).to_rfc3339(),
+                start: (selected - time::Duration::seconds(1))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+                end: (selected + time::Duration::seconds(1))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
             }),
             selected_time: Some(selected),
             ..Default::default()
@@ -620,7 +628,7 @@ async fn ari_moving_future_during_marker_wait_does_not_create_a_failure_penalty(
     })
     .await
     .expect("the new ARI selected point must not acquire a spurious 60-second failure delay");
-    assert!(chrono::Utc::now() >= selected);
+    assert!(time::OffsetDateTime::now_utc() >= selected);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(markers.reads.load(Ordering::SeqCst), 2);
     cache.stop_and_wait().await;
@@ -691,8 +699,8 @@ async fn permanent_callback_errors_never_retry_more_often_than_the_renewal_inter
 async fn same_leaf_ari_changes_do_not_shorten_an_existing_failure_deadline() {
     let cache = CertCache::new(Default::default());
     let mut cert = certificate(10);
-    cert.not_before = chrono::Utc::now() - chrono::Duration::days(70);
-    cert.not_after = chrono::Utc::now() + chrono::Duration::days(20);
+    cert.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(70);
+    cert.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(20);
     cache.add(cert.clone()).await;
     let calls = Arc::new(AtomicUsize::new(0));
     let markers = Arc::new(Markers::default());
@@ -704,14 +712,18 @@ async fn same_leaf_ari_changes_do_not_shorten_an_existing_failure_deadline() {
     let deadline = backoff.deadline().unwrap();
     let leaf = crate::storage::certificate_leaf_hash(&cert).unwrap();
     for offset in [5, -5] {
-        let selected = chrono::Utc::now() + chrono::Duration::seconds(offset);
+        let selected = time::OffsetDateTime::now_utc() + time::Duration::seconds(offset);
         cache.update_ari(
             &cert.issuer_key,
             &leaf,
             Some(crate::RenewalInfo {
                 suggested_window: Some(crate::RenewalWindow {
-                    start: (selected - chrono::Duration::seconds(1)).to_rfc3339(),
-                    end: (selected + chrono::Duration::seconds(1)).to_rfc3339(),
+                    start: (selected - time::Duration::seconds(1))
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap(),
+                    end: (selected + time::Duration::seconds(1))
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap(),
                 }),
                 selected_time: Some(selected),
                 ..Default::default()

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::{Duration as ChronoDuration, Utc};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::io::AsyncWriteExt;
 
 use super::tests::{read_ocsp_request, signed_certificate};
@@ -35,8 +35,8 @@ impl Fixture {
             &cert.cert_chain,
             &issuer,
             0,
-            Utc::now() - ChronoDuration::hours(49),
-            Utc::now() + ChronoDuration::seconds(remaining),
+            OffsetDateTime::now_utc() - TimeDuration::hours(49),
+            OffsetDateTime::now_utc() + TimeDuration::seconds(remaining),
         );
         cert.ocsp_status = Some(ocsp::OcspStatus::Good);
         cert.ocsp_response = Some(raw.clone());
@@ -108,8 +108,8 @@ impl Fixture {
         crate::cache::tests::force_ocsp_due(&self.cache, &self.cert.hash);
     }
 
-    fn delay(&self) -> ChronoDuration {
-        self.cache.next_ocsp_deadline().unwrap() - Utc::now()
+    fn delay(&self) -> TimeDuration {
+        self.cache.next_ocsp_deadline().unwrap() - OffsetDateTime::now_utc()
     }
 
     fn respond(&self, status: u16, raw: Vec<u8>) {
@@ -121,8 +121,8 @@ impl Fixture {
             &self.cert.cert_chain,
             &self.issuer,
             status,
-            Utc::now() - ChronoDuration::hours(49),
-            Utc::now() + ChronoDuration::seconds(remaining),
+            OffsetDateTime::now_utc() - TimeDuration::hours(49),
+            OffsetDateTime::now_utc() + TimeDuration::seconds(remaining),
         )
     }
 }
@@ -131,7 +131,7 @@ impl Fixture {
 async fn long_lived_unchanged_good_refreshes_back_off_and_index_gates_network_work() {
     let fixture = Fixture::new(47 * 3600).await;
     assert!(
-        fixture.cache.next_ocsp_deadline().unwrap() < Utc::now(),
+        fixture.cache.next_ocsp_deadline().unwrap() < OffsetDateTime::now_utc(),
         "first midpoint refresh must remain due"
     );
     for (step, maximum) in [(1, 60), (2, 120), (3, 240), (4, 300), (5, 300)] {
@@ -140,7 +140,7 @@ async fn long_lived_unchanged_good_refreshes_back_off_and_index_gates_network_wo
         }
         fixture.refresh().await;
         assert_eq!(fixture.calls.load(Ordering::SeqCst), step);
-        let delay = fixture.delay().num_milliseconds();
+        let delay = fixture.delay().whole_milliseconds();
         assert!(
             delay >= maximum * 800 - 1000 && delay <= maximum * 1000,
             "step={step} delay={delay}"
@@ -170,18 +170,18 @@ async fn long_lived_unchanged_good_refreshes_back_off_and_index_gates_network_wo
 async fn changed_good_network_failures_and_invalid_signatures_do_not_receive_unchanged_backoff() {
     let fixture = Fixture::new(47 * 3600).await;
     fixture.refresh().await;
-    assert!(fixture.delay() > ChronoDuration::seconds(45));
+    assert!(fixture.delay() > TimeDuration::seconds(45));
     let changed = fixture.signed(0, 46 * 3600);
     fixture.respond(200, changed.clone());
     fixture.force_due();
     fixture.refresh().await;
-    assert!(fixture.delay() <= ChronoDuration::seconds(30));
+    assert!(fixture.delay() <= TimeDuration::seconds(30));
     let boundary = Fixture::new(3620).await;
     boundary.refresh().await;
     assert_eq!(boundary.calls.load(Ordering::SeqCst), 1);
-    assert!(boundary.delay() > ChronoDuration::zero());
+    assert!(boundary.delay() > TimeDuration::ZERO);
     assert!(
-        boundary.delay() <= ChronoDuration::seconds(20),
+        boundary.delay() <= TimeDuration::seconds(20),
         "retry must enter the one-hour urgent window on time"
     );
     assert_eq!(
@@ -196,7 +196,7 @@ async fn changed_good_network_failures_and_invalid_signatures_do_not_receive_unc
     );
     fixture.force_due();
     fixture.refresh().await;
-    assert!(fixture.delay() > ChronoDuration::seconds(45));
+    assert!(fixture.delay() > TimeDuration::seconds(45));
     // Public Ok(true) still uses a fresh fallback, but it is not proof of a
     // successful network response. Signature failure follows the same policy.
     let mut invalid = changed.clone();
@@ -205,7 +205,7 @@ async fn changed_good_network_failures_and_invalid_signatures_do_not_receive_unc
         fixture.respond(status, raw);
         fixture.force_due();
         fixture.refresh().await;
-        assert!(fixture.delay() <= ChronoDuration::seconds(30));
+        assert!(fixture.delay() <= TimeDuration::seconds(30));
         assert_eq!(
             fixture
                 .cache
@@ -220,8 +220,8 @@ async fn changed_good_network_failures_and_invalid_signatures_do_not_receive_unc
         fixture.force_due();
         fixture.refresh().await;
         assert!(
-            fixture.delay() > ChronoDuration::seconds(45)
-                && fixture.delay() <= ChronoDuration::seconds(60),
+            fixture.delay() > TimeDuration::seconds(45)
+                && fixture.delay() <= TimeDuration::seconds(60),
             "failed refresh must reset the streak"
         );
     }
@@ -233,11 +233,11 @@ async fn urgent_good_unknown_and_revoked_responses_keep_short_retries_and_revoca
     let fixture = Fixture::new(1800).await;
     fixture.refresh().await;
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
-    assert!(fixture.delay() <= ChronoDuration::seconds(30));
+    assert!(fixture.delay() <= TimeDuration::seconds(30));
     fixture.respond(200, fixture.signed(2, 47 * 3600));
     fixture.force_due();
     fixture.refresh().await;
-    assert!(fixture.delay() <= ChronoDuration::seconds(30));
+    assert!(fixture.delay() <= TimeDuration::seconds(30));
     assert!(
         fixture
             .cache
@@ -254,7 +254,7 @@ async fn urgent_good_unknown_and_revoked_responses_keep_short_retries_and_revoca
     revoked.refresh().await;
     assert_eq!(revoked.calls.load(Ordering::SeqCst), 1);
     assert!(revoked.cache.resolve(&revoked.cert.names[0]).is_none());
-    assert!(revoked.delay() <= ChronoDuration::seconds(30));
+    assert!(revoked.delay() <= TimeDuration::seconds(30));
     revoked.respond(200, revoked.raw.clone());
     revoked.force_due();
     revoked.refresh().await;
@@ -289,7 +289,7 @@ async fn cancelled_or_superseded_network_work_cannot_extend_a_newer_publication(
         if cancel {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
-            assert!(fixture.cache.next_ocsp_deadline().unwrap() < Utc::now());
+            assert!(fixture.cache.next_ocsp_deadline().unwrap() < OffsetDateTime::now_utc());
         } else {
             // Publish the same signed bytes while the old HTTP request waits.
             // Byte equality alone must not authorize the longer retry.
@@ -304,7 +304,7 @@ async fn cancelled_or_superseded_network_work_cannot_extend_a_newer_publication(
                 .unwrap();
             fixture.gate.add_permits(1);
             task.await.unwrap();
-            assert!(fixture.delay() <= ChronoDuration::seconds(30));
+            assert!(fixture.delay() <= TimeDuration::seconds(30));
         }
     }
 }

@@ -146,6 +146,7 @@ pub(crate) fn install_crypto_provider() {
     }
     #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
     {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 }

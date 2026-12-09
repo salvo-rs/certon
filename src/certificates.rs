@@ -20,7 +20,7 @@
 use std::net::IpAddr;
 use std::path::Path;
 
-use chrono::{DateTime, Duration as ChronoDuration, Timelike, Utc};
+use ::time::{Duration as TimeDuration, OffsetDateTime};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
 use x509_parser::prelude::*;
@@ -125,10 +125,10 @@ pub struct Certificate {
     pub ocsp_status: Option<OcspStatus>,
 
     /// The `notAfter` timestamp of the leaf certificate.
-    pub not_after: DateTime<Utc>,
+    pub not_after: OffsetDateTime,
 
     /// The `notBefore` timestamp of the leaf certificate.
-    pub not_before: DateTime<Utc>,
+    pub not_before: OffsetDateTime,
 
     /// ACME Renewal Information (ARI), if available from the issuer.
     ///
@@ -173,12 +173,12 @@ impl Certificate {
     /// Returns `true` if the certificate has expired (its `notAfter` time,
     /// adjusted for ASN.1 second-resolution, is in the past).
     pub fn expired(&self) -> bool {
-        Utc::now() > expires_at(self.not_after)
+        OffsetDateTime::now_utc() > expires_at(self.not_after)
     }
 
     /// Returns the total lifetime of the certificate (from `notBefore` to
     /// `notAfter`).
-    pub fn lifetime(&self) -> ChronoDuration {
+    pub fn lifetime(&self) -> TimeDuration {
         self.not_after - self.not_before
     }
 
@@ -198,17 +198,17 @@ impl Certificate {
     }
 
     pub(crate) fn needs_renewal_with_ari(&self, renewal_window_ratio: f64, use_ari: bool) -> bool {
-        self.needs_renewal_at(renewal_window_ratio, use_ari, Utc::now())
+        self.needs_renewal_at(renewal_window_ratio, use_ari, OffsetDateTime::now_utc())
     }
 
     fn needs_renewal_at(
         &self,
         renewal_window_ratio: f64,
         use_ari: bool,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> bool {
         let lifetime = self.lifetime();
-        if lifetime <= ChronoDuration::zero()
+        if lifetime <= TimeDuration::ZERO
             || self.not_before > now
             || now > expires_at(self.not_after)
         {
@@ -217,10 +217,10 @@ impl Certificate {
 
         // Keep the existing safety override, but never start it before the
         // default renewal window merely because the entire lifetime is short.
-        let default_window = ChronoDuration::seconds(
-            (lifetime.num_seconds() as f64 * DEFAULT_RENEWAL_WINDOW_RATIO) as i64,
+        let default_window = TimeDuration::seconds(
+            (lifetime.whole_seconds() as f64 * DEFAULT_RENEWAL_WINDOW_RATIO) as i64,
         );
-        let emergency_window = ChronoDuration::hours(EMERGENCY_RENEWAL_HOURS).min(default_window);
+        let emergency_window = TimeDuration::hours(EMERGENCY_RENEWAL_HOURS).min(default_window);
         let remaining = expires_at(self.not_after) - now;
         if remaining < emergency_window {
             return true;
@@ -289,8 +289,8 @@ impl Certificate {
         let names = extract_names(&leaf)?;
 
         // Extract validity period.
-        let not_before = asn1_time_to_chrono(leaf.validity().not_before)?;
-        let not_after = asn1_time_to_chrono(leaf.validity().not_after)?;
+        let not_before = asn1_time_to_offset_datetime(leaf.validity().not_before)?;
+        let not_after = asn1_time_to_offset_datetime(leaf.validity().not_after)?;
 
         // Compute hash of the entire chain.
         let hash = hash_certificate_chain(&cert_ders);
@@ -378,8 +378,8 @@ impl Certificate {
         })?;
 
         let names = extract_names(&leaf)?;
-        let not_before = asn1_time_to_chrono(leaf.validity().not_before)?;
-        let not_after = asn1_time_to_chrono(leaf.validity().not_after)?;
+        let not_before = asn1_time_to_offset_datetime(leaf.validity().not_before)?;
+        let not_after = asn1_time_to_offset_datetime(leaf.validity().not_after)?;
         let hash = hash_certificate_chain(&cert_chain);
 
         let (pk_der, pk_kind) = match private_key {
@@ -452,7 +452,7 @@ pub async fn reload_managed_certificate(
         ))
         .into());
     }
-    if cert.not_before > Utc::now() {
+    if cert.not_before > OffsetDateTime::now_utc() {
         return Err(crate::error::CertError::NotYetValid(domain.to_owned()).into());
     }
     if cert.expired() {
@@ -536,21 +536,26 @@ pub async fn managed_cert_in_storage_needs_renewal(
 /// If `renewal_window_ratio` is non-positive, non-finite, or greater than one, the
 /// [`DEFAULT_RENEWAL_WINDOW_RATIO`] is used.
 pub fn currently_in_renewal_window(
-    not_before: DateTime<Utc>,
-    not_after: DateTime<Utc>,
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
     renewal_window_ratio: f64,
 ) -> bool {
-    currently_in_renewal_window_at(not_before, not_after, renewal_window_ratio, Utc::now())
+    currently_in_renewal_window_at(
+        not_before,
+        not_after,
+        renewal_window_ratio,
+        OffsetDateTime::now_utc(),
+    )
 }
 
 fn currently_in_renewal_window_at(
-    not_before: DateTime<Utc>,
-    not_after: DateTime<Utc>,
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
     renewal_window_ratio: f64,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
 ) -> bool {
     let lifetime = not_after - not_before;
-    if lifetime.num_seconds() <= 0 {
+    if lifetime.whole_seconds() <= 0 {
         return false;
     }
 
@@ -563,8 +568,8 @@ fn currently_in_renewal_window_at(
         renewal_window_ratio
     };
 
-    let renewal_window_secs = (lifetime.num_seconds() as f64 * ratio) as i64;
-    let renewal_window = ChronoDuration::seconds(renewal_window_secs);
+    let renewal_window_secs = (lifetime.whole_seconds() as f64 * ratio) as i64;
+    let renewal_window = TimeDuration::seconds(renewal_window_secs);
     let renewal_start = not_after - renewal_window;
 
     now > renewal_start
@@ -580,10 +585,11 @@ fn currently_in_renewal_window_at(
 /// The extra fraction of a second of validity beyond
 /// `not_after` is included by truncating to the second and adding one
 /// second.
-fn expires_at(not_after: DateTime<Utc>) -> DateTime<Utc> {
-    // Truncate sub-second precision, then add 1 second.
-    let truncated = not_after.with_nanosecond(0).unwrap_or(not_after);
-    truncated + ChronoDuration::seconds(1)
+fn expires_at(not_after: OffsetDateTime) -> OffsetDateTime {
+    // Truncate sub-second precision, then add 1 second (saturating at the
+    // maximum representable timestamp, e.g. 9999-12-31T23:59:59Z).
+    let truncated = not_after.replace_nanosecond(0).unwrap_or(not_after);
+    truncated.saturating_add(TimeDuration::seconds(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -615,11 +621,7 @@ pub fn subject_qualifies_for_cert(subject: &str) -> bool {
 
     // Must not contain common accidental special characters.
     const BAD_CHARS: &str = "()[]{}<> \t\n\"\\!@#$%^&|;'+=";
-    if subject.chars().any(|c| BAD_CHARS.contains(c)) {
-        return false;
-    }
-
-    true
+    !subject.chars().any(|c| BAD_CHARS.contains(c))
 }
 
 /// Returns `true` if the subject name appears eligible for a certificate
@@ -908,12 +910,12 @@ fn parse_ip_from_bytes(bytes: &[u8]) -> Option<IpAddr> {
     }
 }
 
-/// Convert an `x509_parser::time::ASN1Time` into a `chrono::DateTime<Utc>`.
-fn asn1_time_to_chrono(t: x509_parser::time::ASN1Time) -> Result<DateTime<Utc>> {
+/// Convert an `x509_parser::time::ASN1Time` into a `time::OffsetDateTime`.
+fn asn1_time_to_offset_datetime(t: x509_parser::time::ASN1Time) -> Result<OffsetDateTime> {
     let epoch_secs = t.timestamp();
-    DateTime::from_timestamp(epoch_secs, 0).ok_or_else(|| {
+    OffsetDateTime::from_unix_timestamp(epoch_secs).map_err(|_| {
         CryptoError::InvalidCertificate(format!(
-            "failed to convert ASN.1 time (epoch {epoch_secs}) to DateTime"
+            "failed to convert ASN.1 time (epoch {epoch_secs}) to OffsetDateTime"
         ))
         .into()
     })
@@ -1142,8 +1144,8 @@ mod tests {
 
     #[test]
     fn renewal_window_expired_cert() {
-        let not_before = Utc::now() - ChronoDuration::days(100);
-        let not_after = Utc::now() - ChronoDuration::days(1);
+        let not_before = OffsetDateTime::now_utc() - TimeDuration::days(100);
+        let not_after = OffsetDateTime::now_utc() - TimeDuration::days(1);
         assert!(currently_in_renewal_window(
             not_before,
             not_after,
@@ -1153,8 +1155,8 @@ mod tests {
 
     #[test]
     fn renewal_window_fresh_cert() {
-        let not_before = Utc::now() - ChronoDuration::days(1);
-        let not_after = Utc::now() + ChronoDuration::days(89);
+        let not_before = OffsetDateTime::now_utc() - TimeDuration::days(1);
+        let not_after = OffsetDateTime::now_utc() + TimeDuration::days(89);
         assert!(!currently_in_renewal_window(
             not_before,
             not_after,
@@ -1165,8 +1167,8 @@ mod tests {
     #[test]
     fn renewal_window_due_cert() {
         // 90-day cert with 20 days remaining -> in the 1/3 window (30 days).
-        let not_before = Utc::now() - ChronoDuration::days(70);
-        let not_after = Utc::now() + ChronoDuration::days(20);
+        let not_before = OffsetDateTime::now_utc() - TimeDuration::days(70);
+        let not_after = OffsetDateTime::now_utc() + TimeDuration::days(20);
         assert!(currently_in_renewal_window(
             not_before,
             not_after,
@@ -1176,8 +1178,8 @@ mod tests {
 
     #[test]
     fn renewal_window_zero_ratio_uses_default() {
-        let not_before = Utc::now() - ChronoDuration::days(70);
-        let not_after = Utc::now() + ChronoDuration::days(20);
+        let not_before = OffsetDateTime::now_utc() - TimeDuration::days(70);
+        let not_after = OffsetDateTime::now_utc() + TimeDuration::days(20);
         assert!(currently_in_renewal_window(not_before, not_after, 0.0));
     }
 
@@ -1228,9 +1230,17 @@ mod tests {
 
     #[test]
     fn expires_at_adds_one_second() {
-        let t = Utc::now().with_nanosecond(0).unwrap();
+        let t = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
         let exp = expires_at(t);
-        assert_eq!(exp - t, ChronoDuration::seconds(1));
+        assert_eq!(exp - t, TimeDuration::seconds(1));
+    }
+
+    #[test]
+    fn expires_at_saturates_at_max_date_limit() {
+        // 9999-12-31T23:59:59Z — maximum valid X.509 GeneralizedTime second.
+        let max_second = OffsetDateTime::from_unix_timestamp(253_402_300_799).unwrap();
+        let exp = expires_at(max_second);
+        assert!(exp >= max_second);
     }
 
     #[test]
@@ -1399,8 +1409,8 @@ mod tests {
                     &cert.cert_chain,
                     &issuer,
                     1,
-                    Utc::now(),
-                    Utc::now() + ChronoDuration::hours(1),
+                    OffsetDateTime::now_utc(),
+                    OffsetDateTime::now_utc() + TimeDuration::hours(1),
                 );
                 storage
                     .store(

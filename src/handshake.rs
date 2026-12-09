@@ -716,13 +716,13 @@ fn reconstruct_private_key_der(cert: &Certificate) -> Result<PrivateKeyDer<'stat
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Duration as ChronoDuration, Utc};
+    use time::{Duration as TimeDuration, OffsetDateTime};
 
     use super::*;
     use crate::cache::CacheOptions;
     /// Helper: build a minimal test certificate (no real crypto material).
     fn make_test_cert(names: &[&str], hash: &str) -> Certificate {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Certificate {
             cert_chain: Vec::new(),
             private_key_der: None,
@@ -734,8 +734,8 @@ mod tests {
             hash: hash.to_string(),
             ocsp_response: None,
             ocsp_status: None,
-            not_after: now + ChronoDuration::days(90),
-            not_before: now - ChronoDuration::days(1),
+            not_after: now + TimeDuration::days(90),
+            not_before: now - TimeDuration::days(1),
             ari: None,
         }
     }

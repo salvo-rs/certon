@@ -74,8 +74,12 @@ impl Server {
                         (
                             "200 OK",
                             serde_json::json!({"suggestedWindow": {
-                                "start": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
-                                "end": (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339(),
+                                "start": (time::OffsetDateTime::now_utc() + time::Duration::days(1))
+                                    .format(&time::format_description::well_known::Rfc3339)
+                                    .unwrap(),
+                                "end": (time::OffsetDateTime::now_utc() + time::Duration::days(2))
+                                    .format(&time::format_description::well_known::Rfc3339)
+                                    .unwrap(),
                             }}),
                         )
                     }
