@@ -2,13 +2,16 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
-use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
+
+use crate::CertResolver;
 
 type Accepted = (TlsStream<TcpStream>, SocketAddr);
 
@@ -43,6 +46,7 @@ pub struct BoundTlsListener {
     /// TLS configuration for custom accept loops.
     pub acceptor: TlsAcceptor,
     limits: TlsListenerLimits,
+    waiting_resolver: Option<(Arc<rustls::ServerConfig>, Arc<CertResolver>)>,
     handshakes: Mutex<JoinSet<io::Result<Accepted>>>,
 }
 
@@ -53,6 +57,7 @@ impl BoundTlsListener {
             listener,
             acceptor,
             limits: TlsListenerLimits::default(),
+            waiting_resolver: None,
             handshakes: Mutex::new(JoinSet::new()),
         }
     }
@@ -79,8 +84,14 @@ impl BoundTlsListener {
             listener,
             acceptor,
             limits,
+            waiting_resolver: None,
             handshakes: Mutex::new(JoinSet::new()),
         })
+    }
+
+    pub(crate) fn with_waiting_resolver(mut self, resolver: Arc<CertResolver>) -> Self {
+        self.waiting_resolver = Some((self.acceptor.config().clone(), resolver));
+        self
     }
 
     /// Return the next connection with a completed TLS handshake.
@@ -117,9 +128,24 @@ impl BoundTlsListener {
                         Err(error) => return Err(error),
                     };
                     let acceptor = self.acceptor.clone();
-                    let deadline = tokio::time::Instant::now() + self.limits.handshake_timeout;
+                    let budget = self.limits.handshake_timeout;
+                    let deadline = tokio::time::Instant::now() + budget;
+                    let resolver = self.waiting_resolver.as_ref()
+                        .filter(|(config, _)| Arc::ptr_eq(config, acceptor.config()))
+                        .map(|(_, resolver)| Arc::clone(resolver));
                     handshakes.spawn(async move {
-                        let stream = tokio::time::timeout_at(deadline, acceptor.accept(stream))
+                        let stream = tokio::time::timeout_at(deadline, async move {
+                            if let Some(resolver) = resolver {
+                                let handshake = LazyConfigAcceptor::new(
+                                    rustls::server::Acceptor::default(),
+                                    stream,
+                                ).await?;
+                                resolver.prepare_handshake(handshake.client_hello(), budget).await;
+                                handshake.into_stream(acceptor.config().clone()).await
+                            } else {
+                                acceptor.accept(stream).await
+                            }
+                        })
                             .await
                             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake deadline exceeded"))??;
                         Ok((stream, address))

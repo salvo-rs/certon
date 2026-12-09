@@ -167,6 +167,7 @@ pub struct CertResolver {
     /// Optional on-demand TLS configuration. When set, the resolver can
     /// trigger background certificate acquisition for uncached names.
     on_demand: Option<Arc<OnDemandConfig>>,
+    background_on_demand: bool,
 
     cert_selection: Option<Arc<dyn CertificateSelector>>,
 
@@ -236,6 +237,7 @@ impl CertResolver {
         Self {
             cache,
             on_demand: None,
+            background_on_demand: true,
             cert_selection: None,
             default_cert: RwLock::new(None),
             default_server_name: None,
@@ -268,6 +270,7 @@ impl CertResolver {
         Self {
             cache,
             on_demand: Some(on_demand),
+            background_on_demand: true,
             cert_selection: None,
             default_cert: RwLock::new(None),
             default_server_name: None,
@@ -437,7 +440,10 @@ impl CertResolver {
 
         // Step 2: Obtain only for a true cache miss. A client advertising an
         // incompatible algorithm must not spend the issuance rate-limit budget.
-        if !cached_match && let Some(ref on_demand) = self.on_demand {
+        if self.background_on_demand
+            && !cached_match
+            && let Some(ref on_demand) = self.on_demand
+        {
             if on_demand.is_allowed(&name) {
                 self.trigger_on_demand_obtain(on_demand, &name);
                 debug!(
@@ -553,7 +559,46 @@ impl CertResolver {
         (lookup.matched, lookup.selected.map(|cached| cached.key))
     }
 
+    pub(crate) fn disable_background_obtains(&mut self) {
+        self.background_on_demand = false;
+    }
+
+    pub(crate) async fn prepare_handshake(&self, hello: ClientHello<'_>, job_timeout: Duration) {
+        if is_acme_alpn(&hello) {
+            return;
+        }
+        let Some(on_demand) = self.on_demand.as_ref() else {
+            return;
+        };
+        let Some(name) = hello.server_name().or(self.default_server_name.as_deref()) else {
+            return;
+        };
+        let name = ascii_lower(name);
+        if self.cache.resolve_with_filter(&name, |_| true).matched || !on_demand.is_allowed(&name) {
+            return;
+        }
+
+        self.start_on_demand_obtain(on_demand, &name, Some(job_timeout));
+        let done = self
+            .pending_obtains
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribe(&name);
+        if let Some(mut done) = done {
+            let _ = done.changed().await;
+        }
+    }
+
     fn trigger_on_demand_obtain(&self, on_demand: &Arc<OnDemandConfig>, name: &str) {
+        self.start_on_demand_obtain(on_demand, name, None);
+    }
+
+    fn start_on_demand_obtain(
+        &self,
+        on_demand: &Arc<OnDemandConfig>,
+        name: &str,
+        job_timeout: Option<Duration>,
+    ) {
         // Plain synchronous rustls users can serve cached/default certificates
         // without a runtime. Async acquisition requires one, so skip it there.
         if on_demand.obtain_func.is_none() {
@@ -581,7 +626,14 @@ impl CertResolver {
         let domain = name.to_owned();
         runtime.spawn(async move {
             let _work = work;
-            Self::do_on_demand_obtain(&on_demand, &domain).await;
+            let obtain = Self::do_on_demand_obtain(&on_demand, &domain);
+            if let Some(timeout) = job_timeout {
+                if tokio::time::timeout(timeout, obtain).await.is_err() {
+                    debug!(sni = %domain, "on-demand certificate obtain timed out");
+                }
+            } else {
+                obtain.await;
+            }
         });
     }
 
@@ -612,11 +664,7 @@ impl CertResolver {
 impl ResolvesServerCert for CertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         // Check for TLS-ALPN-01 ACME challenge first.
-        let is_acme_tls_alpn = client_hello
-            .alpn()
-            .is_some_and(|mut alpn| alpn.any(|proto| proto == b"acme-tls/1"));
-
-        if is_acme_tls_alpn {
+        if is_acme_alpn(&client_hello) {
             if let Some(sni) = client_hello.server_name() {
                 debug!(sni = %sni, "TLS-ALPN-01 challenge request detected");
                 if let Some(challenge_cert) = self.try_challenge_lookup(sni) {
@@ -639,6 +687,12 @@ impl ResolvesServerCert for CertResolver {
 
         self.resolve_name_for_client(client_hello.server_name(), Some(&client_hello))
     }
+}
+
+fn is_acme_alpn(hello: &ClientHello<'_>) -> bool {
+    hello
+        .alpn()
+        .is_some_and(|mut protocols| protocols.any(|protocol| protocol == b"acme-tls/1"))
 }
 
 fn ascii_lower(s: &str) -> Cow<'_, str> {
@@ -684,6 +738,20 @@ const BACKGROUND_RETRY_DELAY: Duration = Duration::from_secs(60);
 struct BackgroundTasks {
     // None means running; Some is the earliest permitted retry time.
     entries: HashMap<String, Option<Instant>>,
+    waiters: HashMap<String, tokio::sync::watch::Sender<()>>,
+}
+
+impl BackgroundTasks {
+    fn subscribe(&mut self, key: &str) -> Option<tokio::sync::watch::Receiver<()>> {
+        if !matches!(self.entries.get(key), Some(None)) {
+            return None;
+        }
+        let sender = self.waiters.entry(key.to_owned()).or_insert_with(|| {
+            let (sender, _) = tokio::sync::watch::channel(());
+            sender
+        });
+        Some(sender.subscribe())
+    }
 }
 
 struct BackgroundWork {
@@ -738,6 +806,9 @@ impl Drop for BackgroundWork {
             self.key.clone(),
             Some(Instant::now() + BACKGROUND_RETRY_DELAY),
         );
+        // Closing the channel wakes every handshake, including those that
+        // have subscribed but have not yet polled their receiver.
+        state.waiters.remove(&self.key);
     }
 }
 
