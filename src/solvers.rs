@@ -386,27 +386,34 @@ async fn bind_challenge_listeners(
         return Ok((vec![listener], addr));
     }
 
-    let v6_addr = format!("[::]:{port}");
-    match TcpListener::bind(&v6_addr).await {
-        Ok(v6) => {
-            let bound_port = v6.local_addr().map(|a| a.port()).unwrap_or(port);
-            let v4_addr = format!("0.0.0.0:{bound_port}");
-            match TcpListener::bind(&v4_addr).await {
-                Ok(v4) => Ok((vec![v6, v4], format!("[::]:{bound_port} + {v4_addr}"))),
-                Err(_) => Ok((vec![v6], format!("[::]:{bound_port}"))),
-            }
-        }
-        Err(v6_err) => {
-            let v4_addr = format!("0.0.0.0:{port}");
-            match TcpListener::bind(&v4_addr).await {
-                Ok(v4) => Ok((vec![v4], v4_addr)),
-                Err(v4_err) => {
-                    if v6_err.kind() == std::io::ErrorKind::AddrInUse {
-                        Err(v6_err)
-                    } else {
-                        Err(v4_err)
+    let v4_addr = format!("0.0.0.0:{port}");
+    match TcpListener::bind(&v4_addr).await {
+        Ok(v4) => {
+            let bound_port = v4.local_addr().map(|a| a.port()).unwrap_or(port);
+            let v4_bound = format!("0.0.0.0:{bound_port}");
+            let v6_addr = format!("[::]:{bound_port}");
+            match TcpListener::bind(&v6_addr).await {
+                Ok(v6) => Ok((vec![v4, v6], format!("{v6_addr} + {v4_bound}"))),
+                Err(v6_err) if v6_err.kind() == std::io::ErrorKind::AddrInUse => {
+                    // On dual-stack systems (e.g. Linux with IPV6_V6ONLY=0), binding
+                    // `[::]:port` covers both IPv6 and IPv4 and collides with an existing
+                    // IPv4 listener on the same port. Drop `v4` and retry `[::]:port` so
+                    // dual-stack succeeds while true `[::]:port` conflicts still fail.
+                    drop(v4);
+                    match TcpListener::bind(&v6_addr).await {
+                        Ok(v6) => Ok((vec![v6], v6_addr)),
+                        Err(err) => Err(err),
                     }
                 }
+                Err(_) => Ok((vec![v4], v4_bound)),
+            }
+        }
+        Err(v4_err) if v4_err.kind() == std::io::ErrorKind::AddrInUse => Err(v4_err),
+        Err(v4_err) => {
+            let v6_addr = format!("[::]:{port}");
+            match TcpListener::bind(&v6_addr).await {
+                Ok(v6) => Ok((vec![v6], v6_addr)),
+                Err(_) => Err(v4_err),
             }
         }
     }
