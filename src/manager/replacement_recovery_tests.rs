@@ -439,12 +439,9 @@ async fn default_maintenance_recovers_the_shared_revoked_must_staple_replacement
     fixture.schedule_revocation().await;
     let maintenance = crate::start_maintenance(&fixture.manager);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while fixture
-            .manager
-            .cache
-            .resolve(DOMAIN)
-            .is_none_or(|entry| entry.hash == fixture.a.hash || entry.hash == fixture.b.hash)
-        {
+        while fixture.manager.cache.resolve(DOMAIN).is_none_or(|entry| {
+            entry.hash.as_ref() == fixture.a.hash || entry.hash.as_ref() == fixture.b.hash
+        }) {
             tokio::task::yield_now().await;
         }
     })

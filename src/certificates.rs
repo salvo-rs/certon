@@ -204,11 +204,36 @@ impl Certificate {
     }
 
     pub(crate) fn needs_renewal_with_ari(&self, renewal_window_ratio: f64, use_ari: bool) -> bool {
-        self.needs_renewal_at(renewal_window_ratio, use_ari, OffsetDateTime::now_utc())
+        self.needs_renewal_with_ari_info(self.ari.as_ref(), renewal_window_ratio, use_ari)
     }
 
+    pub(crate) fn needs_renewal_with_ari_info(
+        &self,
+        ari: Option<&crate::RenewalInfo>,
+        renewal_window_ratio: f64,
+        use_ari: bool,
+    ) -> bool {
+        self.needs_renewal_at_with_ari(
+            ari,
+            renewal_window_ratio,
+            use_ari,
+            OffsetDateTime::now_utc(),
+        )
+    }
+
+    #[cfg(test)]
     fn needs_renewal_at(
         &self,
+        renewal_window_ratio: f64,
+        use_ari: bool,
+        now: OffsetDateTime,
+    ) -> bool {
+        self.needs_renewal_at_with_ari(self.ari.as_ref(), renewal_window_ratio, use_ari, now)
+    }
+
+    fn needs_renewal_at_with_ari(
+        &self,
+        ari: Option<&crate::RenewalInfo>,
         renewal_window_ratio: f64,
         use_ari: bool,
         now: OffsetDateTime,
@@ -238,12 +263,7 @@ impl Certificate {
             return true;
         }
 
-        if use_ari
-            && let Some(time) = self
-                .ari
-                .as_ref()
-                .and_then(|info| crate::ari::selected_time(self, info))
-        {
+        if use_ari && let Some(time) = ari.and_then(|info| crate::ari::selected_time(self, info)) {
             return now >= time;
         }
         currently_in_renewal_window_at(self.not_before, self.not_after, renewal_window_ratio, now)
@@ -1392,7 +1412,7 @@ mod tests {
             assert_eq!(result.is_ok(), good, "good={good}: {result:?}");
             let served = cache.resolve("ocsp.example.com").unwrap();
             if good {
-                assert_eq!(served.hash, cert.hash);
+                assert_eq!(served.hash.as_ref(), cert.hash);
                 assert_eq!(served.key.ocsp, Some(raw));
                 let before = cache.get_by_hash(&cert.hash).await.unwrap();
                 let mut changed = cache.subscribe_ocsp();
@@ -1447,7 +1467,7 @@ mod tests {
                     "failed admission must notify the updated revocation deadline"
                 );
             } else {
-                assert_eq!(served.hash, old);
+                assert_eq!(served.hash.as_ref(), old);
                 assert!(cache.get_by_hash(&cert.hash).await.is_none());
             }
         }

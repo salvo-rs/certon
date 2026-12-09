@@ -1180,30 +1180,32 @@ async fn check_renewals_with_backoff(
     job_queue: &JobQueue,
     backoff: &Arc<RenewalBackoff>,
 ) {
-    let (managed_certs, identities): (Vec<_>, Vec<_>) = cache
+    let entries: Vec<_> = cache
         .renewal_snapshot()
         .into_iter()
-        .map(|(cert, leaf)| {
+        .map(|(cert, leaf, ari)| {
             let identity = RenewalIdentity::with_leaf(&cert, leaf);
-            (cert, identity)
+            (cert, ari, identity)
         })
-        .unzip();
+        .collect();
+    let identities: Vec<_> = entries.iter().map(|(_, _, id)| id.clone()).collect();
     backoff.prune(&identities.iter().cloned().collect());
 
-    if managed_certs.is_empty() {
+    if entries.is_empty() {
         debug!("maintenance: no managed certificates to check for renewal");
         return;
     }
 
     debug!(
-        count = managed_certs.len(),
+        count = entries.len(),
         "maintenance: checking managed certificates for renewal",
     );
 
-    for (cert, identity) in managed_certs.iter().zip(identities) {
+    for (cert, ari, identity) in &entries {
         if cert.not_before <= time::OffsetDateTime::now_utc()
-            && !crate::ari::needs_renewal(
+            && !crate::ari::needs_renewal_with_ari(
                 cert,
+                ari.as_ref(),
                 policy.ratio,
                 policy
                     .ari_manager
@@ -1211,7 +1213,7 @@ async fn check_renewals_with_backoff(
                     .is_some_and(|manager| manager.policy.disable_ari),
             )
         {
-            backoff.suspend_if_elapsed(&identity);
+            backoff.suspend_if_elapsed(identity);
             continue;
         }
 
@@ -1222,7 +1224,7 @@ async fn check_renewals_with_backoff(
         let domain = match cert.names.first() {
             Some(name) => name.clone(),
             None => {
-                backoff.suspend_if_elapsed(&identity);
+                backoff.suspend_if_elapsed(identity);
                 warn!(
                     hash = %cert.hash,
                     "maintenance: managed certificate has no names; skipping renewal"
@@ -1234,7 +1236,7 @@ async fn check_renewals_with_backoff(
         // Admission and execution cover storage preflight as well as issuance.
         // A slow store for one domain cannot serialize all other due domains.
         let job_name = format!("renew_{}_{}", domain, identity.job_suffix());
-        let Some(attempt) = backoff.reserve(cache, identity) else {
+        let Some(attempt) = backoff.reserve(cache, identity.clone()) else {
             continue;
         };
         let cache = Arc::clone(cache);
@@ -1332,19 +1334,24 @@ fn current_renewal_candidate(
     domain: &str,
     policy: &RenewalPolicy,
 ) -> Option<Arc<Certificate>> {
-    cache.managed_certificate(&snapshot.hash).filter(|current| {
-        current.issuer_key == snapshot.issuer_key
-            && current.names.first().is_some_and(|name| name == domain)
-            && (current.not_before > time::OffsetDateTime::now_utc()
-                || crate::ari::needs_renewal(
-                    current,
-                    policy.ratio,
-                    policy
-                        .ari_manager
-                        .as_ref()
-                        .is_some_and(|manager| manager.policy.disable_ari),
-                ))
-    })
+    let disable_ari = policy
+        .ari_manager
+        .as_ref()
+        .is_some_and(|manager| manager.policy.disable_ari);
+    cache
+        .managed_certificate_with_ari(&snapshot.hash)
+        .filter(|(current, ari)| {
+            current.issuer_key == snapshot.issuer_key
+                && current.names.first().is_some_and(|name| name == domain)
+                && (current.not_before > time::OffsetDateTime::now_utc()
+                    || crate::ari::needs_renewal_with_ari(
+                        current,
+                        ari.as_ref(),
+                        policy.ratio,
+                        disable_ari,
+                    ))
+        })
+        .map(|(current, _)| current)
 }
 
 /// Check storage for a certificate that may have been renewed by another
@@ -2426,7 +2433,7 @@ mod tests {
                         let replacement = replacement.unwrap();
                         assert!(cache.get_by_hash(&hash).await.is_none());
                         let serving = cache.resolve(&domain).unwrap();
-                        assert_eq!(serving.hash, replacement.hash);
+                        assert_eq!(serving.hash.as_ref(), replacement.hash);
                         assert_eq!(serving.key.cert, replacement.cert_chain);
                         assert_eq!(cache.count().await, 1);
                     }
@@ -2447,7 +2454,7 @@ mod tests {
                     }
                     _ => {
                         let serving = cache.resolve(&domain).unwrap();
-                        assert_eq!(serving.hash, hash);
+                        assert_eq!(serving.hash.as_ref(), hash);
                         assert_eq!(
                             serving.key.ocsp,
                             successful_refresh.then_some(fresh_response)

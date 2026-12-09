@@ -38,6 +38,7 @@ aws-lc-rsa-keys = ["aws-lc-rs"]
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "fs", "macros"] }
+socket2 = "0.6"
 
 # HTTP client
 reqwest = { version = "0.13", default-features = false, features = ["json", "charset", "form"] }
