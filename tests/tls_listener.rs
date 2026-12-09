@@ -273,3 +273,101 @@ async fn listener_limits_reject_zero_or_overflowing_deadlines() {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
+
+#[tokio::test]
+async fn first_handshakes_share_one_authorized_certificate_obtain() {
+    use std::collections::HashSet;
+
+    use tokio::sync::Notify;
+
+    certon::install_default_crypto_provider();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["wait.example.com".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let certificate =
+        Certificate::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes()).unwrap();
+    let cache = CertCache::new(Default::default());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let storage_dir = tempfile::tempdir().unwrap();
+    let manager = certon::CertManager::builder()
+        .storage(Arc::new(certon::FileStorage::new(storage_dir.path())))
+        .cache(cache.clone())
+        .on_demand(Arc::new(certon::OnDemandConfig {
+            decision_func: None,
+            host_allowlist: Some(HashSet::from(["wait.example.com".into()])),
+            rate_limit: None,
+            obtain_func: Some(Arc::new({
+                let (entered, release, calls) = (entered.clone(), release.clone(), calls.clone());
+                move |name| {
+                    assert_eq!(name, "wait.example.com");
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let (entered, release, cache) =
+                        (entered.clone(), release.clone(), cache.clone());
+                    let certificate = certificate.clone();
+                    Box::pin(async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        cache.add(certificate).await;
+                        Ok(())
+                    })
+                }
+            })),
+        }))
+        .build();
+    let listener = manager
+        .bind_tls("127.0.0.1:0", Default::default())
+        .await
+        .unwrap();
+    let address = listener.listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move {
+        listener.accept().await.unwrap();
+        listener.accept().await.unwrap();
+        // Keep driving the listener for the denied request.
+        listener.accept().await
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let connector = TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let first = connector.connect(
+        "wait.example.com".try_into().unwrap(),
+        TcpStream::connect(address).await.unwrap(),
+    );
+    let second = connector.connect(
+        "WAIT.example.com".try_into().unwrap(),
+        TcpStream::connect(address).await.unwrap(),
+    );
+    let clients = tokio::spawn(async { tokio::join!(first, second) });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    assert!(!clients.is_finished());
+    release.notify_one();
+    let (first, second) = tokio::time::timeout(Duration::from_secs(3), clients)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first.is_ok());
+    assert!(second.is_ok());
+
+    let denied = connector.connect(
+        "denied.example.com".try_into().unwrap(),
+        TcpStream::connect(address).await.unwrap(),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), denied)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    accept.abort();
+}

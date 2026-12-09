@@ -2165,20 +2165,43 @@ impl CertManager {
     /// Without an explicit on-demand obtain callback, this manager performs
     /// issuance in the background; the first handshake may still fail.
     pub fn server_config(&self) -> rustls::ServerConfig {
-        self.build_server_config(None)
+        self.build_server_config(None, true).0
+    }
+
+    /// Bind a TLS listener that can wait for an authorized on-demand certificate.
+    ///
+    /// On a cache miss, the listener shares one obtain operation per name and
+    /// waits within its handshake deadline. The existing on-demand allowlist,
+    /// decision callback and rate limit apply. When acquisition finishes,
+    /// the resolver uses its usual certificate selection and fallback rules.
+    /// This behavior is provided by [`crate::BoundTlsListener::accept`].
+    pub async fn bind_tls(
+        &self,
+        addr: &str,
+        limits: crate::TlsListenerLimits,
+    ) -> Result<crate::BoundTlsListener> {
+        let (config, resolver) = self.build_server_config(None, false);
+        let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
+            Error::Other(format!("failed to bind TLS listener on {addr}: {error}"))
+        })?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let bound = crate::BoundTlsListener::with_limits(listener, acceptor, limits)
+            .map_err(|error| Error::Config(error.to_string()))?;
+        Ok(bound.with_waiting_resolver(resolver))
     }
 
     pub(crate) fn server_config_with_maintenance(
         &self,
         maintenance: tokio::task::JoinHandle<()>,
     ) -> rustls::ServerConfig {
-        self.build_server_config(Some(maintenance))
+        self.build_server_config(Some(maintenance), true).0
     }
 
     fn build_server_config(
         &self,
         maintenance: Option<tokio::task::JoinHandle<()>>,
-    ) -> rustls::ServerConfig {
+        background_on_demand: bool,
+    ) -> (rustls::ServerConfig, Arc<CertResolver>) {
         crate::install_default_crypto_provider();
         let mut resolver = if let Some(on_demand) = &self.on_demand {
             let configured = if on_demand.obtain_func.is_some() {
@@ -2214,15 +2237,19 @@ impl CertManager {
             resolver.attach_maintenance(handle);
         }
 
+        if !background_on_demand {
+            resolver.disable_background_obtains();
+        }
+        let resolver = Arc::new(resolver);
         let mut tls_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_cert_resolver(Arc::new(resolver));
+            .with_cert_resolver(resolver.clone());
 
         // Set ALPN protocols for HTTP/2, HTTP/1.1, and ACME TLS-ALPN-01.
         tls_config.alpn_protocols =
             vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"acme-tls/1".to_vec()];
 
-        tls_config
+        (tls_config, resolver)
     }
 }
 
