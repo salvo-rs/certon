@@ -120,7 +120,6 @@ impl Server {
 fn configured(server: &Server) -> (tempfile::TempDir, ZeroSslIssuer, Vec<u8>) {
     let storage = tempfile::tempdir().unwrap();
     let issuer = ZeroSslIssuer {
-        api_key: "unused-local-test-value".into(),
         inner: AcmeIssuer::builder()
             .ca(&server.directory)
             .storage(Arc::new(crate::FileStorage::new(storage.path())))

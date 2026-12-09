@@ -130,6 +130,37 @@ async fn lifecycle(domain: &str, zone: &str, relative: &str, override_name: Opti
 }
 
 #[tokio::test]
+async fn propagation_check_can_be_skipped_without_skipping_record_management() {
+    let server = Server::new("example.com.").await;
+    let (solver, provider) = configured(&server);
+    let mut solver = solver.without_propagation_check();
+    solver
+        .present("example.com", "token", "token.auth")
+        .await
+        .unwrap();
+    assert_eq!(provider.writes.load(Ordering::SeqCst), 1);
+    let lookups = server.state.queries.lock().unwrap().len();
+
+    // An invalid resolver would fail if wait tried to build a DNS client.
+    solver.resolvers = Some(Vec::new());
+    solver.propagation_delay = Some(Duration::from_secs(10));
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    solver
+        .wait("example.com", "token", "token.auth")
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(10));
+
+    solver
+        .cleanup("example.com", "token", "token.auth")
+        .await
+        .unwrap();
+    assert_eq!(provider.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.queries.lock().unwrap().len(), lookups);
+}
+
+#[tokio::test]
 async fn co_uk_and_delegated_subzones_use_soa_after_a_heuristic_guess() {
     lifecycle("example.co.uk", "example.co.uk.", "_acme-challenge.", None).await;
     lifecycle(

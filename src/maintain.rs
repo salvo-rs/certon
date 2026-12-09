@@ -1672,11 +1672,11 @@ pub async fn clean_storage(
             .map(|site| crate::storage::site_snapshot_key_from_prefix(site))
             .collect();
         let cert_pem = match crate::storage::load_certificate(storage, &issuer, &domain).await {
-            Ok(resource) => {
+            Ok(mut resource) => {
                 if crate::storage::safe_key(&resource.names_key()) != domain {
                     continue;
                 }
-                resource.certificate_pem
+                std::mem::take(&mut resource.certificate_pem)
             }
             Err(_) => {
                 // A prior cleanup may have removed the legacy sidecars before

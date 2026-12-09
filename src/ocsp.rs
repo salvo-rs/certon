@@ -20,7 +20,11 @@
 use std::collections::HashMap;
 
 use ::time::{Duration as TimeDuration, OffsetDateTime};
-use sha1::{Digest as Sha1Digest, Sha1};
+#[cfg(feature = "aws-lc-rs")]
+use aws_lc_rs as crypto_provider;
+use crypto_provider::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+use ring as crypto_provider;
 use tracing::{debug, warn};
 use x509_parser::asn1_rs::FromDer;
 use x509_parser::extensions::GeneralName;
@@ -343,7 +347,7 @@ impl OcspRefreshOutcome {
 
     pub(crate) fn confirms_good(&self, raw: &[u8]) -> bool {
         self.fetched_good
-            .is_some_and(|digest| digest == <[u8; 32]>::from(sha2::Sha256::digest(raw)))
+            .is_some_and(|digest| digest == crate::crypto::sha256(raw))
     }
 }
 
@@ -487,7 +491,7 @@ pub(crate) async fn staple_ocsp_with_outcome(
 
     cert.ocsp_status = Some(parsed.status);
     let fetched_good =
-        (parsed.status == OcspStatus::Good).then(|| sha2::Sha256::digest(&raw_response).into());
+        (parsed.status == OcspStatus::Good).then(|| crate::crypto::sha256(&raw_response));
     if parsed.status == OcspStatus::Good {
         cert.ocsp_response = Some(raw_response);
     }
@@ -1796,9 +1800,7 @@ fn der_wrap(tag: u8, content: &[u8]) -> Vec<u8> {
 
 /// Compute SHA-1 hash of the input.
 fn sha1_hash(data: &[u8]) -> Vec<u8> {
-    let mut hasher = Sha1::new();
-    hasher.update(data);
-    hasher.finalize().to_vec()
+    digest(&SHA1_FOR_LEGACY_USE_ONLY, data).as_ref().to_vec()
 }
 
 /// Check if a BER object has a specific context-specific tag number.
