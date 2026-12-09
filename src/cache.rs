@@ -311,6 +311,25 @@ impl VerifiedOcsp {
     }
 }
 
+pub(crate) async fn prepare_external_key(cert: &Certificate) -> Option<Arc<CertifiedKey>> {
+    let prepared = PreparedKey::for_certificate(cert).await;
+    if prepared.verified_status == Some(crate::ocsp::OcspStatus::Revoked) {
+        return None;
+    }
+    let fresh_staple = prepared
+        .validity
+        .is_some_and(|validity| validity.expires_at > OffsetDateTime::now_utc());
+    let key = if fresh_staple {
+        prepared.key
+    } else if prepared.must_staple {
+        None
+    } else {
+        prepared.unstapled
+    }?;
+    key.keys_match().ok()?;
+    Some(key)
+}
+
 struct PreparedKey {
     key: Option<Arc<CertifiedKey>>,
     unstapled: Option<Arc<CertifiedKey>>,

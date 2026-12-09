@@ -371,3 +371,95 @@ async fn first_handshakes_share_one_authorized_certificate_obtain() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     accept.abort();
 }
+
+#[tokio::test]
+async fn external_sources_run_in_order_and_skip_invalid_credentials() {
+    struct Source {
+        index: usize,
+        seen: Arc<std::sync::Mutex<Vec<usize>>>,
+        result: Option<Certificate>,
+    }
+
+    #[async_trait::async_trait]
+    impl certon::Manager for Source {
+        async fn get_certificate(&self, name: &str) -> certon::Result<Option<Certificate>> {
+            assert_eq!(name, "external.example.com");
+            self.seen.lock().unwrap().push(self.index);
+            if self.index == 1 {
+                return Err(certon::Error::Other("source unavailable".into()));
+            }
+            Ok(self.result.clone())
+        }
+    }
+
+    certon::install_default_crypto_provider();
+    let good = rcgen::generate_simple_self_signed(vec!["external.example.com".into()]).unwrap();
+    let good_cert = Certificate::from_pem(
+        good.cert.pem().as_bytes(),
+        good.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let wrong = rcgen::generate_simple_self_signed(vec!["wrong.example.com".into()]).unwrap();
+    let mut wrong_cert = Certificate::from_pem(
+        wrong.cert.pem().as_bytes(),
+        wrong.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    wrong_cert.names = vec!["external.example.com".into()];
+    let mut wrong_key = good_cert.clone();
+    wrong_key.private_key_der = wrong_cert.private_key_der.clone();
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sources = [
+        None,
+        None,
+        Some(wrong_cert),
+        Some(wrong_key),
+        Some(good_cert),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, result)| {
+        Arc::new(Source {
+            index,
+            result,
+            seen: seen.clone(),
+        }) as Arc<dyn certon::Manager>
+    })
+    .collect();
+    let directory = tempfile::tempdir().unwrap();
+    let manager = certon::CertManager::builder()
+        .storage(Arc::new(certon::FileStorage::new(directory.path())))
+        .certificate_managers(sources)
+        .build();
+    let listener = manager
+        .bind_tls("127.0.0.1:0", Default::default())
+        .await
+        .unwrap();
+    let address = listener.listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move { listener.accept().await });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(good.cert.der().clone()).unwrap();
+    let connector = TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    connector
+        .connect(
+            "EXTERNAL.example.com".try_into().unwrap(),
+            TcpStream::connect(address).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    accept.await.unwrap().unwrap();
+    assert_eq!(*seen.lock().unwrap(), [0, 1, 2, 3, 4]);
+    assert!(
+        manager
+            .cache
+            .get_by_name("external.example.com")
+            .await
+            .is_none()
+    );
+}

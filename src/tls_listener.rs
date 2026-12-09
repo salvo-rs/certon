@@ -140,8 +140,19 @@ impl BoundTlsListener {
                                     rustls::server::Acceptor::default(),
                                     stream,
                                 ).await?;
-                                resolver.prepare_handshake(handshake.client_hello(), budget).await;
-                                handshake.into_stream(acceptor.config().clone()).await
+                                let config = acceptor.config();
+                                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                                let config = if let Some(key) = resolver
+                                    .prepare_handshake(handshake.client_hello(), budget, remaining)
+                                    .await
+                                {
+                                    let mut config = (**config).clone();
+                                    config.cert_resolver = Arc::new(ExternalKey(key));
+                                    Arc::new(config)
+                                } else {
+                                    Arc::clone(config)
+                                };
+                                handshake.into_stream(config).await
                             } else {
                                 acceptor.accept(stream).await
                             }
@@ -169,4 +180,16 @@ fn is_transient_accept_error(error: &io::Error) -> bool {
             | io::ErrorKind::ConnectionAborted
             | io::ErrorKind::Interrupted
     )
+}
+
+#[derive(Debug)]
+struct ExternalKey(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for ExternalKey {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
 }

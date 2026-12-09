@@ -173,6 +173,7 @@ pub struct CertManager {
     pub cert_selection: Option<Arc<dyn CertificateSelector>>,
 
     key_source: Option<Arc<dyn crate::CertificateKeySource>>,
+    certificate_managers: Vec<Arc<dyn crate::Manager>>,
 
     /// Background job queue for async certificate operations.
     job_queue: Arc<JobQueue>,
@@ -217,6 +218,7 @@ pub struct CertManagerBuilder {
     subject_transformer: Option<SubjectTransformer>,
     cert_selection: Option<Arc<dyn CertificateSelector>>,
     key_source: Option<Arc<dyn crate::CertificateKeySource>>,
+    certificate_managers: Vec<Arc<dyn crate::Manager>>,
 }
 
 impl CertManagerBuilder {
@@ -286,6 +288,15 @@ impl CertManagerBuilder {
     /// source, the manager generates keys using the configured key type.
     pub fn key_source(mut self, source: Arc<dyn crate::CertificateKeySource>) -> Self {
         self.key_source = Some(source);
+        self
+    }
+
+    /// Set the ordered external certificate sources used by [`CertManager::bind_tls`].
+    ///
+    /// After a cache miss, the listener looks here before attempting on-demand
+    /// issuance. Configure the sources to serve only the names they own.
+    pub fn certificate_managers(mut self, managers: Vec<Arc<dyn crate::Manager>>) -> Self {
+        self.certificate_managers = managers;
         self
     }
 
@@ -428,6 +439,7 @@ impl CertManagerBuilder {
             subject_transformer: self.subject_transformer,
             cert_selection: self.cert_selection,
             key_source: self.key_source,
+            certificate_managers: self.certificate_managers,
             job_queue: Arc::new(JobQueue::certificate_jobs("cert_management")),
             background_retry: self.background_retry,
         })
@@ -468,6 +480,7 @@ impl CertManager {
             subject_transformer: self.subject_transformer.clone(),
             cert_selection: self.cert_selection.clone(),
             key_source: self.key_source.clone(),
+            certificate_managers: self.certificate_managers.clone(),
             job_queue: Arc::clone(&self.job_queue),
             background_retry: self.background_retry.clone(),
         }
@@ -492,6 +505,7 @@ impl CertManager {
             subject_transformer: None,
             cert_selection: None,
             key_source: None,
+            certificate_managers: Vec::new(),
         }
     }
 }
@@ -1086,7 +1100,7 @@ impl CertManager {
         Ok(cert)
     }
 
-    fn validate_certificate_name(cert: &Certificate, domain: &str) -> Result<()> {
+    pub(crate) fn validate_certificate_name(cert: &Certificate, domain: &str) -> Result<()> {
         let domain = domain.to_ascii_lowercase();
         if domain.starts_with("*.") {
             use x509_parser::prelude::FromDer;
@@ -2287,6 +2301,10 @@ impl CertManager {
 
         if !background_on_demand {
             resolver.disable_background_obtains();
+            resolver.set_certificate_managers(
+                self.certificate_managers.clone(),
+                Arc::clone(&self.storage),
+            );
         }
         let resolver = Arc::new(resolver);
         let mut tls_config = rustls::ServerConfig::builder()
