@@ -118,6 +118,57 @@ async fn cancelled_writer(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_snapshot_commits_retain_locks_without_matching_path_components() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = Arc::new(FileStorage::new(directory.path()));
+    let second: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
+    for (lock_name, key) in [
+        (
+            LOCK,
+            crate::storage::site_snapshot_key(ISSUER, &format!("{DOMAIN},second.example.com")),
+        ),
+        (
+            "acme_account_example-ca",
+            "acme/example-ca/users/example-account/snapshot.key".into(),
+        ),
+    ] {
+        let (entered, release) = gate(first.filename(&key).unwrap(), Stage::BeforeRename);
+        let writer = tokio::spawn({
+            let first = first.clone();
+            async move {
+                let _guard = crate::storage::acquire(first.clone(), lock_name)
+                    .await
+                    .unwrap();
+                first.store(&key, b"snapshot").await.unwrap();
+            }
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while first.held_locks.lock().await.contains_key(lock_name) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            crate::storage::try_acquire(second.clone(), lock_name, Duration::from_millis(50))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(release);
+        crate::storage::acquire(second.clone(), lock_name)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_commit_keeps_successor_writes_and_deletes_after_its_commit() {
     for stage in [Stage::BeforeRename, Stage::AfterRename] {
         for delete in [false, true] {

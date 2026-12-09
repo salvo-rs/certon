@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 use crate::error::{Error, Result, StorageError};
-use crate::storage::{KeyInfo, LockToken, Storage, safe_key, storage_identity_hash};
+use crate::storage::{KeyInfo, LockToken, Storage, storage_identity_hash};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -199,29 +199,6 @@ impl Drop for TemporaryWrite {
 struct HeldLock {
     token: LockToken,
     file: Arc<std::fs::File>,
-}
-
-/// Returns `true` when `lock_name` is plausibly scoped to `key` so a write
-/// only extends the OS lock for its own domain/leaf and never retains
-/// unrelated locks across `unlock`.
-fn lock_relates_to_key(lock_name: &str, key: &str) -> bool {
-    if key == lock_name {
-        return true;
-    }
-    if let Some(subject) = lock_name
-        .strip_prefix("issue_cert_")
-        .or_else(|| lock_name.strip_prefix("cert_renew_"))
-    {
-        let safe = safe_key(subject);
-        let long = storage_identity_hash(&safe);
-        return key
-            .split('/')
-            .any(|seg| seg == subject || seg == safe || seg == long);
-    }
-    if let Some(leaf) = lock_name.strip_prefix("certificate_leaf_") {
-        return key.split('/').any(|seg| seg == leaf || seg.contains(leaf));
-    }
-    key.split('/').any(|seg| seg == lock_name)
 }
 
 pub struct FileStorage {
@@ -553,10 +530,7 @@ impl Storage for FileStorage {
 
         let locks = {
             let held = self.held_locks.lock().await;
-            held.iter()
-                .filter(|(lock_name, _)| lock_relates_to_key(lock_name, key))
-                .map(|(_, entry)| Arc::clone(&entry.file))
-                .collect()
+            held.values().map(|entry| Arc::clone(&entry.file)).collect()
         };
         Self::atomic_write(&filename, value, mode, locks)
             .await
@@ -813,6 +787,8 @@ mod tests {
 
     #[test]
     fn safe_key_basic() {
+        use crate::storage::safe_key;
+
         assert_eq!(safe_key("Hello World"), "hello_world");
         assert_eq!(safe_key("*.example.com"), "wildcard_.example.com");
         assert_eq!(safe_key("a+b"), "a_plus_b");

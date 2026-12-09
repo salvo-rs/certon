@@ -749,12 +749,10 @@ impl CertificateResource {
         let mut result = names.join(",");
         const MAX_LEN: usize = 1024;
         if result.len() > MAX_LEN {
-            let digest = storage_identity_hash(&result);
-            let suffix = format!("_{digest}");
-            let prefix_limit = MAX_LEN - suffix.len();
-            let boundary = result.floor_char_boundary(prefix_limit);
-            result.truncate(boundary);
-            result.push_str(&suffix);
+            // Preserve the persisted name for existing ASCII SAN sets.
+            const SUFFIX: &str = "_trunc";
+            result.truncate(result.floor_char_boundary(MAX_LEN - SUFFIX.len()));
+            result.push_str(SUFFIX);
         }
         result
     }
@@ -1160,36 +1158,20 @@ mod tests {
         assert!(key.len() <= 1024);
         assert!(key.contains('_'));
 
-        // Distinct long lists sharing the same prefix must not collide.
-        let mut sans2 = cr.sans.clone();
-        sans2[9] = format!("{long_name}9-distinct");
-        let cr2 = CertificateResource { sans: sans2, ..cr };
-        assert_ne!(key, cr2.names_key());
+        assert!(key.ends_with("_trunc"));
     }
 
     #[test]
-    fn names_key_non_ascii_over_1024_bytes_no_panic_no_collision() {
-        // Use 3-byte UTF-8 characters so byte offset 959 falls mid-character.
-        let prefix = "测".repeat(330); // 990 bytes
-        let cr1 = CertificateResource {
-            sans: vec![format!("{prefix}a.example.com")],
+    fn names_key_truncates_on_utf8_boundary() {
+        let prefix = "测".repeat(350);
+        let cr = CertificateResource {
+            sans: vec![format!("{prefix}.example.com")],
             certificate_pem: vec![],
             private_key_pem: vec![],
             issuer_data: None,
             issuer_key: String::new(),
         };
-        let cr2 = CertificateResource {
-            sans: vec![format!("{prefix}b.example.com")],
-            certificate_pem: vec![],
-            private_key_pem: vec![],
-            issuer_data: None,
-            issuer_key: String::new(),
-        };
-        let k1 = cr1.names_key();
-        let k2 = cr2.names_key();
-        assert!(k1.len() <= 1024);
-        assert!(k2.len() <= 1024);
-        assert_ne!(k1, k2);
+        assert_eq!(cr.names_key(), format!("{}_trunc", "测".repeat(339)));
     }
 
     // -- ocsp_key ----------------------------------------------------------
