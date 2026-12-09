@@ -162,6 +162,8 @@ pub struct CertManager {
     /// Optional custom certificate selector for TLS handshakes.
     pub cert_selection: Option<Arc<dyn CertificateSelector>>,
 
+    key_source: Option<Arc<dyn crate::CertificateKeySource>>,
+
     /// Background job queue for async certificate operations.
     job_queue: Arc<JobQueue>,
     background_retry: RetryConfig,
@@ -179,6 +181,7 @@ impl std::fmt::Debug for CertManager {
             .field("on_event", &self.on_event.is_some())
             .field("subject_transformer", &self.subject_transformer.is_some())
             .field("cert_selection", &self.cert_selection.is_some())
+            .field("key_source", &self.key_source.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -202,6 +205,7 @@ pub struct CertManagerBuilder {
     on_event: Option<EventCallback>,
     subject_transformer: Option<SubjectTransformer>,
     cert_selection: Option<Arc<dyn CertificateSelector>>,
+    key_source: Option<Arc<dyn crate::CertificateKeySource>>,
 }
 
 impl CertManagerBuilder {
@@ -262,6 +266,15 @@ impl CertManagerBuilder {
     /// Set the key type for new certificate private keys.
     pub fn key_type(mut self, key_type: KeyType) -> Self {
         self.policy.key_type = key_type;
+        self
+    }
+
+    /// Supply keys for newly issued certificates and for renewals that rotate keys.
+    ///
+    /// Existing keys take precedence when reuse is enabled. Without a custom
+    /// source, the manager generates keys using the configured key type.
+    pub fn key_source(mut self, source: Arc<dyn crate::CertificateKeySource>) -> Self {
+        self.key_source = Some(source);
         self
     }
 
@@ -391,6 +404,7 @@ impl CertManagerBuilder {
             on_event: self.on_event,
             subject_transformer: self.subject_transformer,
             cert_selection: self.cert_selection,
+            key_source: self.key_source,
             job_queue: Arc::new(JobQueue::certificate_jobs("cert_management")),
             background_retry: self.background_retry,
         })
@@ -426,6 +440,7 @@ impl CertManager {
             on_event: self.on_event.clone(),
             subject_transformer: self.subject_transformer.clone(),
             cert_selection: self.cert_selection.clone(),
+            key_source: self.key_source.clone(),
             job_queue: Arc::clone(&self.job_queue),
             background_retry: self.background_retry.clone(),
         }
@@ -448,6 +463,7 @@ impl CertManager {
             on_event: None,
             subject_transformer: None,
             cert_selection: None,
+            key_source: None,
         }
     }
 }
@@ -1246,17 +1262,14 @@ impl CertManager {
             &serde_json::json!({"identifier": domain, "renewal": false}),
         )?;
 
-        // Generate or reuse private key (Task 5).
+        let domains = vec![domain.to_string()];
         let (private_key, private_key_pem) = if self.policy.reuse_private_keys {
             self.load_or_generate_private_key(domain).await?
         } else {
-            let pk = generate_private_key_async(self.policy.key_type).await?;
-            let pem = encode_private_key_pem(&pk)?;
-            (pk, pem)
+            self.generate_certificate_key(&domains).await?
         };
 
         // Generate CSR.
-        let domains = vec![domain.to_string()];
         let csr_der = generate_csr(&private_key, &domains, self.policy.must_staple)?;
 
         // Build issuer list, applying IssuerPolicy (Task 5).
@@ -1376,10 +1389,19 @@ impl CertManager {
             }
         }
 
-        // No existing key found; generate a new one.
-        let pk = generate_private_key_async(self.policy.key_type).await?;
-        let pem = encode_private_key_pem(&pk)?;
-        Ok((pk, pem))
+        self.generate_certificate_key(&[domain.to_owned()]).await
+    }
+
+    async fn generate_certificate_key(
+        &self,
+        domains: &[String],
+    ) -> Result<(crate::PrivateKey, String)> {
+        let key = match &self.key_source {
+            Some(source) => source.generate_key(domains, self.policy.key_type).await?,
+            None => generate_private_key_async(self.policy.key_type).await?,
+        };
+        let pem = encode_private_key_pem(&key)?;
+        Ok((key, pem))
     }
 }
 
@@ -1641,9 +1663,7 @@ impl CertManager {
             let key = decode_private_key_pem(pem)?;
             (key, pem.to_owned())
         } else {
-            let pk = generate_private_key_async(self.policy.key_type).await?;
-            let pem = encode_private_key_pem(&pk)?;
-            (pk, pem)
+            self.generate_certificate_key(&domains).await?
         };
 
         // Generate CSR.
