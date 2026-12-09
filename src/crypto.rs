@@ -35,7 +35,7 @@ use crypto_provider::signature::ECDSA_P521_SHA512_ASN1_SIGNING;
 use crypto_provider::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair,
 };
-#[cfg(feature = "rsa-keys")]
+#[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
 use rcgen::PKCS_RSA_SHA256;
 use rcgen::{
     CertificateParams, CustomExtension, KeyPair as RcgenKeyPair, PKCS_ECDSA_P256_SHA256,
@@ -91,13 +91,13 @@ pub enum KeyType {
     /// ECDSA using the NIST P-521 curve (a.k.a. `secp521r1`).
     EcdsaP521,
     /// RSA with a 2048-bit modulus.
-    #[cfg(feature = "rsa-keys")]
+    #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
     Rsa2048,
     /// RSA with a 4096-bit modulus.
-    #[cfg(feature = "rsa-keys")]
+    #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
     Rsa4096,
     /// RSA with an 8192-bit modulus.
-    #[cfg(feature = "rsa-keys")]
+    #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
     Rsa8192,
     /// Ed25519 (Edwards-curve Digital Signature Algorithm).
     Ed25519,
@@ -109,11 +109,11 @@ impl fmt::Display for KeyType {
             Self::EcdsaP256 => write!(f, "p256"),
             Self::EcdsaP384 => write!(f, "p384"),
             Self::EcdsaP521 => write!(f, "p521"),
-            #[cfg(feature = "rsa-keys")]
+            #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
             Self::Rsa2048 => write!(f, "rsa2048"),
-            #[cfg(feature = "rsa-keys")]
+            #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
             Self::Rsa4096 => write!(f, "rsa4096"),
-            #[cfg(feature = "rsa-keys")]
+            #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
             Self::Rsa8192 => write!(f, "rsa8192"),
             Self::Ed25519 => write!(f, "ed25519"),
         }
@@ -189,7 +189,7 @@ impl PrivateKey {
                 RcgenKeyPair::try_from(&pkcs8)
             }
             KeyType::Ed25519 => RcgenKeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &PKCS_ED25519),
-            #[cfg(feature = "rsa-keys")]
+            #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
             KeyType::Rsa2048 | KeyType::Rsa4096 | KeyType::Rsa8192 => {
                 RcgenKeyPair::from_pkcs8_der_and_sign_algo(&pkcs8, &PKCS_RSA_SHA256)
             }
@@ -253,11 +253,11 @@ pub fn generate_private_key(key_type: KeyType) -> Result<PrivateKey> {
                 .map_err(|e| CryptoError::KeyGeneration(format!("Ed25519: {e}")))?;
             doc.as_ref().to_vec()
         }
-        #[cfg(feature = "rsa-keys")]
+        #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
         KeyType::Rsa2048 => generate_rsa_pkcs8(2048)?,
-        #[cfg(feature = "rsa-keys")]
+        #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
         KeyType::Rsa4096 => generate_rsa_pkcs8(4096)?,
-        #[cfg(feature = "rsa-keys")]
+        #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
         KeyType::Rsa8192 => generate_rsa_pkcs8(8192)?,
     };
 
@@ -319,7 +319,7 @@ where
 }
 
 /// Helper: map RSA modulus bit length to [`KeyType`].
-#[cfg(all(feature = "rsa-keys", any(feature = "aws-lc-rs", feature = "rsa")))]
+#[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
 fn rsa_key_type_for_bits(bits: usize) -> KeyType {
     if bits <= 2048 {
         KeyType::Rsa2048
@@ -331,7 +331,7 @@ fn rsa_key_type_for_bits(bits: usize) -> KeyType {
 }
 
 /// Helper: generate an RSA private key as PKCS#8 DER.
-#[cfg(feature = "rsa-keys")]
+#[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
 fn generate_rsa_pkcs8(bits: usize) -> Result<Vec<u8>> {
     #[cfg(feature = "aws-lc-rs")]
     {
@@ -356,7 +356,7 @@ fn generate_rsa_pkcs8(bits: usize) -> Result<Vec<u8>> {
             .map_err(|e| CryptoError::KeyGeneration(format!("RSA-{bits} PKCS#8 encode: {e}")))?;
         Ok(doc.as_ref().to_vec())
     }
-    #[cfg(all(not(feature = "aws-lc-rs"), feature = "rsa"))]
+    #[cfg(all(not(feature = "aws-lc-rs"), feature = "rsa-keys"))]
     {
         use rsa::PrivateKey;
         use rsa::pkcs8::EncodePrivateKey;
@@ -367,15 +367,6 @@ fn generate_rsa_pkcs8(bits: usize) -> Result<Vec<u8>> {
             .to_pkcs8_der()
             .map_err(|e| CryptoError::KeyGeneration(format!("RSA-{bits} PKCS#8 encode: {e}")))?;
         Ok(doc.as_bytes().to_vec())
-    }
-    #[cfg(all(not(feature = "aws-lc-rs"), not(feature = "rsa")))]
-    {
-        let _ = bits;
-        Err(CryptoError::KeyGeneration(
-            "RSA key generation with the `ring` backend requires the `rsa` feature (or enable `aws-lc-rs`)"
-                .into(),
-        )
-        .into())
     }
 }
 
@@ -409,7 +400,7 @@ fn generate_p521_pkcs8() -> Result<Vec<u8>> {
 fn pem_tag_for(key_type: KeyType) -> &'static str {
     match key_type {
         KeyType::EcdsaP256 | KeyType::EcdsaP384 | KeyType::EcdsaP521 => "EC PRIVATE KEY",
-        #[cfg(feature = "rsa-keys")]
+        #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
         KeyType::Rsa2048 | KeyType::Rsa4096 | KeyType::Rsa8192 => "RSA PRIVATE KEY",
         KeyType::Ed25519 => "PRIVATE KEY",
     }
@@ -441,7 +432,7 @@ pub fn encode_private_key_pem(key: &PrivateKey) -> Result<String> {
             extract_ec_private_key_from_pkcs8(&key.pkcs8_der)
                 .unwrap_or_else(|| key.pkcs8_der.clone())
         }
-        #[cfg(feature = "rsa-keys")]
+        #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
         KeyType::Rsa2048 | KeyType::Rsa4096 | KeyType::Rsa8192 => {
             // Attempt to extract the PKCS#1 RSA key from PKCS#8.
             extract_rsa_private_key_from_pkcs8(&key.pkcs8_der)
@@ -482,7 +473,7 @@ fn extract_ec_private_key_from_pkcs8(pkcs8: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Extracts the inner PKCS#1 `RSAPrivateKey` from a PKCS#8 wrapper.
-#[cfg(feature = "rsa-keys")]
+#[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
 fn extract_rsa_private_key_from_pkcs8(pkcs8: &[u8]) -> Option<Vec<u8>> {
     let (_, parsed) = x509_parser::der_parser::parse_der(pkcs8).ok()?;
     let seq = parsed.as_sequence().ok()?;
@@ -523,13 +514,13 @@ pub fn decode_private_key_pem(pem_data: &str) -> Result<PrivateKey> {
 
     match tag.as_str() {
         "EC PRIVATE KEY" => decode_ec_private_key(&der),
-        #[cfg(feature = "rsa-keys")]
+        #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
         "RSA PRIVATE KEY" => decode_rsa_private_key(&der),
         // Say which build refuses it, rather than "unknown key type": the key
         // is perfectly good, this build was asked not to carry RSA.
-        #[cfg(not(feature = "rsa-keys"))]
+        #[cfg(not(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys")))]
         "RSA PRIVATE KEY" => Err(CryptoError::PemDecode(
-            "this is an RSA key, and this build of certon was compiled without the `rsa-keys` feature"
+            "this is an RSA key, and this build of certon was compiled without the `rsa-keys` or `aws-lc-rsa-keys` features"
                 .into(),
         )
         .into()),
@@ -707,7 +698,7 @@ fn validate_ec_key(pkcs8_der: &[u8], key_type: KeyType) -> Result<()> {
 }
 
 /// Decode a PKCS#1 RSA private key and convert to PKCS#8 for internal storage.
-#[cfg(feature = "rsa-keys")]
+#[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
 fn decode_rsa_private_key(pkcs1_der: &[u8]) -> Result<PrivateKey> {
     #[cfg(feature = "aws-lc-rs")]
     {
@@ -726,7 +717,7 @@ fn decode_rsa_private_key(pkcs1_der: &[u8]) -> Result<PrivateKey> {
             pkcs8_der: pkcs8_doc.as_ref().to_vec(),
         })
     }
-    #[cfg(all(not(feature = "aws-lc-rs"), feature = "rsa"))]
+    #[cfg(all(not(feature = "aws-lc-rs"), feature = "rsa-keys"))]
     {
         use rsa::PrivateKey as RsaPrivateKey;
         use rsa::pkcs1::DecodeRsaPrivateKey;
@@ -735,7 +726,7 @@ fn decode_rsa_private_key(pkcs1_der: &[u8]) -> Result<PrivateKey> {
 
         let rsa_key = RsaPrivateKey::from_pkcs1_der(pkcs1_der)
             .map_err(|e| CryptoError::PemDecode(format!("invalid PKCS#1 RSA key: {e}")))?;
-        let key_type = rsa_key_type_for_bits(rsa_key.n().bit_width());
+        let key_type = rsa_key_type_for_bits(rsa_key.n().bit_width() as usize);
         let pkcs8_doc = rsa_key
             .to_pkcs8_der()
             .map_err(|e| CryptoError::PemDecode(format!("RSA to PKCS#8 conversion: {e}")))?;
@@ -744,15 +735,6 @@ fn decode_rsa_private_key(pkcs1_der: &[u8]) -> Result<PrivateKey> {
             key_type,
             pkcs8_der: pkcs8_doc.as_bytes().to_vec(),
         })
-    }
-    #[cfg(all(not(feature = "aws-lc-rs"), not(feature = "rsa")))]
-    {
-        let _ = pkcs1_der;
-        Err(CryptoError::PemDecode(
-            "RSA key decoding with the `ring` backend requires the `rsa` feature (or enable `aws-lc-rs`)"
-                .into(),
-        )
-        .into())
     }
 }
 
@@ -802,14 +784,17 @@ fn decode_pkcs8_private_key(pkcs8_der: &[u8]) -> Result<PrivateKey> {
     }
 
     // Try RSA.
-    #[cfg(all(feature = "rsa-keys", feature = "aws-lc-rs"))]
+    #[cfg(all(
+        any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"),
+        feature = "aws-lc-rs"
+    ))]
     if let Ok(rsa_key) = aws_lc_rs::rsa::KeyPair::from_pkcs8(pkcs8_der) {
         return Ok(PrivateKey {
             key_type: rsa_key_type_for_bits(rsa_key.public_modulus_len() * 8),
             pkcs8_der: pkcs8_der.to_vec(),
         });
     }
-    #[cfg(all(feature = "rsa-keys", not(feature = "aws-lc-rs"), feature = "rsa"))]
+    #[cfg(all(feature = "rsa-keys", not(feature = "aws-lc-rs")))]
     {
         use rsa::PrivateKey as RsaPrivateKey;
         use rsa::pkcs8::DecodePrivateKey;
@@ -817,7 +802,7 @@ fn decode_pkcs8_private_key(pkcs8_der: &[u8]) -> Result<PrivateKey> {
 
         if let Ok(rsa_key) = RsaPrivateKey::from_pkcs8_der(pkcs8_der) {
             return Ok(PrivateKey {
-                key_type: rsa_key_type_for_bits(rsa_key.n().bit_width()),
+                key_type: rsa_key_type_for_bits(rsa_key.n().bit_width() as usize),
                 pkcs8_der: pkcs8_der.to_vec(),
             });
         }
@@ -1116,7 +1101,7 @@ mod tests {
         assert_eq!(decoded.key_type(), KeyType::Ed25519);
     }
 
-    #[cfg(all(feature = "rsa-keys", any(feature = "aws-lc-rs", feature = "rsa")))]
+    #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
     #[test]
     fn test_generate_and_roundtrip_rsa2048() {
         let key = generate_private_key(KeyType::Rsa2048).unwrap();
@@ -1184,7 +1169,7 @@ mod tests {
         assert_eq!(key.key_type(), KeyType::EcdsaP256);
     }
 
-    #[cfg(not(feature = "rsa-keys"))]
+    #[cfg(not(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys")))]
     #[test]
     fn an_rsa_key_says_which_build_refuses_it() {
         // "unknown key type" would send somebody looking at their key. The key
@@ -1202,7 +1187,7 @@ AAAA
         assert_eq!(KeyType::EcdsaP256.to_string(), "p256");
         assert_eq!(KeyType::EcdsaP384.to_string(), "p384");
         assert_eq!(KeyType::EcdsaP521.to_string(), "p521");
-        #[cfg(feature = "rsa-keys")]
+        #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
         {
             assert_eq!(KeyType::Rsa2048.to_string(), "rsa2048");
             assert_eq!(KeyType::Rsa4096.to_string(), "rsa4096");
@@ -1525,7 +1510,7 @@ mod async_key_generation_tests {
             KeyType::EcdsaP384,
             KeyType::EcdsaP521,
             KeyType::Ed25519,
-            #[cfg(all(feature = "rsa-keys", any(feature = "aws-lc-rs", feature = "rsa")))]
+            #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
             KeyType::Rsa2048,
         ] {
             let key = generate_private_key_async(key_type).await.unwrap();

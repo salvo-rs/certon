@@ -40,7 +40,7 @@ jobs:
           if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
       - name: Install the policy checker
         run: cargo install cargo-deny --version 0.20.2 --locked
-      - name: Audit default aws-lc-rs graph (including rsa-keys) without exceptions
+      - name: Audit default AWS-LC graph with native RSA
         run: cargo deny --locked check advisories
       - name: Audit minimal ECDSA graph without exceptions
         run: cargo deny --locked --no-default-features --features ring check advisories

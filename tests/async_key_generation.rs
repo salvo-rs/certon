@@ -1,4 +1,4 @@
-#![cfg(all(feature = "rsa-keys", any(feature = "aws-lc-rs", feature = "rsa")))]
+#![cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

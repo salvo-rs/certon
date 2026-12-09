@@ -17,7 +17,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 # Everything is on by default, so nothing changes for anybody who does not ask.
 # Turning one off is how you stop paying for something you do not use: in
 # compile time, in API surface, and in the dependency tree an auditor reads.
-default = ["aws-lc-rs", "zerossl", "dns-01", "rsa-keys"]
+default = ["aws-lc-rsa-keys", "zerossl", "dns-01"]
 
 # At least one cryptography provider must be chosen.
 aws-lc-rs = ["dep:aws-lc-rs", "rustls/aws_lc_rs", "tokio-rustls/aws_lc_rs", "rcgen/aws_lc_rs", "reqwest/rustls", "x509-parser/verify-aws"]
@@ -30,11 +30,10 @@ zerossl = []
 # is the one with a dependency tree behind it.
 dns-01 = ["dep:hickory-resolver"]
 
-# RSA certificate keys. On `aws-lc-rs` (default), RSA key generation and
-# decoding are handled natively by `aws-lc-rs` with no extra crate.
-# When using `ring` without `aws-lc-rs`, enable the `rsa` optional dependency
-# if you need RSA key generation/decoding.
-rsa-keys = []
+# Preserve RSA support for existing feature selections, including ring-only builds.
+rsa-keys = ["dep:rsa"]
+# Native RSA on AWS-LC without pulling in a second RSA implementation.
+aws-lc-rsa-keys = ["aws-lc-rs"]
 
 [dependencies]
 # Async runtime

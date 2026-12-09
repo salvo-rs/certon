@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 #[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
 use p521 as _;
-#[cfg(all(feature = "aws-lc-rs", feature = "rsa"))]
+#[cfg(all(feature = "aws-lc-rs", feature = "rsa-keys"))]
 use rsa as _;
 
 /// Install a default rustls provider while preserving an embedder's choice.
