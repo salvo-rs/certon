@@ -1,4 +1,27 @@
-# Migrating to CertManager and Policy
+# Upgrading certon
+
+## From 0.4 to 0.5
+
+Use `certon = "0.5"` in `Cargo.toml` and Rust 1.95 or newer.
+
+- Custom `Storage` implementations must return a `LockToken` from `lock`
+  and accept a reference to that token in `unlock`. If you override
+  `try_lock`, it now returns `Result<Option<LockToken>>`. Use the token to
+  release only the acquisition that owns the lock.
+- Public certificate, OCSP, ARI, and storage metadata use
+  `time::OffsetDateTime` for timestamps. `Certificate::lifetime` returns
+  `time::Duration`. Update imports and conversions in code that used the
+  corresponding `chrono` types.
+- Default RSA key operations now use the `aws-lc-rsa-keys` feature. Builds
+  with defaults disabled can use that feature with AWS-LC or retain the
+  `ring,rsa-keys` combination.
+- Use `CertManager::bind_tls` with `BoundTlsListener::accept` to wait for
+  authorized on-demand certificates and query external certificate sources
+  on the first handshake. The synchronous `CertManager::server_config`
+  continues to use background acquisition. See the
+  [TLS example](examples/on_demand_tls.rs).
+
+## From 0.3 to 0.4
 
 Version 0.4.0 requires Rust 1.95 or newer. Upgrade your toolchain and use
 `certon = "0.4"` in `Cargo.toml`. The changes since 0.3.0 are described below.
