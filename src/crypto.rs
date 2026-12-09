@@ -885,6 +885,16 @@ pub fn generate_csr(key: &PrivateKey, domains: &[String], must_staple: bool) -> 
 // StandardKeyGenerator
 // ---------------------------------------------------------------------------
 
+/// Supplies a new, exportable certificate private key to a certificate manager.
+///
+/// The requested key type is the manager policy's preference. The returned
+/// key is used to sign the CSR and is persisted with the issued certificate.
+#[async_trait::async_trait]
+pub trait CertificateKeySource: Send + Sync {
+    /// Generate a new key for the certificate's subjects.
+    async fn generate_key(&self, subjects: &[String], key_type: KeyType) -> Result<PrivateKey>;
+}
+
 /// A standard, in-memory key generator.
 ///
 /// By default it generates ECDSA P-256 keys.

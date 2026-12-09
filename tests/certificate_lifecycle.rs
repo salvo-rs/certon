@@ -1219,3 +1219,71 @@ async fn first_obtain_generates_a_key_when_reuse_is_enabled_without_a_resource()
     assert_eq!(issuer.csr_public_keys.lock().unwrap().len(), 1);
     handshake(&manager, &issuer).await;
 }
+
+struct TrackingKeySource {
+    requests: std::sync::Mutex<Vec<(Vec<String>, certon::KeyType)>>,
+    keys: std::sync::Mutex<std::collections::VecDeque<certon::PrivateKey>>,
+}
+
+#[async_trait::async_trait]
+impl certon::CertificateKeySource for TrackingKeySource {
+    async fn generate_key(
+        &self,
+        subjects: &[String],
+        key_type: certon::KeyType,
+    ) -> Result<certon::PrivateKey> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((subjects.to_vec(), key_type));
+        Ok(self
+            .keys
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected key request"))
+    }
+}
+
+#[tokio::test]
+async fn custom_key_source_supplies_keys_for_obtain_and_rotation() {
+    let directory = tempfile::tempdir().unwrap();
+    let issuer = Arc::new(TestIssuer::new());
+    let keys =
+        [0, 1].map(|_| certon::crypto::generate_private_key(certon::KeyType::EcdsaP256).unwrap());
+    let [initial_key, rotated_key] = keys.each_ref().map(|key| {
+        certon::crypto::encode_private_key_pem(key)
+            .unwrap()
+            .into_bytes()
+    });
+    let source = Arc::new(TrackingKeySource {
+        requests: Default::default(),
+        keys: std::sync::Mutex::new(keys.into()),
+    });
+    let mut manager = CertManager::builder()
+        .storage(Arc::new(FileStorage::new(directory.path())))
+        .issuers(vec![issuer.clone()])
+        .key_type(certon::KeyType::EcdsaP384)
+        .key_source(source.clone())
+        .build();
+
+    manager.obtain("example.com").await.unwrap();
+    let store = manager.certificates.clone();
+    let initial = store.load("test-ca", "example.com").await.unwrap().unwrap();
+    assert_eq!(initial.private_key_pem, initial_key);
+
+    manager.renew("example.com", true).await.unwrap();
+    let rotated = store.load("test-ca", "example.com").await.unwrap().unwrap();
+    assert_eq!(rotated.private_key_pem, rotated_key);
+
+    manager.policy.reuse_private_keys = true;
+    manager.renew("example.com", true).await.unwrap();
+    let reused = store.load("test-ca", "example.com").await.unwrap().unwrap();
+    assert_eq!(reused.private_key_pem, rotated_key);
+
+    assert_eq!(
+        *source.requests.lock().unwrap(),
+        [0, 1].map(|_| (vec!["example.com".into()], certon::KeyType::EcdsaP384)),
+    );
+    assert_eq!(issuer.calls.load(Ordering::SeqCst), 3);
+}
