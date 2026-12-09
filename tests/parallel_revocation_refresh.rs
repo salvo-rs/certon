@@ -58,11 +58,11 @@ impl Storage for GatedStorage {
     async fn stat(&self, key: &str) -> Result<certon::storage::KeyInfo> {
         self.files.stat(key).await
     }
-    async fn lock(&self, name: &str) -> Result<()> {
+    async fn lock(&self, name: &str) -> Result<certon::LockToken> {
         self.files.lock(name).await
     }
-    async fn unlock(&self, name: &str) -> Result<()> {
-        self.files.unlock(name).await
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> Result<()> {
+        self.files.unlock(name, token).await
     }
 }
 

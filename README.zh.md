@@ -319,14 +319,12 @@ impl Storage for MyDatabaseStorage {
         todo!()
     }
 
-    async fn lock(&self, name: &str) -> Result<()> {
-        // 获取分布式锁
-        Ok(())
+    async fn lock(&self, name: &str) -> Result<certon::LockToken> {
+        todo!("acquire the lock and return its ownership token")
     }
 
-    async fn unlock(&self, name: &str) -> Result<()> {
-        // 释放分布式锁
-        Ok(())
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> Result<()> {
+        todo!("release only if the active lock still has this token")
     }
 }
 ```
@@ -575,7 +573,7 @@ Certon 采用 [Apache 许可证 2.0](LICENSE) 许可。
 
 ## 可选功能
 
-默认启用 `aws-lc-rs`、`zerossl`、`dns-01` 和 `rsa-keys`，保留现有功能。
+默认启用 `aws-lc-rsa-keys`（包含 `aws-lc-rs`）、`zerossl` 和 `dns-01`。
 仅使用 ACME 和 ECDSA 时，可以禁用默认功能：
 
 ```toml
@@ -584,7 +582,8 @@ certon = { version = "0.4", default-features = false, features = ["ring"] }
 
 - `zerossl`：ZeroSSL issuer 和 REST API。
 - `dns-01`：DNS-01 solver 与 DNS 解析依赖。
-- `rsa-keys`：RSA 私钥生成与解析以及 `rsa` 依赖。
+- `aws-lc-rsa-keys`：使用 AWS-LC 原生生成和解析 RSA 私钥。
+- `rsa-keys`：保留现有配置的 RSA 支持，使用 `ring` 时通过 `rsa` 依赖生成和解析私钥。
 
-必须启用至少一个加密 provider。按需添加上述功能；关闭 `rsa-keys`
+必须启用至少一个加密 provider。按需添加上述功能；关闭两个 RSA 特性
 不会关闭 rustls 自身对 RSA 证书的支持。API 迁移请参阅 [MIGRATION.md](MIGRATION.md)。

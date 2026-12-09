@@ -40,6 +40,11 @@ compile_error!("Either the `aws-lc-rs` (default) or `ring` feature must be enabl
 
 use std::sync::Arc;
 
+#[cfg(all(feature = "aws-lc-rs", feature = "ring"))]
+use p521 as _;
+#[cfg(all(feature = "aws-lc-rs", feature = "rsa-keys"))]
+use rsa as _;
+
 /// Install a default rustls provider while preserving an embedder's choice.
 ///
 /// Useful when building rustls configurations with both provider features enabled.
@@ -86,12 +91,13 @@ pub use acme_client::{
     ari_cert_id,
 };
 pub use acme_issuer::{
-    AcmeIssuer, AcmeIssuerBuilder, CertIssuer, IssuedCertificate, Manager, PreChecker, Revoker,
+    AcmeIssuer, AcmeIssuerBuilder, CertIssuer, IssuedCertificate, Manager, PreChecker,
+    ReplacementHint, Revoker,
 };
 pub use cache::{CacheOptions, CertCache};
 pub use cert_store::{CertStore, KeyValueCertStore};
 pub use certificates::Certificate;
-pub use crypto::{KeyType, PrivateKey};
+pub use crypto::{CertificateKeySource, KeyType, PrivateKey};
 pub use error::{Error, Result};
 pub use file_storage::FileStorage;
 pub use handshake::{CertResolver, OnDemandConfig};
@@ -107,7 +113,7 @@ pub use solvers::{DistributedSolver, Http01Solver, Solver, TlsAlpn01Solver};
 #[cfg(feature = "dns-01")]
 pub use solvers::{Dns01Solver, DnsProvider};
 pub use storage::{
-    CertificateResource, KeyInfo, LockGuard, Storage, StorageKeys, acquire, try_acquire,
+    CertificateResource, KeyInfo, LockGuard, LockToken, Storage, StorageKeys, acquire, try_acquire,
 };
 pub use tls_listener::{BoundTlsListener, TlsListenerLimits};
 #[cfg(feature = "zerossl")]

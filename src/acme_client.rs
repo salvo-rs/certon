@@ -22,12 +22,12 @@ use reqwest::header::HeaderValue;
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring as crypto_provider;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, warn};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::crypto::PrivateKey;
 use crate::error::{AcmeError, Result};
@@ -473,6 +473,16 @@ impl std::fmt::Display for AcmeProblem {
 
 const ACCOUNT_DOES_NOT_EXIST: &str = "urn:ietf:params:acme:error:accountDoesNotExist";
 
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let date = OffsetDateTime::parse(value, &Rfc2822).ok()?;
+    let secs = (date - OffsetDateTime::now_utc()).whole_seconds().max(0) as u64;
+    Some(Duration::from_secs(secs))
+}
+
 fn http_response_error(
     status: reqwest::StatusCode,
     endpoint: &str,
@@ -534,9 +544,10 @@ pub struct AccountResponse {
 /// ACME account registration. The binding ties the ACME account to an
 /// existing account on the CA's system using a key identifier and an
 /// HMAC key provided out-of-band by the CA.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ExternalAccountBinding {
     /// The key ID provided by the CA.
+    #[zeroize(skip)]
     pub kid: String,
     /// The HMAC key (raw bytes) provided by the CA.
     pub hmac_key: Vec<u8>,
@@ -560,6 +571,9 @@ pub struct OrderOptions {
     pub not_after: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// RFC 9773 §5 ARI certificate identifier that this order replaces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -649,7 +663,7 @@ fn jwk_thumbprint(jwk: &Jwk) -> String {
         y: &jwk.y,
     };
     let json = serde_json::to_vec(&thumb).expect("JWK thumbprint serialization should not fail");
-    let digest = Sha256::digest(&json);
+    let digest = crate::crypto::sha256(&json);
     URL_SAFE_NO_PAD.encode(digest)
 }
 
@@ -674,7 +688,7 @@ pub fn key_authorization(token: &str, account_key: &PrivateKey) -> Result<String
 /// of this digest is the DNS TXT record value).
 pub fn key_authorization_sha256(token: &str, account_key: &PrivateKey) -> Result<Vec<u8>> {
     let ka = key_authorization(token, account_key)?;
-    Ok(Sha256::digest(ka.as_bytes()).to_vec())
+    Ok(crate::crypto::sha256(ka.as_bytes()).to_vec())
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,6 +1075,7 @@ impl AcmeClient {
                 self.cache_nonce(&resp).await;
             }
             if !status.is_success() {
+                let retry_after = parse_retry_after(resp.headers());
                 // Peek at the body to see if it's a badNonce error.
                 let resp_bytes = read_body_limited(resp, MAX_ERROR_BODY_BYTES, "ACME error")
                     .await
@@ -1097,6 +1112,24 @@ impl AcmeClient {
                 }) {
                     return Ok(None);
                 }
+
+                let is_rate_limited_problem = problem
+                    .as_ref()
+                    .is_some_and(|p| p.problem_type.ends_with("rateLimited"));
+                let is_rate_limited = is_rate_limited_problem
+                    || (status == reqwest::StatusCode::TOO_MANY_REQUESTS && retry_after.is_some());
+                if is_rate_limited {
+                    let detail = problem.map_or_else(
+                        || String::from_utf8_lossy(&resp_bytes).into_owned(),
+                        |p| p.to_string(),
+                    );
+                    return Err(AcmeError::RateLimited {
+                        retry_after,
+                        message: format!("{}: {detail}", diagnostic_endpoint(url)),
+                    }
+                    .into());
+                }
+
                 return Err(http_response_error(
                     status,
                     url,
@@ -1994,17 +2027,7 @@ impl AcmeClient {
             return Ok(None);
         }
 
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|value| {
-                value.parse::<u64>().ok().or_else(|| {
-                    OffsetDateTime::parse(value, &Rfc2822).ok().map(|date| {
-                        (date - OffsetDateTime::now_utc()).whole_seconds().max(0) as u64
-                    })
-                })
-            });
+        let retry_after = parse_retry_after(resp.headers()).map(|d| d.as_secs());
         let body = read_body_limited(resp, MAX_JSON_BODY_BYTES, "ACME ARI")
             .await
             .map_err(|e| AcmeError::Certificate(e.to_string()))?;

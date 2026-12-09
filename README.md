@@ -126,24 +126,11 @@ time, in API surface, and in the dependency tree somebody has to audit.
 |---|---|---|
 | `zerossl` | `ZeroSslIssuer` and `ZeroSslApiIssuer` | no extra crates |
 | `dns-01` | `Dns01Solver` and `DnsProvider`, for wildcard certificates | 24 crates (a DNS resolver) |
-| `rsa-keys` | `KeyType::Rsa2048` / `Rsa4096` / `Rsa8192` | 24 crates, **and [RUSTSEC-2023-0071]** |
+| `aws-lc-rsa-keys` | Native RSA 2048/4096/8192 generation and decoding | Enabled by default |
+| `rsa-keys` | RSA generation and decoding for existing feature selections, including `ring` | Optional RustCrypto RSA dependency |
 
-[RUSTSEC-2023-0071]: https://rustsec.org/advisories/RUSTSEC-2023-0071
-
-The `rsa` crate carries the Marvin attack -- a timing side channel in
-private-key operations -- and has no fixed version. A deployment that only
-issues ECDSA or Ed25519 keys, which is most of them, should not have to carry
-an advisory for a code path it never reaches. Turning `rsa-keys` off removes
-the crate, and with it the finding:
-
-```toml
-[dependencies]
-certon = { version = "0.4", default-features = false, features = ["ring"] }
-```
-
-That build is 172 crates against 220 with everything on. A certificate in an
-`RSA PRIVATE KEY` PEM is then refused with a message naming the feature,
-rather than a puzzling "unknown key type".
+To build without RSA key generation or decoding, disable default features and
+select a crypto provider, for example `features = ["ring"]`.
 
 ## Quick Start
 
@@ -349,14 +336,12 @@ impl Storage for MyDatabaseStorage {
         todo!()
     }
 
-    async fn lock(&self, name: &str) -> Result<()> {
-        // Acquire a distributed lock
-        Ok(())
+    async fn lock(&self, name: &str) -> Result<certon::LockToken> {
+        todo!("acquire the lock and return its ownership token")
     }
 
-    async fn unlock(&self, name: &str) -> Result<()> {
-        // Release the distributed lock
-        Ok(())
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> Result<()> {
+        todo!("release only if the active lock still has this token")
     }
 }
 ```

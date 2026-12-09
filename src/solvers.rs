@@ -35,7 +35,6 @@ use rcgen::{CertificateParams, CustomExtension, KeyPair as RcgenKeyPair, PKCS_EC
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring as crypto_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, oneshot};
@@ -680,7 +679,7 @@ impl TlsAlpn01Solver {
             .map_err(|e| Error::Other(format!("failed to create certificate params: {e}")))?;
 
         // Compute SHA-256(key_auth) for the acmeIdentifier extension value.
-        let digest = Sha256::digest(key_auth.as_bytes());
+        let digest = crate::crypto::sha256(key_auth.as_bytes());
 
         // The extension value is a DER-encoded ASN.1 OCTET STRING wrapping the
         // 32-byte SHA-256 digest:
@@ -892,6 +891,7 @@ pub trait DnsProvider: Send + Sync {
 ///
 /// After presenting the record, the solver's [`Solver::wait`] implementation
 /// polls DNS resolvers until the record propagates or the timeout is reached.
+/// Use [`Self::without_propagation_check`] when only the CA can see the record.
 #[cfg(feature = "dns-01")]
 pub struct Dns01Solver {
     /// The DNS provider that creates and deletes TXT records.
@@ -920,6 +920,7 @@ pub struct Dns01Solver {
     /// instead of the system defaults. Each entry should be in the form
     /// `"host:port"` (e.g. `"8.8.8.8:53"`).
     pub resolvers: Option<Vec<String>>,
+    skip_propagation_check: bool,
     /// Remembered records for efficient cleanup, keyed by (dns_name, value).
     records: RwLock<HashMap<(String, String), DnsRecordMemory>>,
 }
@@ -948,6 +949,7 @@ impl Dns01Solver {
             ttl: 120,
             override_domain: None,
             resolvers: None,
+            skip_propagation_check: false,
             records: RwLock::new(HashMap::new()),
         }
     }
@@ -966,8 +968,19 @@ impl Dns01Solver {
             ttl: 120,
             override_domain: None,
             resolvers: None,
+            skip_propagation_check: false,
             records: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Skip local TXT polling and let the CA check the challenge record.
+    ///
+    /// Useful when local resolvers cannot see the DNS view used by the CA.
+    /// Zone discovery, record publication, any configured propagation delay,
+    /// and record cleanup still run.
+    pub fn without_propagation_check(mut self) -> Self {
+        self.skip_propagation_check = true;
+        self
     }
 
     /// Compute the FQDN for the challenge TXT record.
@@ -990,6 +1003,7 @@ impl std::fmt::Debug for Dns01Solver {
                 &self.propagation_check_interval,
             )
             .field("propagation_delay", &self.propagation_delay)
+            .field("skip_propagation_check", &self.skip_propagation_check)
             .field("ttl", &self.ttl)
             .field("override_domain", &self.override_domain)
             .field("resolvers", &self.resolvers)
@@ -1049,7 +1063,6 @@ impl Solver for Dns01Solver {
 
     async fn wait(&self, domain: &str, _token: &str, key_auth: &str) -> Result<()> {
         let dns_name = self.dns_name(domain);
-        let txt_value = challenge_record_value(key_auth);
         let fqdn = from_fqdn(&dns_name);
 
         // If a propagation delay is configured, sleep before checking.
@@ -1062,6 +1075,10 @@ impl Solver for Dns01Solver {
             tokio::time::sleep(delay).await;
         }
 
+        if self.skip_propagation_check {
+            return Ok(());
+        }
+
         debug!(
             fqdn = %fqdn,
             "waiting for DNS propagation of challenge TXT record"
@@ -1069,7 +1086,7 @@ impl Solver for Dns01Solver {
 
         check_dns_propagation_with_resolvers(
             &fqdn,
-            &txt_value,
+            &challenge_record_value(key_auth),
             self.propagation_timeout,
             self.propagation_check_interval,
             self.resolvers.as_deref(),

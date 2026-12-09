@@ -2,7 +2,6 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, StorageError};
 use crate::storage::{Storage, safe_key};
@@ -131,10 +130,7 @@ fn base(prefix: &str) -> String {
 }
 
 fn hash(value: &str) -> String {
-    Sha256::digest(value)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::crypto::hex_encode(&crate::crypto::sha256(value.as_bytes()))
 }
 
 /// Lock backends may flatten a lock name into one filesystem component.

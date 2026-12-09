@@ -23,9 +23,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 use crate::error::{Error, Result, StorageError};
-#[cfg(test)]
-use crate::storage::safe_key;
-use crate::storage::{KeyInfo, Storage, storage_identity_hash};
+use crate::storage::{KeyInfo, LockToken, Storage, storage_identity_hash};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -102,7 +100,7 @@ impl TemporaryWrite {
         self.close();
         #[cfg(test)]
         commit_order_tests::pause_commit(&destination, commit_order_tests::Stage::BeforeRename);
-        std::fs::rename(&self.path, &destination)?;
+        Self::rename_into_place(&self.path, &destination)?;
         self.armed = false;
         #[cfg(test)]
         commit_order_tests::pause_commit(&destination, commit_order_tests::Stage::AfterRename);
@@ -111,6 +109,34 @@ impl TemporaryWrite {
             std::fs::File::open(parent)?.sync_all()?;
         }
         Ok(())
+    }
+
+    fn rename_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        {
+            const MAX_ATTEMPTS: usize = 8;
+            let mut delay_ms = 5u64;
+            for attempt in 0..MAX_ATTEMPTS {
+                match std::fs::rename(from, to) {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if attempt + 1 < MAX_ATTEMPTS
+                            && (err.kind() == ErrorKind::PermissionDenied
+                                || err.raw_os_error() == Some(32)) =>
+                    {
+                        let jitter = u64::from(rand::random::<u8>() % 5);
+                        std::thread::sleep(Duration::from_millis(delay_ms + jitter));
+                        delay_ms = (delay_ms * 2).min(100);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            unreachable!()
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(from, to)
+        }
     }
 }
 
@@ -170,6 +196,11 @@ impl Drop for TemporaryWrite {
 /// even if its caller or runtime shuts down. The storage API does not identify
 /// which lock belongs to a write, so this can also briefly extend unrelated
 /// locks held by the same instance; it does not serialize independent writes.
+struct HeldLock {
+    token: LockToken,
+    file: Arc<std::fs::File>,
+}
+
 pub struct FileStorage {
     /// Root directory for all stored data.
     pub path: PathBuf,
@@ -179,7 +210,7 @@ pub struct FileStorage {
     pub lock_timeout: Duration,
 
     /// Open handles own OS locks; dropping a handle releases only that lock.
-    held_locks: Mutex<HashMap<String, Arc<std::fs::File>>>,
+    held_locks: Mutex<HashMap<String, HeldLock>>,
 }
 
 impl FileStorage {
@@ -403,7 +434,7 @@ impl FileStorage {
 
     /// Open one permanent lock inode. Never unlink it: another process may
     /// already be waiting on the same inode.
-    async fn obtain_lock(&self, name: &str) -> Result<()> {
+    async fn obtain_lock(&self, name: &str) -> Result<LockToken> {
         let filename = self.lock_filename(name);
         let mut file = tokio::task::spawn_blocking(move || {
             if let Some(parent) = filename.parent() {
@@ -437,11 +468,15 @@ impl FileStorage {
             .map_err(|e| StorageError::LockFailed(format!("locking file: {e}")))?;
             file = returned_file;
             if locked {
-                self.held_locks
-                    .lock()
-                    .await
-                    .insert(name.to_owned(), Arc::new(file));
-                return Ok(());
+                let token = LockToken::new();
+                self.held_locks.lock().await.insert(
+                    name.to_owned(),
+                    HeldLock {
+                        token: token.clone(),
+                        file: Arc::new(file),
+                    },
+                );
+                return Ok(token);
             }
             tokio::time::sleep(LOCK_POLL_INTERVAL).await;
         }
@@ -493,7 +528,10 @@ impl Storage for FileStorage {
         // key (contains ".key" in path).
         let mode: u32 = if key.ends_with(".key") { 0o600 } else { 0o644 };
 
-        let locks = self.held_locks.lock().await.values().cloned().collect();
+        let locks = {
+            let held = self.held_locks.lock().await;
+            held.values().map(|entry| Arc::clone(&entry.file)).collect()
+        };
         Self::atomic_write(&filename, value, mode, locks)
             .await
             .map_err(|e| Error::from(StorageError::Io(e)))
@@ -513,20 +551,24 @@ impl Storage for FileStorage {
     async fn delete(&self, key: &str) -> Result<()> {
         let filename = self.filename(key)?;
 
-        // Try removing as a file first, then as a directory tree.
+        // Try removing as a file first; only fall back to `remove_dir_all`
+        // when `symlink_metadata` confirms the target is a directory.
         match tokio::fs::remove_file(&filename).await {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound || Self::absent_long_component(&e, key) => {}
-            Err(_) => {
-                // Might be a directory — remove recursively.
-                match tokio::fs::remove_dir_all(&filename).await {
+            Err(e) => match tokio::fs::symlink_metadata(&filename).await {
+                Ok(meta) if meta.is_dir() => match tokio::fs::remove_dir_all(&filename).await {
                     Ok(()) => {}
-                    Err(e)
-                        if e.kind() == ErrorKind::NotFound
-                            || Self::absent_long_component(&e, key) => {}
-                    Err(e) => return Err(StorageError::Io(e).into()),
-                }
-            }
+                    Err(dir_err)
+                        if dir_err.kind() == ErrorKind::NotFound
+                            || Self::absent_long_component(&dir_err, key) => {}
+                    Err(dir_err) => return Err(StorageError::Io(dir_err).into()),
+                },
+                Err(meta_err)
+                    if meta_err.kind() == ErrorKind::NotFound
+                        || Self::absent_long_component(&meta_err, key) => {}
+                _ => return Err(StorageError::Io(e).into()),
+            },
         }
 
         // Clean up empty parent directories.
@@ -614,7 +656,7 @@ impl Storage for FileStorage {
         })
     }
 
-    async fn lock(&self, name: &str) -> Result<()> {
+    async fn lock(&self, name: &str) -> Result<LockToken> {
         match tokio::time::timeout(self.lock_timeout, self.obtain_lock(name)).await {
             Ok(result) => result,
             Err(_) => Err(StorageError::LockFailed(format!(
@@ -625,15 +667,15 @@ impl Storage for FileStorage {
         }
     }
 
-    async fn try_lock(&self, name: &str, timeout: Duration) -> Result<bool> {
+    async fn try_lock(&self, name: &str, timeout: Duration) -> Result<Option<LockToken>> {
         match tokio::time::timeout(timeout, self.obtain_lock(name)).await {
-            Ok(Ok(())) => Ok(true),
+            Ok(Ok(token)) => Ok(Some(token)),
             Ok(Err(e)) => Err(e),
-            Err(_) => Ok(false),
+            Err(_) => Ok(None),
         }
     }
 
-    async fn unlock(&self, name: &str) -> Result<()> {
+    async fn unlock(&self, name: &str, token: &LockToken) -> Result<()> {
         // Removing our own handle cannot release another instance's lock.
         // There is no path-based check/remove operation and no renewal task.
         // A close may wait for blocking capacity. Release bookkeeping first so
@@ -642,7 +684,10 @@ impl Storage for FileStorage {
         // actual OS lock only after commit or temporary-file cleanup finishes.
         let file = {
             let mut held_locks = self.held_locks.lock().await;
-            held_locks.remove(name)
+            match held_locks.get(name) {
+                Some(held) if &held.token == token => held_locks.remove(name).map(|held| held.file),
+                _ => None,
+            }
         };
         if let Some(file) = file {
             tokio::task::spawn_blocking(move || drop(file))
@@ -742,6 +787,8 @@ mod tests {
 
     #[test]
     fn safe_key_basic() {
+        use crate::storage::safe_key;
+
         assert_eq!(safe_key("Hello World"), "hello_world");
         assert_eq!(safe_key("*.example.com"), "wildcard_.example.com");
         assert_eq!(safe_key("a+b"), "a_plus_b");
@@ -1076,20 +1123,51 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let fs = FileStorage::new(tmp.path());
 
-        fs.lock("mylock").await.unwrap();
+        let token = fs.lock("mylock").await.unwrap();
         // Lock file should exist.
         assert!(fs.lock_filename("mylock").exists());
 
-        fs.unlock("mylock").await.unwrap();
+        fs.unlock("mylock", &token).await.unwrap();
         // The inode is permanent; availability follows OS ownership.
         assert!(fs.lock_filename("mylock").exists());
         let other = FileStorage::new(tmp.path());
+        let other_token = other
+            .try_lock("mylock", Duration::from_secs(1))
+            .await
+            .unwrap()
+            .expect("lock should be available");
+        other.unlock("mylock", &other_token).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_lock_token_does_not_unlock_current_holder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = FileStorage::new(tmp.path());
+
+        let token1 = fs.lock("fenced").await.unwrap();
+        fs.unlock("fenced", &token1).await.unwrap();
+
+        let token2 = fs.lock("fenced").await.unwrap();
+        assert_ne!(token1, token2);
+
+        // Stale unlock with token1 must not release token2's lock.
+        fs.unlock("fenced", &token1).await.unwrap();
+        let contender = FileStorage::new(tmp.path());
         assert!(
-            other
-                .try_lock("mylock", Duration::from_secs(1))
+            contender
+                .try_lock("fenced", Duration::from_millis(50))
                 .await
                 .unwrap()
+                .is_none(),
+            "stale token must not unlock current holder"
         );
-        other.unlock("mylock").await.unwrap();
+
+        fs.unlock("fenced", &token2).await.unwrap();
+        let token3 = contender
+            .try_lock("fenced", Duration::from_secs(1))
+            .await
+            .unwrap()
+            .expect("lock should be free after valid token unlock");
+        contender.unlock("fenced", &token3).await.unwrap();
     }
 }

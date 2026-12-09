@@ -367,7 +367,7 @@ async fn externally_replaced_resource_and_cache_are_not_deleted_by_old_revocatio
     let issued = issuer.issue(&csr, &domains).await.unwrap();
     let resource = CertificateResource {
         sans: domains,
-        certificate_pem: issued.certificate_pem,
+        certificate_pem: issued.certificate_pem.clone(),
         private_key_pem: certon::crypto::encode_private_key_pem(&key)
             .unwrap()
             .into_bytes(),
@@ -494,11 +494,11 @@ impl Storage for MarkerFaultStorage {
     async fn stat(&self, key: &str) -> Result<certon::storage::KeyInfo> {
         self.inner.stat(key).await
     }
-    async fn lock(&self, name: &str) -> Result<()> {
+    async fn lock(&self, name: &str) -> Result<certon::LockToken> {
         self.inner.lock(name).await
     }
-    async fn unlock(&self, name: &str) -> Result<()> {
-        self.inner.unlock(name).await
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> Result<()> {
+        self.inner.unlock(name, token).await
     }
 }
 
@@ -622,7 +622,7 @@ async fn custom_store_aliases_serialize_the_same_leaf_before_revoking_the_replac
     let issued = issuer.issue(&csr, &names).await.unwrap();
     let resource = CertificateResource {
         sans: vec!["example.com".into()],
-        certificate_pem: issued.certificate_pem,
+        certificate_pem: issued.certificate_pem.clone(),
         private_key_pem: certon::crypto::encode_private_key_pem(&key)
             .unwrap()
             .into_bytes(),

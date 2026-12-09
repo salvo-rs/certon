@@ -32,10 +32,10 @@ impl Storage for EmptyStorage {
     async fn stat(&self, _: &str) -> Result<KeyInfo> {
         unreachable!()
     }
-    async fn lock(&self, _: &str) -> Result<()> {
-        Ok(())
+    async fn lock(&self, _: &str) -> Result<certon::LockToken> {
+        Ok(certon::LockToken::new())
     }
-    async fn unlock(&self, _: &str) -> Result<()> {
+    async fn unlock(&self, _: &str, _: &certon::LockToken) -> Result<()> {
         Ok(())
     }
 }

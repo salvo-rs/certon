@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::acme_client::{ExternalAccountBinding, ZEROSSL_PRODUCTION};
 use crate::acme_issuer::{AcmeIssuer, CertIssuer, ChainPreference, IssuedCertificate, Revoker};
@@ -140,10 +141,6 @@ fn deserialize_eab_success<'de, D: serde::Deserializer<'de>>(
 ///
 /// Use [`ZeroSslIssuer::builder()`] to construct an instance.
 pub struct ZeroSslIssuer {
-    /// ZeroSSL API key (used to obtain EAB credentials).
-    /// Retained for potential future use (e.g. re-fetching EAB on rotation).
-    #[allow(dead_code)]
-    api_key: String,
     /// The underlying ACME issuer, pre-configured for ZeroSSL.
     inner: AcmeIssuer,
 }
@@ -151,7 +148,6 @@ pub struct ZeroSslIssuer {
 impl std::fmt::Debug for ZeroSslIssuer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZeroSslIssuer")
-            .field("api_key", &"[REDACTED]")
             .field("inner", &self.inner)
             .finish()
     }
@@ -161,7 +157,7 @@ impl ZeroSslIssuer {
     /// Create a new [`ZeroSslIssuerBuilder`].
     pub fn builder() -> ZeroSslIssuerBuilder {
         ZeroSslIssuerBuilder {
-            api_key: String::new(),
+            api_key: Zeroizing::new(String::new()),
             email: None,
             storage: None,
             cert_key_type: None,
@@ -196,6 +192,17 @@ mod eab_tests;
 impl CertIssuer for ZeroSslIssuer {
     async fn issue(&self, csr_der: &[u8], domains: &[String]) -> Result<IssuedCertificate> {
         self.inner.issue(csr_der, domains).await
+    }
+
+    async fn issue_replacement(
+        &self,
+        csr_der: &[u8],
+        domains: &[String],
+        replaces: Option<crate::acme_issuer::ReplacementHint<'_>>,
+    ) -> Result<IssuedCertificate> {
+        self.inner
+            .issue_replacement(csr_der, domains, replaces)
+            .await
     }
 
     async fn renewal_info(&self, leaf_der: &[u8]) -> Result<Option<crate::RenewalInfo>> {
@@ -328,7 +335,7 @@ fn eab_failure(message: &str, error: Option<&serde_json::Value>) -> Error {
 /// At a minimum, the `api_key` and `storage` must be provided. The `build()`
 /// method is async because it fetches EAB credentials from the ZeroSSL API.
 pub struct ZeroSslIssuerBuilder {
-    api_key: String,
+    api_key: Zeroizing<String>,
     email: Option<String>,
     storage: Option<Arc<dyn Storage>>,
     cert_key_type: Option<KeyType>,
@@ -346,7 +353,7 @@ pub struct ZeroSslIssuerBuilder {
 impl ZeroSslIssuerBuilder {
     /// Set the ZeroSSL API key (required).
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
-        self.api_key = api_key.into();
+        self.api_key = Zeroizing::new(api_key.into());
         self
     }
 
@@ -473,10 +480,7 @@ impl ZeroSslIssuerBuilder {
 
         let inner = acme_builder.build();
 
-        Ok(ZeroSslIssuer {
-            api_key: self.api_key,
-            inner,
-        })
+        Ok(ZeroSslIssuer { inner })
     }
 }
 
@@ -617,7 +621,7 @@ mod tests {
     #[test]
     fn test_builder_creation() {
         let builder = ZeroSslIssuer::builder().api_key("test_key");
-        assert_eq!(builder.api_key, "test_key");
+        assert_eq!(builder.api_key.as_str(), "test_key");
         assert!(builder.storage.is_none());
         assert!(builder.email.is_none());
     }
@@ -967,7 +971,7 @@ struct ZeroSslDownloadResponse {
 /// ```
 pub struct ZeroSslApiIssuer {
     /// ZeroSSL API key.
-    api_key: String,
+    api_key: Zeroizing<String>,
     /// Certificate validity in days (default 90).
     validity_days: u32,
     /// Storage for certs/keys.
@@ -998,7 +1002,7 @@ impl ZeroSslApiIssuer {
     /// Configure recipients with [`Self::with_validation_email`] before issuance.
     pub fn new(api_key: impl Into<String>, storage: Arc<dyn Storage>) -> Self {
         Self {
-            api_key: api_key.into(),
+            api_key: Zeroizing::new(api_key.into()),
             validity_days: DEFAULT_VALIDITY_DAYS,
             storage,
             key_type: KeyType::EcdsaP256,
@@ -1166,7 +1170,7 @@ impl ZeroSslApiIssuer {
                     && kind
                         .bytes()
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-                    && (self.api_key.is_empty() || !kind.contains(&self.api_key))
+                    && (self.api_key.is_empty() || !kind.contains(self.api_key.as_str()))
             });
         Error::Other(format!(
             "ZeroSSL email validation was not confirmed (HTTP {status}, code {code:?}, type {})",
