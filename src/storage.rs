@@ -87,7 +87,8 @@ pub trait Storage: Send + Sync {
     async fn stat(&self, key: &str) -> Result<KeyInfo>;
 
     /// Acquire a distributed lock for `name`, blocking until it can be
-    /// obtained or an error occurs.
+    /// obtained or an error occurs. Returns an opaque [`LockToken`] that must
+    /// be passed to [`Storage::unlock`] when releasing the lock.
     ///
     /// Locking is used for high-level jobs or transactions that need cluster
     /// synchronization (e.g. certificate issuance), **not** around every
@@ -97,24 +98,60 @@ pub trait Storage: Send + Sync {
     /// [`acquire`], which hands back a guard that releases on drop — pairing
     /// `lock` and `unlock` by hand leaves the lock held on every early return,
     /// panic and cancellation.
-    async fn lock(&self, name: &str) -> Result<()>;
+    async fn lock(&self, name: &str) -> Result<LockToken>;
 
-    /// Release the distributed lock for `name`.
+    /// Release the distributed lock for `name` associated with `token`.
     ///
-    /// Must only be called after a successful [`Storage::lock`] and after the
-    /// critical section is finished.
-    async fn unlock(&self, name: &str) -> Result<()>;
+    /// Must only be called after a successful [`Storage::lock`] or
+    /// [`Storage::try_lock`] and after the critical section is finished.
+    /// Backends should verify `token` so a stale caller cannot unlock a
+    /// successor's lock.
+    async fn unlock(&self, name: &str, token: &LockToken) -> Result<()>;
 
     /// Try to acquire a distributed lock for `name` with a timeout.
     ///
-    /// Returns `Ok(true)` if the lock was acquired, `Ok(false)` if the
+    /// Returns `Ok(Some(token))` if the lock was acquired, `Ok(None)` if the
     /// timeout expired before the lock could be obtained.
-    async fn try_lock(&self, name: &str, timeout: Duration) -> Result<bool> {
+    async fn try_lock(&self, name: &str, timeout: Duration) -> Result<Option<LockToken>> {
         match tokio::time::timeout(timeout, self.lock(name)).await {
-            Ok(Ok(())) => Ok(true),
+            Ok(Ok(token)) => Ok(Some(token)),
             Ok(Err(e)) => Err(e),
-            Err(_) => Ok(false), // timeout expired
+            Err(_) => Ok(None), // timeout expired
         }
+    }
+}
+
+/// Ownership token for a single acquisition of a named lock.
+///
+/// Distributed backends must compare the token and release the current lease
+/// atomically. This token only protects unlock operations.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LockToken(u64);
+
+impl LockToken {
+    /// Create a token for a lock owned and verified within this process.
+    ///
+    /// Distributed backends should use [`Self::from_raw`] with an identifier
+    /// allocated by the backend that is unique across owners of the lock.
+    pub fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Create a lock token from an explicit numeric identifier.
+    pub fn from_raw(id: u64) -> Self {
+        Self(id)
+    }
+
+    /// Return the underlying numeric identifier.
+    pub fn as_raw(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for LockToken {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -145,6 +182,7 @@ pub trait Storage: Send + Sync {
 pub struct LockGuard {
     storage: Arc<dyn Storage>,
     name: String,
+    token: LockToken,
     /// Set when an owned release task takes responsibility for cleanup, so
     /// `Drop` does not release the same lock a second time.
     released: bool,
@@ -173,8 +211,9 @@ impl LockGuard {
         self.released = true;
         let storage = Arc::clone(&self.storage);
         let name = self.name.clone();
+        let token = self.token.clone();
         self.runtime
-            .spawn(async move { storage.unlock(&name).await })
+            .spawn(async move { storage.unlock(&name, &token).await })
             .await
             .map_err(|e| crate::error::Error::Other(format!("lock release task failed: {e}")))?
     }
@@ -187,8 +226,9 @@ impl Drop for LockGuard {
         }
         let storage = Arc::clone(&self.storage);
         let name = std::mem::take(&mut self.name);
+        let token = self.token.clone();
         self.runtime.spawn(async move {
-            if let Err(error) = storage.unlock(&name).await {
+            if let Err(error) = storage.unlock(&name, &token).await {
                 warn!(lock = %name, %error, "failed to release a lock on drop");
             }
         });
@@ -204,9 +244,10 @@ pub async fn acquire(storage: Arc<dyn Storage>, name: &str) -> Result<LockGuard>
     let name = name.to_owned();
     let (send, receive) = tokio::sync::oneshot::channel();
     runtime.clone().spawn(async move {
-        let result = storage.lock(&name).await.map(|()| LockGuard {
+        let result = storage.lock(&name).await.map(|token| LockGuard {
             storage,
             name,
+            token,
             released: false,
             runtime,
         });
@@ -231,10 +272,11 @@ pub async fn try_acquire(
     let name = name.to_owned();
     let (send, receive) = tokio::sync::oneshot::channel();
     runtime.clone().spawn(async move {
-        let result = storage.try_lock(&name, timeout).await.map(|locked| {
-            locked.then(|| LockGuard {
+        let result = storage.try_lock(&name, timeout).await.map(|maybe_token| {
+            maybe_token.map(|token| LockGuard {
                 storage,
                 name,
+                token,
                 released: false,
                 runtime,
             })
@@ -711,10 +753,11 @@ impl CertificateResource {
         names.sort();
         let mut result = names.join(",");
         const MAX_LEN: usize = 1024;
-        const TRUNC_SUFFIX: &str = "_trunc";
         if result.len() > MAX_LEN {
-            result.truncate(MAX_LEN - TRUNC_SUFFIX.len());
-            result.push_str(TRUNC_SUFFIX);
+            // Preserve the persisted name for existing ASCII SAN sets.
+            const SUFFIX: &str = "_trunc";
+            result.truncate(result.floor_char_boundary(MAX_LEN - SUFFIX.len()));
+            result.push_str(SUFFIX);
         }
         result
     }
@@ -1118,7 +1161,22 @@ mod tests {
         };
         let key = cr.names_key();
         assert!(key.len() <= 1024);
+        assert!(key.contains('_'));
+
         assert!(key.ends_with("_trunc"));
+    }
+
+    #[test]
+    fn names_key_truncates_on_utf8_boundary() {
+        let prefix = "测".repeat(350);
+        let cr = CertificateResource {
+            sans: vec![format!("{prefix}.example.com")],
+            certificate_pem: vec![],
+            private_key_pem: vec![],
+            issuer_data: None,
+            issuer_key: String::new(),
+        };
+        assert_eq!(cr.names_key(), format!("{}_trunc", "测".repeat(339)));
     }
 
     // -- ocsp_key ----------------------------------------------------------
@@ -1202,10 +1260,11 @@ mod lock_guard_tests {
         let guard = acquire(Arc::clone(&storage), "held").await.unwrap();
         assert_eq!(guard.name(), "held");
         assert!(
-            !storage
+            storage
                 .try_lock("held", Duration::from_millis(200))
                 .await
-                .unwrap(),
+                .unwrap()
+                .is_none(),
             "somebody else took a lock that is held"
         );
         guard.release().await.unwrap();
@@ -1293,14 +1352,14 @@ mod lock_guard_tests {
         async fn stat(&self, _: &str) -> Result<KeyInfo> {
             unreachable!()
         }
-        async fn lock(&self, _: &str) -> Result<()> {
+        async fn lock(&self, _: &str) -> Result<LockToken> {
             if self.pause_acquire {
                 self.entered.notify_one();
                 self.proceed.notified().await;
             }
-            Ok(())
+            Ok(LockToken::new())
         }
-        async fn unlock(&self, _: &str) -> Result<()> {
+        async fn unlock(&self, _: &str, _: &LockToken) -> Result<()> {
             if !self.pause_acquire {
                 self.entered.notify_one();
                 self.proceed.notified().await;
@@ -1402,10 +1461,10 @@ mod long_ocsp_tests {
         async fn stat(&self, _: &str) -> Result<KeyInfo> {
             unreachable!()
         }
-        async fn lock(&self, _: &str) -> Result<()> {
+        async fn lock(&self, _: &str) -> Result<LockToken> {
             unreachable!()
         }
-        async fn unlock(&self, _: &str) -> Result<()> {
+        async fn unlock(&self, _: &str, _: &LockToken) -> Result<()> {
             unreachable!()
         }
     }

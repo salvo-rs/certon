@@ -96,16 +96,16 @@ impl Storage for Memory {
     async fn stat(&self, _: &str) -> Result<crate::KeyInfo> {
         unreachable!()
     }
-    async fn lock(&self, name: &str) -> Result<()> {
+    async fn lock(&self, name: &str) -> Result<crate::LockToken> {
         loop {
             let notified = self.changed.notified();
             if self.locks.lock().unwrap().insert(name.into()) {
-                return Ok(());
+                return Ok(crate::LockToken::new());
             }
             notified.await;
         }
     }
-    async fn unlock(&self, name: &str) -> Result<()> {
+    async fn unlock(&self, name: &str, _token: &crate::LockToken) -> Result<()> {
         self.locks.lock().unwrap().remove(name);
         self.changed.notify_waiters();
         Ok(())
