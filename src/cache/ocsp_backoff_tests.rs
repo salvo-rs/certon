@@ -102,7 +102,7 @@ async fn renewal_snapshot_orders_expired_and_earliest_due_first() {
     let snapshot = cache.renewal_snapshot();
     let names: Vec<&str> = snapshot
         .iter()
-        .map(|(cert, _)| cert.names[0].as_str())
+        .map(|(cert, ..)| cert.names[0].as_str())
         .collect();
     assert_eq!(
         names,
