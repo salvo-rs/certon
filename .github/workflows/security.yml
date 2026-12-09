@@ -42,9 +42,7 @@ jobs:
         run: cargo install cargo-deny --version 0.20.2 --locked
       - name: Audit minimal ECDSA graph without exceptions
         run: cargo deny --locked --no-default-features --features ring check advisories
-      - name: Audit full compatibility graph with the reviewed RSA exception
-        run: |
-          cargo metadata --locked --all-features --format-version 1 | python .github/scripts/check-rsa-exception.py
-          cargo deny --locked --all-features --config deny-rsa.toml check advisories
+      - name: Audit full compatibility graph
+        run: cargo deny --locked --all-features check advisories
       - name: Check licenses, sources and duplicate dependencies
         run: cargo deny --locked --all-features check licenses bans sources
