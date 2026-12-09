@@ -123,6 +123,8 @@ pub type MaintenanceSelector = dyn Fn(&Certificate) -> Option<Arc<CertManager>> 
 ///
 /// Use [`CertManager::builder()`] to construct an instance with sensible defaults.
 pub struct CertManager {
+    maintenance_selector: Option<Arc<MaintenanceSelector>>,
+
     /// What should happen. Plain data, so it can be built, cloned, compared
     /// and printed on its own.
     pub policy: Policy,
@@ -171,7 +173,6 @@ pub struct CertManager {
     pub cert_selection: Option<Arc<dyn CertificateSelector>>,
 
     key_source: Option<Arc<dyn crate::CertificateKeySource>>,
-    maintenance_selector: Option<Arc<MaintenanceSelector>>,
 
     /// Background job queue for async certificate operations.
     job_queue: Arc<JobQueue>,
@@ -204,6 +205,7 @@ impl std::fmt::Debug for CertManager {
 /// Created via [`CertManager::builder()`]. At a minimum, a [`Storage`]
 /// implementation must be provided before calling [`build()`](CertManagerBuilder::build).
 pub struct CertManagerBuilder {
+    maintenance_selector: Option<Arc<MaintenanceSelector>>,
     background_retry: RetryConfig,
     policy: Policy,
     on_demand: Option<Arc<OnDemandConfig>>,
@@ -215,7 +217,6 @@ pub struct CertManagerBuilder {
     subject_transformer: Option<SubjectTransformer>,
     cert_selection: Option<Arc<dyn CertificateSelector>>,
     key_source: Option<Arc<dyn crate::CertificateKeySource>>,
-    maintenance_selector: Option<Arc<MaintenanceSelector>>,
 }
 
 impl CertManagerBuilder {
@@ -288,17 +289,6 @@ impl CertManagerBuilder {
         self
     }
 
-    /// Choose the manager used for each certificate's background maintenance.
-    ///
-    /// This applies to [`crate::start_maintenance`], including renewal and storage
-    /// preflight, OCSP, revocation markers, and ACME Renewal Info. The cache's
-    /// configured intervals and the maintenance loop's concurrency limits apply
-    /// to all certificates. The callback runs outside cache locks.
-    pub fn maintenance_selector(mut self, selector: Arc<MaintenanceSelector>) -> Self {
-        self.maintenance_selector = Some(selector);
-        self
-    }
-
     /// Set the OCSP configuration.
     pub fn ocsp(mut self, ocsp: OcspConfig) -> Self {
         self.policy.ocsp = ocsp;
@@ -317,6 +307,17 @@ impl CertManagerBuilder {
     /// [`EVENT_CERT_OBTAINING`]), returning an error aborts the operation.
     pub fn on_event(mut self, on_event: EventCallback) -> Self {
         self.on_event = Some(on_event);
+        self
+    }
+
+    /// Choose the manager used for each certificate's background maintenance.
+    ///
+    /// This applies to [`crate::start_maintenance`], including renewal and storage
+    /// preflight, OCSP, revocation markers, and ACME Renewal Info. The cache's
+    /// configured intervals and the maintenance loop's concurrency limits apply
+    /// to all certificates. The callback runs outside cache locks.
+    pub fn maintenance_selector(mut self, selector: Arc<MaintenanceSelector>) -> Self {
+        self.maintenance_selector = Some(selector);
         self
     }
 
@@ -416,6 +417,7 @@ impl CertManagerBuilder {
             .unwrap_or_else(|| Arc::new(KeyValueCertStore::new(Arc::clone(&storage))));
 
         Ok(CertManager {
+            maintenance_selector: self.maintenance_selector,
             policy: self.policy,
             certificates,
             issuers,
@@ -426,7 +428,6 @@ impl CertManagerBuilder {
             subject_transformer: self.subject_transformer,
             cert_selection: self.cert_selection,
             key_source: self.key_source,
-            maintenance_selector: self.maintenance_selector,
             job_queue: Arc::new(JobQueue::certificate_jobs("cert_management")),
             background_retry: self.background_retry,
         })
@@ -453,6 +454,7 @@ impl CertManager {
     /// the original queue's admission budget and named-job registry.
     pub(crate) fn detached(&self, _job_name: &'static str) -> Self {
         Self {
+            maintenance_selector: self.maintenance_selector.clone(),
             policy: Policy {
                 interactive: false,
                 ..self.policy.clone()
@@ -466,7 +468,6 @@ impl CertManager {
             subject_transformer: self.subject_transformer.clone(),
             cert_selection: self.cert_selection.clone(),
             key_source: self.key_source.clone(),
-            maintenance_selector: self.maintenance_selector.clone(),
             job_queue: Arc::clone(&self.job_queue),
             background_retry: self.background_retry.clone(),
         }
@@ -479,6 +480,7 @@ impl CertManager {
     /// hooks — starts empty, and a [`Storage`] must be given.
     pub fn builder() -> CertManagerBuilder {
         CertManagerBuilder {
+            maintenance_selector: None,
             background_retry: RetryConfig::default(),
             policy: Policy::default(),
             on_demand: None,
@@ -490,7 +492,6 @@ impl CertManager {
             subject_transformer: None,
             cert_selection: None,
             key_source: None,
-            maintenance_selector: None,
         }
     }
 }
