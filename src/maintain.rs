@@ -532,6 +532,29 @@ struct RenewalPolicy {
     ari_manager: Option<Arc<crate::CertManager>>,
 }
 
+impl RenewalPolicy {
+    fn for_certificate(&self, cert: &Certificate) -> Result<Self> {
+        let Some(manager) = selected_manager(self.ari_manager.as_deref(), cert)? else {
+            return Ok(self.clone());
+        };
+        Ok(Self {
+            renew: crate::maintenance_renewal(&manager),
+            observed_renew: None,
+            certificates: Arc::clone(&manager.certificates),
+            revocations: Arc::clone(&manager.storage),
+            ratio: manager.policy.renewal_window_ratio,
+            ari_manager: Some(manager),
+        })
+    }
+}
+
+fn selected_manager(
+    default: Option<&crate::CertManager>,
+    cert: &Certificate,
+) -> Result<Option<Arc<crate::CertManager>>> {
+    default.map_or(Ok(None), |manager| manager.select_maintenance_manager(cert))
+}
+
 struct ForcedRenewal {
     hash: String,
     leaf_hash: String,
@@ -602,6 +625,7 @@ async fn run_forced_renewals(
     cache: &CertCache,
     renew: &ReasonedRenewFn,
     observed: Option<&ObservedRenewFn>,
+    manager: Option<&crate::CertManager>,
     backoff: Option<(&Arc<CertCache>, &Arc<RenewalBackoff>)>,
     mut receiver: tokio::sync::mpsc::Receiver<ForcedRenewal>,
 ) {
@@ -654,9 +678,14 @@ async fn run_forced_renewals(
                                 }
                                 return;
                             }
-                            let result = match observed {
-                                Some(observed) => observed(request.domain.clone(), request.leaf_hash).await,
-                                None => renew(request.domain.clone(), RenewalReason::Revoked).await,
+                            let result = match selected_manager(manager, &current) {
+                                Ok(Some(manager)) => manager.detached("maintenance-revoked")
+                                    .renew_observed_revocation(&request.domain, &request.leaf_hash).await,
+                                Ok(None) => match observed {
+                                    Some(observed) => observed(request.domain.clone(), request.leaf_hash).await,
+                                    None => renew(request.domain.clone(), RenewalReason::Revoked).await,
+                                },
+                                Err(error) => Err(error),
                             };
                             match result {
                                 Ok(()) => {
@@ -912,6 +941,7 @@ async fn maintenance_loop(
         &cache,
         policy.renew.as_ref(),
         policy.observed_renew.as_deref(),
+        policy.ari_manager.as_deref(),
         Some((&cache, &backoff)),
         force_receiver,
     );
@@ -960,7 +990,13 @@ async fn maintenance_loop(
         // Coalesce renewal and OCSP periodic requests in one eight-read
         // scan. Backend waits must not block renewal, OCSP or ARI scheduling.
         while marker_receiver.recv().await.is_some() {
-            if let Err(error) = refresh_revocations(&cache, config.storage.as_ref()).await {
+            if let Err(error) = refresh_revocations_for(
+                &cache,
+                config.storage.as_ref(),
+                policy.ari_manager.as_deref(),
+            )
+            .await
+            {
                 warn!(%error, "maintenance: failed to refresh revocation intent");
             }
         }
@@ -969,6 +1005,7 @@ async fn maintenance_loop(
         &cache,
         config.storage.as_ref(),
         &config.ocsp,
+        policy.ari_manager.as_deref(),
         &forced,
         ocsp_ticker,
         marker_requests,
@@ -999,19 +1036,23 @@ async fn run_ocsp_refreshes(
     cache: &CertCache,
     storage: &dyn Storage,
     config: &OcspConfig,
+    manager: Option<&crate::CertManager>,
     forced: &ForcedRenewals,
     mut ticker: MaintenanceTicker,
     marker_requests: tokio::sync::mpsc::Sender<()>,
 ) {
     let mut changed = cache.subscribe_ocsp();
     let mut tracked = HashSet::new();
+    let mut skipped = Vec::new();
+    let can_refresh = !config.disable_stapling
+        || manager.is_some_and(crate::CertManager::has_maintenance_selector);
     let mut pending: VecDeque<Arc<Certificate>> = VecDeque::new();
     let mut refreshes = Vec::with_capacity(OCSP_REFRESH_CONCURRENCY);
     loop {
         // Keep only one periodic snapshot, and borrow at most the available
         // number of due-index entries. Publications during a slow request do
         // not accumulate an unbounded queue of obsolete certificate snapshots.
-        if !config.disable_stapling {
+        if can_refresh {
             let due = cache.due_ocsp_snapshot(&tracked, OCSP_REFRESH_CONCURRENCY - refreshes.len());
             for cert in due.into_iter().rev() {
                 pending.push_front(cert);
@@ -1025,14 +1066,33 @@ async fn run_ocsp_refreshes(
                 continue;
             }
             let hash = cert.hash.clone();
+            let selected = match selected_manager(manager, &cert) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    warn!(%hash, %error, "maintenance: skipping OCSP refresh");
+                    skipped.push(hash);
+                    continue;
+                }
+            };
+            let active_config = selected
+                .as_ref()
+                .map_or(config, |selected| &selected.policy.ocsp);
+            if active_config.disable_stapling {
+                // Exclude this due hash until the next periodic policy check.
+                skipped.push(hash);
+                continue;
+            }
             refreshes.push(Box::pin(async move {
+                let (storage, config) = selected.as_ref().map_or((storage, config), |manager| {
+                    (manager.storage.as_ref(), &manager.policy.ocsp)
+                });
                 refresh_ocsp_certificate(cache, storage, config, forced, cert).await;
                 hash
             }));
         }
         // At most seven in-flight hashes are skipped here. A full pool waits
         // for completion instead of repeatedly selecting an unadmittable timer.
-        let deadline = if config.disable_stapling || refreshes.len() == OCSP_REFRESH_CONCURRENCY {
+        let deadline = if !can_refresh || refreshes.len() == OCSP_REFRESH_CONCURRENCY {
             None
         } else {
             cache.next_ocsp_deadline_excluding(&tracked)
@@ -1051,7 +1111,10 @@ async fn run_ocsp_refreshes(
             tick = ticker.next() => {
                 if tick {
                     let _ = marker_requests.try_send(());
-                    if !config.disable_stapling {
+                    if can_refresh {
+                        for hash in skipped.drain(..) {
+                            tracked.remove(&hash);
+                        }
                         pending = cache.ocsp_snapshot(true).into();
                     }
                 }
@@ -1072,18 +1135,36 @@ async fn run_ocsp_refreshes(
 }
 
 pub(crate) async fn refresh_revocations(cache: &CertCache, storage: &dyn Storage) -> Result<usize> {
+    refresh_revocations_for(cache, storage, None).await
+}
+
+async fn refresh_revocations_for(
+    cache: &CertCache,
+    storage: &dyn Storage,
+    manager: Option<&crate::CertManager>,
+) -> Result<usize> {
     let mut invalidated = 0;
     let mut first_error: Option<(usize, crate::error::Error)> = None;
     let mut seen = std::collections::HashSet::new();
     let mut hashes = cache
         .maintenance_snapshot(true)
         .into_iter()
-        .filter_map(|cert| crate::storage::certificate_leaf_hash(&cert))
-        .filter(|hash| seen.insert(hash.clone()))
+        .filter_map(|cert| {
+            let hash = crate::storage::certificate_leaf_hash(&cert)?;
+            let selected = match selected_manager(manager, &cert) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    warn!(%hash, %error, "maintenance: skipping revocation marker lookup");
+                    return None;
+                }
+            };
+            // The selector assigns the same owner to alternate chains of a leaf.
+            seen.insert(hash.clone()).then_some((hash, selected))
+        })
         .enumerate();
     let mut reads = Vec::with_capacity(REVOCATION_READ_CONCURRENCY);
-    for (index, hash) in hashes.by_ref().take(REVOCATION_READ_CONCURRENCY) {
-        reads.push(Box::pin(read_revocation(storage, index, hash)));
+    for (index, (hash, selected)) in hashes.by_ref().take(REVOCATION_READ_CONCURRENCY) {
+        reads.push(Box::pin(read_revocation(storage, selected, index, hash)));
     }
     while !reads.is_empty() {
         // Borrowed futures need no task or runtime ownership. A slow earlier
@@ -1114,8 +1195,8 @@ pub(crate) async fn refresh_revocations(cache: &CertCache, storage: &dyn Storage
                 }
             }
         }
-        if let Some((index, hash)) = hashes.next() {
-            reads.push(Box::pin(read_revocation(storage, index, hash)));
+        if let Some((index, (hash, selected))) = hashes.next() {
+            reads.push(Box::pin(read_revocation(storage, selected, index, hash)));
         }
     }
     match first_error {
@@ -1125,10 +1206,14 @@ pub(crate) async fn refresh_revocations(cache: &CertCache, storage: &dyn Storage
 }
 
 async fn read_revocation(
-    storage: &dyn Storage,
+    default_storage: &dyn Storage,
+    selected: Option<Arc<crate::CertManager>>,
     index: usize,
     hash: String,
 ) -> (usize, String, Result<bool>) {
+    let storage = selected
+        .as_ref()
+        .map_or(default_storage, |manager| manager.storage.as_ref());
     let result = crate::storage::load_revocation(storage, &hash)
         .await
         .map(|marker| marker.is_some());
@@ -1202,6 +1287,14 @@ async fn check_renewals_with_backoff(
     );
 
     for (cert, ari, identity) in &entries {
+        let policy = match policy.for_certificate(cert) {
+            Ok(policy) => policy,
+            Err(error) => {
+                backoff.suspend_if_elapsed(identity);
+                warn!(hash = %cert.hash, %error, "maintenance: skipping renewal check");
+                continue;
+            }
+        };
         if cert.not_before <= time::OffsetDateTime::now_utc()
             && !crate::ari::needs_renewal_with_ari(
                 cert,
@@ -1240,7 +1333,6 @@ async fn check_renewals_with_backoff(
             continue;
         };
         let cache = Arc::clone(cache);
-        let policy = policy.clone();
         let snapshot = Arc::clone(cert);
 
         job_queue
@@ -1448,7 +1540,7 @@ async fn update_ocsp_staples(
     };
     tokio::join!(
         refresh,
-        run_forced_renewals(cache, renew_func, None, None, receiver)
+        run_forced_renewals(cache, renew_func, None, None, None, receiver)
     );
 }
 
@@ -2583,7 +2675,7 @@ mod tests {
             )
             .await;
             drop(forced);
-            run_forced_renewals(&cache, renew.as_ref(), None, None, receiver).await;
+            run_forced_renewals(&cache, renew.as_ref(), None, None, None, receiver).await;
             let actual = cache.get_by_hash(&hash).await.unwrap();
             assert_eq!(actual.ocsp_status, Some(ocsp::OcspStatus::Revoked));
             assert!(actual.ocsp_response.is_none());
@@ -2620,6 +2712,95 @@ mod tests {
         let cached = cache.get_by_name("unavailable.example.com").await.unwrap();
         assert!(cached.ocsp_response.is_none());
         assert!(cached.ocsp_status.is_none());
+    }
+
+    #[tokio::test]
+    async fn maintenance_selects_renewal_policy_and_revocation_storage_per_leaf() {
+        crate::install_default_crypto_provider();
+        let cache = CertCache::new(CacheOptions::default());
+        let owner_dir = tempfile::tempdir().unwrap();
+        let default_dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            crate::CertManager::builder()
+                .cache(cache.clone())
+                .storage(Arc::new(crate::FileStorage::new(owner_dir.path())))
+                .disable_ari(true)
+                .renewal_window_ratio(0.75)
+                .build(),
+        );
+        let other_cache = Arc::new(
+            crate::CertManager::builder()
+                .storage(Arc::new(DummyStorage))
+                .build(),
+        );
+        let manager = Arc::new(
+            crate::CertManager::builder()
+                .cache(cache.clone())
+                .storage(Arc::new(crate::FileStorage::new(default_dir.path())))
+                .maintenance_selector(Arc::new({
+                    let owner = owner.clone();
+                    move |cert| match cert.names.first().map(String::as_str) {
+                        Some("owned.example.com") => Some(owner.clone()),
+                        Some("invalid.example.com") => Some(other_cache.clone()),
+                        _ => None,
+                    }
+                }))
+                .build(),
+        );
+        let policy = RenewalPolicy {
+            renew: crate::maintenance_renewal(&manager),
+            observed_renew: None,
+            certificates: manager.certificates.clone(),
+            revocations: manager.storage.clone(),
+            ratio: manager.policy.renewal_window_ratio,
+            ari_manager: Some(manager.clone()),
+        };
+
+        for name in [
+            "owned.example.com",
+            "default.example.com",
+            "invalid.example.com",
+        ] {
+            let generated = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+            let mut cert = Certificate::from_pem(
+                generated.cert.pem().as_bytes(),
+                generated.signing_key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
+            cert.names.retain(|entry| entry == name);
+            cert.managed = true;
+            let leaf = crate::storage::certificate_leaf_hash(&cert).unwrap();
+            // The default and invalid certificates have markers only in the
+            // selected owner's store. The scan should leave both usable.
+            crate::storage::store_revocation(owner.storage.as_ref(), &leaf, true)
+                .await
+                .unwrap();
+            match name {
+                "owned.example.com" => {
+                    let selected = policy.for_certificate(&cert).unwrap();
+                    assert_eq!(selected.ratio, 0.75);
+                    assert!(selected.ari_manager.unwrap().policy.disable_ari);
+                    assert!(Arc::ptr_eq(&selected.certificates, &owner.certificates));
+                }
+                "default.example.com" => {
+                    let selected = policy.for_certificate(&cert).unwrap();
+                    assert_eq!(selected.ratio, policy.ratio);
+                    assert!(Arc::ptr_eq(&selected.certificates, &manager.certificates));
+                }
+                _ => assert!(policy.for_certificate(&cert).is_err()),
+            }
+            cache.add(cert).await;
+        }
+
+        assert_eq!(
+            refresh_revocations_for(&cache, manager.storage.as_ref(), Some(&manager))
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(cache.resolve("owned.example.com").is_none());
+        assert!(cache.resolve("default.example.com").is_some());
+        assert!(cache.resolve("invalid.example.com").is_some());
     }
 
     /// Helper: build a minimal managed test certificate.
