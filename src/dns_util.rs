@@ -14,7 +14,6 @@ use std::time::{Duration, Instant as StdInstant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hickory_resolver::TokioResolver;
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -102,6 +101,7 @@ pub fn from_fqdn(fqdn: &str) -> String {
 /// ```
 pub fn challenge_record_name(domain: &str) -> String {
     let clean = from_fqdn(domain);
+    let clean = clean.strip_prefix("*.").unwrap_or(&clean);
     to_fqdn(&format!("{ACME_CHALLENGE_PREFIX}{clean}"))
 }
 
@@ -122,7 +122,7 @@ pub fn challenge_record_name(domain: &str) -> String {
 /// assert!(!value.contains('=')); // URL-safe, no padding
 /// ```
 pub fn challenge_record_value(key_auth: &str) -> String {
-    let digest = Sha256::digest(key_auth.as_bytes());
+    let digest = crate::crypto::sha256(key_auth.as_bytes());
     URL_SAFE_NO_PAD.encode(digest)
 }
 
@@ -371,8 +371,14 @@ const ZONE_CACHE_SWEEP_BUDGET: usize = 2;
 const MAX_ZONE_CACHE_KEY_BYTES: usize = 253;
 const MAX_ZONE_CACHE_VALUE_BYTES: usize = 254; // A fully qualified zone may end in a dot.
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedDnsZone {
+    pub(crate) zone: String,
+    pub(crate) fqdn: String,
+}
+
 struct ZoneCacheEntry {
-    zone: Option<String>,
+    resolved: Option<ResolvedDnsZone>,
     expires_at: StdInstant,
     slot: usize,
 }
@@ -430,7 +436,7 @@ impl ZoneCache {
         }
     }
 
-    fn get(&mut self, domain: &str, now: StdInstant) -> Option<Option<String>> {
+    fn get(&mut self, domain: &str, now: StdInstant) -> Option<Option<ResolvedDnsZone>> {
         let key = Self::key(domain)?;
         self.sweep(now);
         let entry = self.entries.get(&key)?;
@@ -439,11 +445,14 @@ impl ZoneCache {
             self.remove_slot(slot);
             return None;
         }
-        Some(entry.zone.clone())
+        Some(entry.resolved.clone())
     }
 
-    fn set(&mut self, domain: &str, zone: Option<&str>, now: StdInstant) {
-        if zone.is_some_and(|value| value.len() > MAX_ZONE_CACHE_VALUE_BYTES) {
+    fn set(&mut self, domain: &str, resolved: Option<&ResolvedDnsZone>, now: StdInstant) {
+        if resolved.is_some_and(|value| {
+            value.zone.len() > MAX_ZONE_CACHE_VALUE_BYTES
+                || value.fqdn.len() > MAX_ZONE_CACHE_VALUE_BYTES
+        }) {
             return;
         }
         let Some(key) = Self::key(domain) else {
@@ -452,7 +461,7 @@ impl ZoneCache {
         self.sweep(now);
         let expires_at = now + ZONE_CACHE_TTL;
         if let Some(entry) = self.entries.get_mut(&key) {
-            entry.zone = zone.map(str::to_owned);
+            entry.resolved = resolved.cloned();
             entry.expires_at = expires_at;
             return;
         }
@@ -468,7 +477,7 @@ impl ZoneCache {
         self.entries.insert(
             key,
             ZoneCacheEntry {
-                zone: zone.map(str::to_owned),
+                resolved: resolved.cloned(),
                 expires_at,
                 slot,
             },
@@ -491,14 +500,14 @@ fn zone_cache() -> &'static Mutex<ZoneCache> {
     ZONE_CACHE.get_or_init(|| Mutex::new(ZoneCache::new()))
 }
 
-/// `Some(Some(zone))` is a positive hit; `Some(None)` is a negative hit.
-fn zone_cache_get(domain: &str) -> Option<Option<String>> {
+/// `Some(Some(resolved))` is a positive hit; `Some(None)` is a negative hit.
+fn zone_cache_get(domain: &str) -> Option<Option<ResolvedDnsZone>> {
     zone_cache().lock().ok()?.get(domain, StdInstant::now())
 }
 
-fn zone_cache_set(domain: &str, zone: Option<&str>) {
+fn zone_cache_set(domain: &str, resolved: Option<&ResolvedDnsZone>) {
     if let Ok(mut cache) = zone_cache().lock() {
-        cache.set(domain, zone, StdInstant::now());
+        cache.set(domain, resolved, StdInstant::now());
     }
 }
 
@@ -556,7 +565,7 @@ pub fn find_zone_by_fqdn(fqdn: &str) -> Option<String> {
 /// requires a confirmed SOA and does not use this helper's fallback.
 pub async fn find_zone_by_fqdn_async(fqdn: &str) -> Option<String> {
     match find_zone_by_fqdn_with_resolvers(fqdn, None).await {
-        Ok(Some(zone)) => Some(zone),
+        Ok(Some(resolved)) => Some(resolved.zone),
         _ => find_zone_by_fqdn_heuristic(fqdn),
     }
 }
@@ -567,7 +576,7 @@ pub async fn find_zone_by_fqdn_async(fqdn: &str) -> Option<String> {
 pub(crate) async fn find_zone_by_fqdn_with_resolvers(
     fqdn: &str,
     resolvers: Option<&[String]>,
-) -> Result<Option<String>> {
+) -> Result<Option<ResolvedDnsZone>> {
     let domain =
         ZoneCache::key(fqdn).ok_or_else(|| Error::Config("DNS zone name is too long".into()))?;
     let absolute = to_fqdn(&domain);
@@ -582,52 +591,129 @@ pub(crate) async fn find_zone_by_fqdn_with_resolvers(
     {
         return Ok(cached);
     }
+    const MAX_CNAME_HOPS: usize = 8;
+
     let resolver = propagation_resolver(resolvers)?;
     let discovery = async {
-        for i in 0..labels.len() - 1 {
-            // A trailing dot disables search-domain expansion. A CNAME's SOA
-            // belongs to its target, not necessarily to the provider's zone.
-            let candidate = to_fqdn(&labels[i..].join("."));
-            match resolver.soa_lookup(candidate.as_str()).await {
-                Ok(answer) => {
-                    if answer.answers().iter().any(|record| {
-                        matches!(record.data, hickory_resolver::proto::rr::RData::SOA(_))
-                            && record.name.to_ascii().eq_ignore_ascii_case(&candidate)
-                    }) {
-                        return Ok(Some(candidate));
+        let mut current = domain.clone();
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(current.to_ascii_lowercase());
+        let mut hops = 0usize;
+
+        'walk: loop {
+            let labels: Vec<&str> = current.split('.').collect();
+            if labels.len() < 2 {
+                return Ok(None);
+            }
+            for i in 0..labels.len() - 1 {
+                // A trailing dot disables search-domain expansion. A CNAME's SOA
+                // belongs to its target, not necessarily to the provider's zone.
+                let candidate = to_fqdn(&labels[i..].join("."));
+                match resolver.soa_lookup(candidate.as_str()).await {
+                    Ok(answer) => {
+                        if answer.answers().iter().any(|record| {
+                            matches!(record.data, hickory_resolver::proto::rr::RData::SOA(_))
+                                && record.name.to_ascii().eq_ignore_ascii_case(&candidate)
+                        }) {
+                            return Ok(Some(ResolvedDnsZone {
+                                zone: candidate,
+                                fqdn: to_fqdn(&current),
+                            }));
+                        }
+                        if i == 0
+                            && let Some(target) = answer.answers().iter().find_map(|record| {
+                                if record.name.to_ascii().eq_ignore_ascii_case(&candidate)
+                                    && let hickory_resolver::proto::rr::RData::CNAME(cname) =
+                                        &record.data
+                                {
+                                    Some(cname.0.to_ascii())
+                                } else {
+                                    None
+                                }
+                            })
+                        {
+                            hops += 1;
+                            if hops > MAX_CNAME_HOPS {
+                                return Err(Error::Other(format!(
+                                    "DNS CNAME delegation for {absolute} exceeded {MAX_CNAME_HOPS} hops"
+                                )));
+                            }
+                            let next = from_fqdn(&target).to_ascii_lowercase();
+                            if !visited.insert(next.clone()) {
+                                return Err(Error::Other(format!(
+                                    "DNS CNAME delegation cycle detected for {absolute} at {target}"
+                                )));
+                            }
+                            current = next;
+                            continue 'walk;
+                        }
+                        if answer.answers().iter().any(|record| {
+                            matches!(
+                                record.data,
+                                hickory_resolver::proto::rr::RData::SOA(_)
+                                    | hickory_resolver::proto::rr::RData::CNAME(_)
+                            )
+                        }) {
+                            return Err(Error::Other(format!(
+                                "SOA lookup for {candidate} returned an unrelated owner; configure the challenge override domain explicitly"
+                            )));
+                        }
                     }
-                    if answer.answers().iter().any(|record| {
-                        matches!(
-                            record.data,
-                            hickory_resolver::proto::rr::RData::SOA(_)
-                                | hickory_resolver::proto::rr::RData::CNAME(_)
-                        )
-                    }) {
+                    Err(error) if error.is_no_records_found() => {
+                        if i == 0
+                            && let Ok(cname_answer) = resolver
+                                .lookup(
+                                    candidate.as_str(),
+                                    hickory_resolver::proto::rr::RecordType::CNAME,
+                                )
+                                .await
+                            && let Some(target) = cname_answer.answers().iter().find_map(|record| {
+                                if record.name.to_ascii().eq_ignore_ascii_case(&candidate)
+                                    && let hickory_resolver::proto::rr::RData::CNAME(cname) =
+                                        &record.data
+                                {
+                                    Some(cname.0.to_ascii())
+                                } else {
+                                    None
+                                }
+                            })
+                        {
+                            hops += 1;
+                            if hops > MAX_CNAME_HOPS {
+                                return Err(Error::Other(format!(
+                                    "DNS CNAME delegation for {absolute} exceeded {MAX_CNAME_HOPS} hops"
+                                )));
+                            }
+                            let next = from_fqdn(&target).to_ascii_lowercase();
+                            if !visited.insert(next.clone()) {
+                                return Err(Error::Other(format!(
+                                    "DNS CNAME delegation cycle detected for {absolute} at {target}"
+                                )));
+                            }
+                            current = next;
+                            continue 'walk;
+                        }
+                    }
+                    Err(hickory_resolver::net::NetError::Timeout) => {
+                        return Err(Error::Timeout(format!(
+                            "DNS SOA lookup for {candidate} timed out"
+                        )));
+                    }
+                    Err(error) => {
                         return Err(Error::Other(format!(
-                            "SOA lookup for {candidate} returned an unrelated owner; configure the challenge override domain explicitly"
+                            "DNS SOA lookup for {candidate} failed: {error}"
                         )));
                     }
                 }
-                Err(error) if error.is_no_records_found() => {}
-                Err(hickory_resolver::net::NetError::Timeout) => {
-                    return Err(Error::Timeout(format!(
-                        "DNS SOA lookup for {candidate} timed out"
-                    )));
-                }
-                Err(error) => {
-                    return Err(Error::Other(format!(
-                        "DNS SOA lookup for {candidate} failed: {error}"
-                    )));
-                }
             }
+            return Ok(None);
         }
-        Ok(None)
     };
     let result = tokio::time::timeout(DNS_TIMEOUT, discovery)
         .await
         .map_err(|_| Error::Timeout(format!("DNS zone discovery for {absolute} timed out")))??;
     if resolvers.is_none() && result.is_some() {
-        zone_cache_set(&domain, result.as_deref());
+        zone_cache_set(&domain, result.as_ref());
     }
     Ok(result)
 }
@@ -729,12 +815,10 @@ mod tests {
     #[test]
     fn synchronous_guesses_cannot_read_or_overwrite_confirmed_zones() {
         let name = "_acme-challenge.isolated.delegate.example.test";
-        zone_cache_set(name, Some("delegate.example.test."));
+        let cached = cached_zone(name, "delegate.example.test.");
+        zone_cache_set(name, Some(&cached));
         assert_eq!(find_zone_by_fqdn(name), Some("example.test.".into()));
-        assert_eq!(
-            zone_cache_get(name),
-            Some(Some("delegate.example.test.".into()))
-        );
+        assert_eq!(zone_cache_get(name), Some(Some(cached)));
         let unconfirmed = "_acme-challenge.uncached.example.co.uk";
         assert_eq!(find_zone_by_fqdn(unconfirmed), Some("co.uk.".into()));
         assert_eq!(zone_cache_get(unconfirmed), None);
@@ -754,23 +838,27 @@ mod tests {
     #[tokio::test]
     async fn confirmed_system_zone_is_reused_but_custom_views_still_query() {
         let name = "_acme-challenge.host.delegate.cached.example.test";
-        zone_cache_set(name, Some("delegate.cached.example.test."));
+        let cached = ResolvedDnsZone {
+            zone: "delegate.cached.example.test.".into(),
+            fqdn: format!("{name}."),
+        };
+        zone_cache_set(name, Some(&cached));
         assert_eq!(
             find_zone_by_fqdn_with_resolvers(name, None).await.unwrap(),
-            Some("delegate.cached.example.test.".into())
+            Some(cached.clone())
         );
         let server = super::test_dns::Server::new("cached.example.test.").await;
         assert_eq!(
             find_zone_by_fqdn_with_resolvers(name, Some(std::slice::from_ref(&server.address)))
                 .await
                 .unwrap(),
-            Some("cached.example.test.".into())
+            Some(ResolvedDnsZone {
+                zone: "cached.example.test.".into(),
+                fqdn: format!("{name}."),
+            })
         );
         assert!(!server.state.queries.lock().unwrap().is_empty());
-        assert_eq!(
-            zone_cache_get(name),
-            Some(Some("delegate.cached.example.test.".into()))
-        );
+        assert_eq!(zone_cache_get(name), Some(Some(cached)));
     }
 
     // -- FQDN helpers -------------------------------------------------------
@@ -918,6 +1006,118 @@ mod tests {
     }
 
     #[test]
+    fn test_challenge_record_name_strips_wildcard() {
+        assert_eq!(
+            challenge_record_name("*.example.com"),
+            "_acme-challenge.example.com."
+        );
+        assert_eq!(
+            challenge_record_name("*.sub.example.com."),
+            "_acme-challenge.sub.example.com."
+        );
+    }
+
+    #[tokio::test]
+    async fn find_zone_follows_cname_delegation_and_guards_cycles() {
+        use hickory_resolver::proto::op::{Message, OpCode};
+        use hickory_resolver::proto::rr::rdata::{CNAME, SOA};
+        use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = Message::from_vec(&buf[..len]).unwrap();
+                let q = &query.queries[0];
+                let qname = q.name.to_ascii().to_lowercase();
+                let mut resp = Message::response(query.metadata.id, OpCode::Query);
+                resp.metadata.authoritative = true;
+                resp.queries = query.queries.clone();
+                resp.edns = query.edns.clone();
+
+                if matches!(q.query_type, RecordType::SOA | RecordType::CNAME) {
+                    match qname.as_str() {
+                        "_acme-challenge.app.example.test." => {
+                            resp.answers.push(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("_acme-challenge.app.delegated.test.")
+                                        .unwrap(),
+                                )),
+                            ));
+                        }
+                        "delegated.test." => {
+                            resp.answers.push(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::SOA(SOA::new(
+                                    Name::from_ascii("ns.delegated.test.").unwrap(),
+                                    Name::from_ascii("hostmaster.delegated.test.").unwrap(),
+                                    1,
+                                    3600,
+                                    60,
+                                    86400,
+                                    60,
+                                )),
+                            ));
+                        }
+                        "_acme-challenge.loop-a.test." => {
+                            resp.answers.push(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("_acme-challenge.loop-b.test.").unwrap(),
+                                )),
+                            ));
+                        }
+                        "_acme-challenge.loop-b.test." => {
+                            resp.answers.push(Record::from_rdata(
+                                q.name.clone(),
+                                60,
+                                RData::CNAME(CNAME(
+                                    Name::from_ascii("_acme-challenge.loop-a.test.").unwrap(),
+                                )),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = socket.send_to(&resp.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let resolvers = [addr];
+        let resolved =
+            find_zone_by_fqdn_with_resolvers("_acme-challenge.app.example.test.", Some(&resolvers))
+                .await
+                .unwrap();
+        assert_eq!(
+            resolved,
+            Some(ResolvedDnsZone {
+                zone: "delegated.test.".into(),
+                fqdn: "_acme-challenge.app.delegated.test.".into(),
+            })
+        );
+
+        let cycle_err =
+            find_zone_by_fqdn_with_resolvers("_acme-challenge.loop-a.test.", Some(&resolvers))
+                .await
+                .unwrap_err();
+        assert!(
+            cycle_err.to_string().contains("cycle"),
+            "expected cycle error, got: {cycle_err}"
+        );
+
+        server.abort();
+    }
+
+    #[test]
     fn test_find_zone_single_label() {
         assert_eq!(find_zone_by_fqdn("com"), None);
     }
@@ -952,16 +1152,21 @@ mod tests {
         assert_eq!(servers, vec!["10.0.0.1:53"]);
     }
 
+    fn cached_zone(fqdn: &str, zone: &str) -> ResolvedDnsZone {
+        ResolvedDnsZone {
+            zone: zone.to_owned(),
+            fqdn: to_fqdn(fqdn),
+        }
+    }
+
     #[test]
     fn zone_cache_enforces_hard_capacity_under_unique_insertions() {
         let mut cache = ZoneCache::new();
         let now = StdInstant::now();
         for index in 0..10_000 {
-            cache.set(
-                &format!("cache-capacity-{index}.example.test"),
-                Some("example.test."),
-                now,
-            );
+            let name = format!("cache-capacity-{index}.example.test");
+            let entry = cached_zone(&name, "example.test.");
+            cache.set(&name, Some(&entry), now);
             assert!(cache.entries.len() <= ZONE_CACHE_CAPACITY);
             if index % 64 == 0 {
                 assert_zone_cache_slots(&cache);
@@ -973,7 +1178,10 @@ mod tests {
         assert!(cache.free.is_empty());
         assert_eq!(
             cache.get("cache-capacity-9999.example.test", now),
-            Some(Some("example.test.".into()))
+            Some(Some(cached_zone(
+                "cache-capacity-9999.example.test",
+                "example.test."
+            )))
         );
         assert!(cache.get("cache-capacity-0.example.test", now).is_none());
     }
@@ -1001,13 +1209,11 @@ mod tests {
     fn zone_cache_preserves_positive_negative_and_exact_ttl_boundaries() {
         let now = StdInstant::now();
         let mut cache = ZoneCache::new();
-        cache.set("example.com", Some("example.com."), now);
+        let expected = cached_zone("example.com", "example.com.");
+        cache.set("example.com", Some(&expected), now);
         cache.set("com", None, now);
         let before = now + ZONE_CACHE_TTL - Duration::from_nanos(1);
-        assert_eq!(
-            cache.get("example.com", before),
-            Some(Some("example.com.".into()))
-        );
+        assert_eq!(cache.get("example.com", before), Some(Some(expected)));
         assert_eq!(cache.get("com", before), Some(None));
         assert_eq!(cache.get("example.com", now + ZONE_CACHE_TTL), None);
         assert_eq!(cache.get("com", now + ZONE_CACHE_TTL), None);
@@ -1019,20 +1225,18 @@ mod tests {
     fn zone_cache_repeated_updates_refresh_ttl_without_growing_bookkeeping() {
         let now = StdInstant::now();
         let mut cache = ZoneCache::new();
-        cache.set("example.com", Some("old.example."), now);
+        let old = cached_zone("example.com", "old.example.");
+        cache.set("example.com", Some(&old), now);
         let slot = cache.entries["example.com"].slot;
         let allocations = (
             cache.entries.capacity(),
             cache.slots.capacity(),
             cache.free.capacity(),
         );
+        let updated = cached_zone("example.com", "new.example.");
         for index in 0..10_000 {
             let at = now + Duration::from_millis(index);
-            cache.set(
-                "EXAMPLE.COM.",
-                (index % 2 == 0).then_some("new.example."),
-                at,
-            );
+            cache.set("EXAMPLE.COM.", (index % 2 == 0).then_some(&updated), at);
             assert_eq!(cache.entries.len(), 1);
             assert_eq!(cache.entries["example.com"].slot, slot);
         }
@@ -1068,7 +1272,8 @@ mod tests {
             cache.set(&format!("host-{index}.example.com"), None, now);
         }
         let update = now + ZONE_CACHE_TTL - Duration::from_secs(1);
-        cache.set("host-0.example.com", Some("example.com."), update);
+        let refreshed = cached_zone("host-0.example.com", "example.com.");
+        cache.set("host-0.example.com", Some(&refreshed), update);
         for _ in 0..ZONE_CACHE_CAPACITY.div_ceil(ZONE_CACHE_SWEEP_BUDGET) {
             assert_eq!(
                 cache.get("not-cached.example.com", now + ZONE_CACHE_TTL),
@@ -1078,7 +1283,7 @@ mod tests {
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(
             cache.get("host-0.example.com", now + ZONE_CACHE_TTL),
-            Some(Some("example.com.".into()))
+            Some(Some(refreshed))
         );
         assert_zone_cache_slots(&cache);
     }
@@ -1094,15 +1299,12 @@ mod tests {
         assert!(cache.entries.is_empty());
         assert_eq!(cache.hand, 0);
         assert_zone_cache_slots(&cache);
-        cache.set(
-            "fresh.example.com",
-            Some("example.com."),
-            now + ZONE_CACHE_TTL,
-        );
+        let fresh = cached_zone("fresh.example.com", "example.com.");
+        cache.set("fresh.example.com", Some(&fresh), now + ZONE_CACHE_TTL);
         assert_eq!(cache.get("host-0.example.com", now + ZONE_CACHE_TTL), None);
         assert_eq!(
             cache.get("fresh.example.com", now + ZONE_CACHE_TTL),
-            Some(Some("example.com.".into()))
+            Some(Some(fresh))
         );
         assert_zone_cache_slots(&cache);
     }
@@ -1111,11 +1313,9 @@ mod tests {
     fn zone_cache_normalizes_keys_and_skips_oversized_keys_and_values() {
         let now = StdInstant::now();
         let mut cache = ZoneCache::new();
-        cache.set("MiXeD.Example.Com.", Some("example.com."), now);
-        assert_eq!(
-            cache.get("MIXED.EXAMPLE.COM", now),
-            Some(Some("example.com.".into()))
-        );
+        let mixed = cached_zone("mixed.example.com", "example.com.");
+        cache.set("MiXeD.Example.Com.", Some(&mixed), now);
+        assert_eq!(cache.get("MIXED.EXAMPLE.COM", now), Some(Some(mixed)));
         cache.set("mixed.example.com", None, now);
         assert_eq!(cache.get("mixed.example.com.", now), Some(None));
         assert_eq!(cache.entries.len(), 1);
@@ -1127,11 +1327,11 @@ mod tests {
         assert!(expansion.len() <= MAX_ZONE_CACHE_KEY_BYTES);
         assert!(expansion.to_lowercase().len() > MAX_ZONE_CACHE_KEY_BYTES);
         cache.set(&expansion, None, now);
-        cache.set(
-            "mixed.example.com",
-            Some(&"x".repeat(MAX_ZONE_CACHE_VALUE_BYTES + 1)),
-            now,
-        );
+        let oversized_zone = ResolvedDnsZone {
+            zone: "x".repeat(MAX_ZONE_CACHE_VALUE_BYTES + 1),
+            fqdn: "mixed.example.com.".into(),
+        };
+        cache.set("mixed.example.com", Some(&oversized_zone), now);
         assert_eq!(cache.get("mixed.example.com", now), Some(None));
         assert_eq!(cache.entries.len(), 1);
         assert_zone_cache_slots(&cache);
@@ -1145,8 +1345,15 @@ mod tests {
         assert_eq!(longest.len(), MAX_ZONE_CACHE_KEY_BYTES);
         let zone = format!("{longest}.");
         assert_eq!(zone.len(), MAX_ZONE_CACHE_VALUE_BYTES);
-        cache.set(&longest, Some(&zone), now);
-        assert_eq!(cache.get(&format!("{longest}."), now), Some(Some(zone)));
+        let longest_entry = ResolvedDnsZone {
+            zone: zone.clone(),
+            fqdn: zone,
+        };
+        cache.set(&longest, Some(&longest_entry), now);
+        assert_eq!(
+            cache.get(&format!("{longest}."), now),
+            Some(Some(longest_entry))
+        );
         assert_zone_cache_slots(&cache);
         // Cache admission must not change the existing discovery result.
         assert_eq!(
@@ -1159,13 +1366,15 @@ mod tests {
     fn zone_cache_keeps_repeated_root_dots_separate_from_normal_keys() {
         let now = StdInstant::now();
         let mut cache = ZoneCache::new();
-        cache.set("example.com", Some("example.com."), now);
-        cache.set("example.com..", Some("com."), now);
-        assert_eq!(
-            cache.get("EXAMPLE.COM.", now),
-            Some(Some("example.com.".into()))
-        );
-        assert_eq!(cache.get("example.com..", now), Some(Some("com.".into())));
+        let normal = cached_zone("example.com", "example.com.");
+        let doubled = ResolvedDnsZone {
+            zone: "com.".into(),
+            fqdn: "example.com..".into(),
+        };
+        cache.set("example.com", Some(&normal), now);
+        cache.set("example.com..", Some(&doubled), now);
+        assert_eq!(cache.get("EXAMPLE.COM.", now), Some(Some(normal)));
+        assert_eq!(cache.get("example.com..", now), Some(Some(doubled)));
         assert_eq!(cache.entries.len(), 2);
         assert_zone_cache_slots(&cache);
         // Preserve the discovery function's existing malformed-input result
@@ -1189,11 +1398,9 @@ mod tests {
         let now = StdInstant::now();
         let cache = std::sync::Arc::new(Mutex::new(ZoneCache::new()));
         for index in 0..128 {
-            cache.lock().unwrap().set(
-                &format!("host-{index}.example.com"),
-                (index % 7 != 0).then_some("example.com."),
-                now,
-            );
+            let name = format!("host-{index}.example.com");
+            let entry = (index % 7 != 0).then(|| cached_zone(&name, "example.com."));
+            cache.lock().unwrap().set(&name, entry.as_ref(), now);
         }
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let workers: Vec<_> = (0..8)
@@ -1205,14 +1412,16 @@ mod tests {
                     for iteration in 0..2000 {
                         let index = (iteration + worker) % 128;
                         let name = format!("HOST-{index}.EXAMPLE.COM.");
-                        let expected = (index % 7 != 0).then_some("example.com.");
+                        let expected = (index % 7 != 0).then(|| {
+                            cached_zone(&format!("host-{index}.example.com"), "example.com.")
+                        });
                         let mut cache = cache.lock().unwrap();
                         assert_eq!(
                             cache.get(&name, now + Duration::from_secs(1)),
-                            Some(expected.map(str::to_owned))
+                            Some(expected.clone())
                         );
                         if iteration % 16 == 0 {
-                            cache.set(&name, expected, now + Duration::from_secs(1));
+                            cache.set(&name, expected.as_ref(), now + Duration::from_secs(1));
                         }
                     }
                 })

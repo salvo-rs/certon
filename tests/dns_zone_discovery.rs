@@ -130,6 +130,37 @@ async fn lifecycle(domain: &str, zone: &str, relative: &str, override_name: Opti
 }
 
 #[tokio::test]
+async fn propagation_check_can_be_skipped_without_skipping_record_management() {
+    let server = Server::new("example.com.").await;
+    let (solver, provider) = configured(&server);
+    let mut solver = solver.without_propagation_check();
+    solver
+        .present("example.com", "token", "token.auth")
+        .await
+        .unwrap();
+    assert_eq!(provider.writes.load(Ordering::SeqCst), 1);
+    let lookups = server.state.queries.lock().unwrap().len();
+
+    // An invalid resolver would fail if wait tried to build a DNS client.
+    solver.resolvers = Some(Vec::new());
+    solver.propagation_delay = Some(Duration::from_secs(10));
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    solver
+        .wait("example.com", "token", "token.auth")
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(10));
+
+    solver
+        .cleanup("example.com", "token", "token.auth")
+        .await
+        .unwrap();
+    assert_eq!(provider.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(server.state.queries.lock().unwrap().len(), lookups);
+}
+
+#[tokio::test]
 async fn co_uk_and_delegated_subzones_use_soa_after_a_heuristic_guess() {
     lifecycle("example.co.uk", "example.co.uk.", "_acme-challenge.", None).await;
     lifecycle(
@@ -249,4 +280,104 @@ async fn the_whole_zone_walk_has_a_ten_second_deadline() {
     tokio::time::resume();
     assert!(matches!(result, Err(certon::Error::Timeout(_))));
     assert_eq!(provider.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cname_delegation_writes_and_deletes_at_resolved_target_in_delegated_zone() {
+    use hickory_resolver::proto::op::{Message, OpCode};
+    use hickory_resolver::proto::rr::rdata::{CNAME, SOA};
+    use hickory_resolver::proto::rr::{Name, RData, Record};
+
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    let state = Arc::new(State {
+        zone: "delegated.test.".into(),
+        mode: std::sync::atomic::AtomicU8::new(0),
+        records: std::sync::Mutex::new(std::collections::HashMap::new()),
+        queries: std::sync::Mutex::new(Vec::new()),
+        received: tokio::sync::Notify::new(),
+    });
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let (len, peer) = socket.recv_from(&mut buf).await.unwrap();
+            let req = Message::from_vec(&buf[..len]).unwrap();
+            let q = &req.queries[0];
+            let qname = q.name.to_ascii().to_lowercase();
+            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+            resp.metadata.authoritative = true;
+            resp.metadata.recursion_desired = req.metadata.recursion_desired;
+            resp.metadata.recursion_available = true;
+            resp.queries = req.queries.clone();
+            resp.edns = req.edns.clone();
+            if q.query_type == RecordType::SOA || q.query_type == RecordType::CNAME {
+                match qname.as_str() {
+                    "_acme-challenge.app.example.test." => {
+                        resp.answers.push(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::CNAME(CNAME(
+                                Name::from_ascii("_acme-challenge.cust1.delegated.test.").unwrap(),
+                            )),
+                        ));
+                    }
+                    "delegated.test." => {
+                        resp.answers.push(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::SOA(SOA::new(
+                                Name::from_ascii("ns.delegated.test.").unwrap(),
+                                Name::from_ascii("hostmaster.delegated.test.").unwrap(),
+                                1,
+                                3600,
+                                60,
+                                86400,
+                                60,
+                            )),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let _ = socket.send_to(&resp.to_vec().unwrap(), peer).await;
+        }
+    });
+
+    let provider = Arc::new(Provider {
+        state: Arc::clone(&state),
+        writes: AtomicUsize::new(0),
+        deletes: AtomicUsize::new(0),
+    });
+    let mut solver = Dns01Solver::with_timeouts(
+        Box::new(Handle(Arc::clone(&provider))),
+        Duration::from_secs(2),
+        Duration::from_millis(5),
+    );
+    solver.resolvers = Some(vec![address]);
+
+    solver
+        .present("app.example.test", "token", "token.thumbprint")
+        .await
+        .unwrap();
+    assert_eq!(provider.writes.load(Ordering::SeqCst), 1);
+    assert!(
+        state
+            .records
+            .lock()
+            .unwrap()
+            .contains_key("_acme-challenge.cust1.delegated.test."),
+        "expected TXT record under delegated CNAME target name"
+    );
+
+    solver
+        .cleanup("app.example.test", "token", "token.thumbprint")
+        .await
+        .unwrap();
+    assert_eq!(provider.deletes.load(Ordering::SeqCst), 1);
+    assert!(
+        state.records.lock().unwrap().values().all(Vec::is_empty),
+        "expected delegated TXT record to be deleted during cleanup"
+    );
+
+    server.abort();
 }

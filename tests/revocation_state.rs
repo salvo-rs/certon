@@ -367,7 +367,7 @@ async fn externally_replaced_resource_and_cache_are_not_deleted_by_old_revocatio
     let issued = issuer.issue(&csr, &domains).await.unwrap();
     let resource = CertificateResource {
         sans: domains,
-        certificate_pem: issued.certificate_pem,
+        certificate_pem: issued.certificate_pem.clone(),
         private_key_pem: certon::crypto::encode_private_key_pem(&key)
             .unwrap()
             .into_bytes(),
@@ -622,7 +622,7 @@ async fn custom_store_aliases_serialize_the_same_leaf_before_revoking_the_replac
     let issued = issuer.issue(&csr, &names).await.unwrap();
     let resource = CertificateResource {
         sans: vec!["example.com".into()],
-        certificate_pem: issued.certificate_pem,
+        certificate_pem: issued.certificate_pem.clone(),
         private_key_pem: certon::crypto::encode_private_key_pem(&key)
             .unwrap()
             .into_bytes(),

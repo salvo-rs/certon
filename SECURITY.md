@@ -1,43 +1,13 @@
 # Security checks and dependency policy
 
-CI checks RustSec advisories for two feature graphs. The minimal ECDSA build
-(`--no-default-features --features ring`) has no advisory exceptions. The full
-compatibility graph uses the single exception in `deny-rsa.toml`; licenses,
-sources and duplicate-dependency checks always use `deny.toml`. The dependency
-workflow also runs weekly so newly published advisories are checked without
-requiring a source change. Security fixes should be applied to the latest release.
+CI audits the default, minimal ring, and all-feature dependency graphs
+against `deny.toml` without advisory exceptions. The dependency workflow also
+runs weekly to catch newly published advisories.
 
-## RSA compatibility exception
-
-`rsa-keys` remains enabled by default for compatibility. It includes `rsa`,
-which is affected by [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html)
-(Marvin timing side channels). No patched version is currently available.
-This exception acknowledges an unresolved dependency finding; it does not
-assert that RSA operations are universally safe.
-
-Certon's `rsa` call sites generate keys and decode/encode local private-key
-formats in `src/crypto.rs`. TLS private-key operations use the selected rustls
-crypto provider. The exception is permitted only while that separation holds:
-do not expose `rsa` private-key operations to attacker-controlled timing
-measurements. New signing/decryption call sites require a fresh review.
-Deployments that do not need RSA key generation or import can disable default
-features and select `ring` or `aws-lc-rs`, adding other optional features as needed.
-
-Only the full-feature advisory command uses the exception. Its preceding
-metadata check restricts `rsa` to the 0.9 series, directly used only by
-`certon@0.4.0` through the unchanged `rsa-keys` feature. Another dependent crate,
-a version change, an unused exception, or a different vulnerability fails the
-checks and requires review. Remove the exception when a
-patched compatible dependency is available, and re-review it on every release
-and whenever RSA call sites change. The minimal graph must continue to pass
-without this exception. `cargo audit` alone examines all packages in a lockfile,
-including disabled optional dependencies, so the minimal check uses cargo-deny's
-feature-aware graph instead.
-
-The 0.4.0 release review confirmed that `rsa` remains limited to local key
-generation and private-key decoding/encoding. Asynchronous key generation uses
-the same operations on a bounded blocking pool; TLS signing still uses rustls
-providers. The existing advisory exception remains scoped to those operations.
+The default `aws-lc-rsa-keys` feature generates and decodes RSA keys with
+AWS-LC. The existing `ring,rsa-keys` feature combination uses RustCrypto
+RSA 0.10 for key generation and decoding. TLS signing uses the selected
+rustls crypto provider.
 
 ## Resolution and license checks
 
@@ -64,8 +34,8 @@ To reproduce the checks after generating a lockfile:
 
 ```sh
 cargo deny --locked --no-default-features --features ring check advisories
-cargo metadata --locked --all-features --format-version 1 | python .github/scripts/check-rsa-exception.py
-cargo deny --locked --all-features --config deny-rsa.toml check advisories
+cargo deny --locked check advisories
+cargo deny --locked --all-features check advisories
 cargo deny --locked --all-features check licenses bans sources
 ```
 

@@ -9,7 +9,6 @@ use std::task::Poll;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration as TimeDuration, OffsetDateTime, UtcOffset};
 use tracing::warn;
@@ -45,10 +44,7 @@ struct Record {
 }
 
 fn digest(value: &str) -> String {
-    Sha256::digest(value.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::crypto::hex_encode(&crate::crypto::sha256(value.as_bytes()))
 }
 
 fn identity(issuer: &str, leaf: &str) -> String {
@@ -84,7 +80,7 @@ pub(crate) fn selected_time_for_leaf(leaf: &str, info: &RenewalInfo) -> Option<O
     {
         return Some(selected);
     }
-    let digest = Sha256::digest(format!("{leaf}/{start}/{end}").as_bytes());
+    let digest = crate::crypto::sha256(format!("{leaf}/{start}/{end}").as_bytes());
     let random = u64::from_be_bytes(digest[..8].try_into().ok()?);
     // Whole milliseconds keep checked arithmetic bounded even for hostile dates.
     let Ok(span) = i64::try_from((end - start).whole_milliseconds()) else {
