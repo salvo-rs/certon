@@ -260,9 +260,12 @@ async fn redirect_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(n) => request.extend_from_slice(&chunk[..n]),
         }
     };
-    let location = parse_redirect_request(&request[..header_end], handler);
-    let response = match location {
-        Ok(location) => format!(
+    let response = match redirect_action(&request[..header_end], handler).await {
+        Ok(RedirectAction::Challenge(key_auth)) => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{key_auth}",
+            key_auth.len()
+        ),
+        Ok(RedirectAction::Redirect(location)) => format!(
             "HTTP/1.1 301 Moved Permanently\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ),
         Err(_) => {
@@ -274,7 +277,30 @@ async fn redirect_exchange<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+enum RedirectAction {
+    Redirect(String),
+    Challenge(String),
+}
+
+#[cfg(test)]
 fn parse_redirect_request(request: &[u8], handler: &HttpsRedirectHandler) -> Result<String> {
+    let (host, path, _) = parse_request(request)?;
+    handler.try_redirect_url(host, path)
+}
+
+async fn redirect_action(request: &[u8], handler: &HttpsRedirectHandler) -> Result<RedirectAction> {
+    let (host, path, challenge_token) = parse_request(request)?;
+    if let Some(token) = challenge_token
+        && let Some(key_auth) = crate::solvers::wait_for_active_challenge(token).await
+    {
+        return Ok(RedirectAction::Challenge(key_auth));
+    }
+    handler
+        .try_redirect_url(host, path)
+        .map(RedirectAction::Redirect)
+}
+
+fn parse_request(request: &[u8]) -> Result<(&str, &str, Option<&str>)> {
     let bad_request = || Error::Config("invalid HTTP redirect request".into());
     let header_end = request
         .windows(4)
@@ -350,7 +376,12 @@ fn parse_redirect_request(request: &[u8], handler: &HttpsRedirectHandler) -> Res
     if version == b"HTTP/1.1" && host.is_none() {
         return Err(bad_request());
     }
-    handler.try_redirect_url(host.unwrap_or(""), path)
+    let token = if method == b"GET" {
+        crate::http_handler::extract_challenge_token(path)
+    } else {
+        None
+    };
+    Ok((host.unwrap_or(""), path, token))
 }
 
 /// Convenience function: start an HTTP→HTTPS redirect server on `bind_addr`.
@@ -1041,5 +1072,64 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("canonical host"));
+    }
+
+    #[tokio::test]
+    async fn acme_challenge_passthrough_serves_active_token_instead_of_redirect() {
+        use crate::solvers::{EmbeddedHttp01Solver, Solver};
+
+        let solver = EmbeddedHttp01Solver::new();
+        let token = "redirect-passthrough-tok";
+        let key_auth = "redirect-passthrough-tok.thumb";
+        solver
+            .present("example.com", token, key_auth)
+            .await
+            .unwrap();
+
+        let handler = HttpsRedirectHandler::new(443)
+            .with_canonical_host("example.com")
+            .unwrap();
+
+        // Active challenge token should return 200 OK with key_auth body.
+        let (mut client, server) = tokio::io::duplex(4096);
+        let req = format!(
+            "GET /.well-known/acme-challenge/{token} HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        );
+        let deadline = tokio::time::Instant::now() + handler.limits.connection_timeout;
+        let server_task = tokio::spawn({
+            let handler = handler.clone();
+            async move { handle_redirect_io(server, &handler, deadline).await }
+        });
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        server_task.await.unwrap();
+        let resp_str = String::from_utf8(resp).unwrap();
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_str}");
+        assert!(resp_str.ends_with(key_auth), "{resp_str}");
+
+        // Unknown challenge token should still 301 redirect.
+        let (mut client2, server2) = tokio::io::duplex(4096);
+        let req2 =
+            "GET /.well-known/acme-challenge/unknown-tok HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let deadline2 = tokio::time::Instant::now() + handler.limits.connection_timeout;
+        let server_task2 = tokio::spawn({
+            let handler = handler.clone();
+            async move { handle_redirect_io(server2, &handler, deadline2).await }
+        });
+        client2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = Vec::new();
+        client2.read_to_end(&mut resp2).await.unwrap();
+        server_task2.await.unwrap();
+        let resp2_str = String::from_utf8(resp2).unwrap();
+        assert!(
+            resp2_str.starts_with("HTTP/1.1 301 Moved Permanently\r\n"),
+            "{resp2_str}"
+        );
+
+        solver
+            .cleanup("example.com", token, key_auth)
+            .await
+            .unwrap();
     }
 }

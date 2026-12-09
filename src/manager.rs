@@ -2088,7 +2088,7 @@ impl CertManager {
     ///
     /// The returned server config uses a [`CertResolver`] backed by the
     /// config's in-memory certificate cache, with ALPN protocols set to
-    /// `["h2", "http/1.1"]`.
+    /// `["h2", "http/1.1", "acme-tls/1"]`.
     ///
     /// If [`default_server_name`](Policy::default_server_name) or
     /// [`fallback_server_name`](Policy::fallback_server_name) are
@@ -2097,6 +2097,20 @@ impl CertManager {
     /// Without an explicit on-demand obtain callback, this manager performs
     /// issuance in the background; the first handshake may still fail.
     pub fn server_config(&self) -> rustls::ServerConfig {
+        self.build_server_config(None)
+    }
+
+    pub(crate) fn server_config_with_maintenance(
+        &self,
+        maintenance: tokio::task::JoinHandle<()>,
+    ) -> rustls::ServerConfig {
+        self.build_server_config(Some(maintenance))
+    }
+
+    fn build_server_config(
+        &self,
+        maintenance: Option<tokio::task::JoinHandle<()>>,
+    ) -> rustls::ServerConfig {
         crate::install_default_crypto_provider();
         let mut resolver = if let Some(on_demand) = &self.on_demand {
             let configured = if on_demand.obtain_func.is_some() {
@@ -2128,13 +2142,17 @@ impl CertManager {
         if self.policy.fallback_server_name.is_some() {
             resolver.set_fallback_server_name(self.policy.fallback_server_name.clone());
         }
+        if let Some(handle) = maintenance {
+            resolver.attach_maintenance(handle);
+        }
 
         let mut tls_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(resolver));
 
-        // Set ALPN protocols for HTTP/2 and HTTP/1.1.
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        // Set ALPN protocols for HTTP/2, HTTP/1.1, and ACME TLS-ALPN-01.
+        tls_config.alpn_protocols =
+            vec![b"h2".to_vec(), b"http/1.1".to_vec(), b"acme-tls/1".to_vec()];
 
         tls_config
     }
