@@ -162,6 +162,8 @@ pub struct CertManager {
     /// Optional custom certificate selector for TLS handshakes.
     pub cert_selection: Option<Arc<dyn CertificateSelector>>,
 
+    key_source: Option<Arc<dyn crate::CertificateKeySource>>,
+
     /// Background job queue for async certificate operations.
     job_queue: Arc<JobQueue>,
     background_retry: RetryConfig,
@@ -179,6 +181,7 @@ impl std::fmt::Debug for CertManager {
             .field("on_event", &self.on_event.is_some())
             .field("subject_transformer", &self.subject_transformer.is_some())
             .field("cert_selection", &self.cert_selection.is_some())
+            .field("key_source", &self.key_source.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -202,6 +205,7 @@ pub struct CertManagerBuilder {
     on_event: Option<EventCallback>,
     subject_transformer: Option<SubjectTransformer>,
     cert_selection: Option<Arc<dyn CertificateSelector>>,
+    key_source: Option<Arc<dyn crate::CertificateKeySource>>,
 }
 
 impl CertManagerBuilder {
@@ -262,6 +266,15 @@ impl CertManagerBuilder {
     /// Set the key type for new certificate private keys.
     pub fn key_type(mut self, key_type: KeyType) -> Self {
         self.policy.key_type = key_type;
+        self
+    }
+
+    /// Supply keys for newly issued certificates and for renewals that rotate keys.
+    ///
+    /// Existing keys take precedence when reuse is enabled. Without a custom
+    /// source, the manager generates keys using the configured key type.
+    pub fn key_source(mut self, source: Arc<dyn crate::CertificateKeySource>) -> Self {
+        self.key_source = Some(source);
         self
     }
 
@@ -391,6 +404,7 @@ impl CertManagerBuilder {
             on_event: self.on_event,
             subject_transformer: self.subject_transformer,
             cert_selection: self.cert_selection,
+            key_source: self.key_source,
             job_queue: Arc::new(JobQueue::certificate_jobs("cert_management")),
             background_retry: self.background_retry,
         })
@@ -426,6 +440,7 @@ impl CertManager {
             on_event: self.on_event.clone(),
             subject_transformer: self.subject_transformer.clone(),
             cert_selection: self.cert_selection.clone(),
+            key_source: self.key_source.clone(),
             job_queue: Arc::clone(&self.job_queue),
             background_retry: self.background_retry.clone(),
         }
@@ -448,6 +463,7 @@ impl CertManager {
             on_event: None,
             subject_transformer: None,
             cert_selection: None,
+            key_source: None,
         }
     }
 }
@@ -823,7 +839,8 @@ impl CertManager {
             cert.ocsp_status = Some(OcspStatus::Revoked);
             cert.ocsp_response = None;
         }
-        let mut needs_renewal = self.certificate_needs_renewal(&cert) || revoked;
+        let mut needs_renewal =
+            self.certificate_needs_renewal(&cert) || (revoked && self.policy.ocsp.replace_revoked);
         if current {
             let must_staple = crate::ocsp::requires_ocsp_staple(&cert)?;
             let hash = cert.hash.clone();
@@ -849,7 +866,7 @@ impl CertManager {
                         .await;
                 }
             }
-            needs_renewal |= revoked;
+            needs_renewal |= revoked && self.policy.ocsp.replace_revoked;
             match admission {
                 Ok(_) => {}
                 Err(Error::Cert(CertError::OcspFailed(_))) if needs_renewal && must_staple => {}
@@ -858,7 +875,7 @@ impl CertManager {
         }
         Ok(ManagedCertificatePlan {
             needs_renewal,
-            revoked,
+            revoked: revoked && self.policy.ocsp.replace_revoked,
         })
     }
 
@@ -1137,13 +1154,57 @@ impl CertManager {
         self.obtain_cert(domain, true).await
     }
 
-    /// Obtain a new certificate asynchronously (background, with retries).
+    /// Obtain a new certificate asynchronously via the background job queue.
     ///
-    /// Same as [`CertManager::obtain`] but wraps the
-    /// operation in [`do_with_retry`],
-    /// automatically retrying transient failures with exponential backoff.
+    /// Validates configuration and canonicalizes `domain` immediately, then
+    /// schedules a retrying background job on the manager's [`JobQueue`] so
+    /// backoff sleeps do not block the caller or hold distributed locks.
     pub async fn obtain_in_background(&self, domain: &str) -> Result<()> {
-        self.obtain_cert(domain, false).await
+        if self.issuers.is_empty() {
+            return Err(Error::Config(
+                "no issuers configured; cannot obtain certificate".into(),
+            ));
+        }
+        self.background_retry.validate()?;
+        let canonical = self.canonical_subject(domain)?;
+        let job_name = format!("obtain_{canonical}");
+        let detached = Arc::new(self.detached("bg_obtain"));
+        let domain_owned = canonical.clone();
+
+        self.job_queue
+            .submit_retrying(
+                job_name,
+                self.background_retry.clone(),
+                {
+                    let detached = detached.clone();
+                    move |_| {
+                        let cfg = detached.clone();
+                        let domain = domain_owned.clone();
+                        async move { cfg.obtain_canonical(&domain, true).await }
+                    }
+                },
+                move |result| {
+                    if let Err(failure) = result {
+                        error!(
+                            domain = %canonical,
+                            error = %failure.error,
+                            error_kind = failure.kind,
+                            "background certificate obtain failed"
+                        );
+                        let _ = detached.emit(
+                            EVENT_CERT_FAILED,
+                            &serde_json::json!({
+                                "identifier": canonical,
+                                "background": true,
+                                "error_kind": failure.kind,
+                                "error": failure.error.to_string(),
+                            }),
+                        );
+                    }
+                },
+            )
+            .await;
+        Ok(())
     }
 
     /// Core certificate obtain logic.
@@ -1205,20 +1266,23 @@ impl CertManager {
             };
         }
 
+        if interactive {
+            self.obtain_once(domain).await
+        } else {
+            do_with_retry(&RetryConfig::default(), |_| self.obtain_once(domain)).await
+        }
+    }
+
+    /// Acquire the distributed domain lock for a single obtain attempt and
+    /// release it before any retry backoff sleep.
+    async fn obtain_once(&self, domain: &str) -> Result<()> {
         info!(domain = %domain, "acquiring lock for certificate obtain");
 
         let lock_key = Self::lock_key(CERT_ISSUE_LOCK_OP, domain);
         // Held until this guard is dropped, which happens on every path out of
-        // here including a panic and a cancelled future. It used to be a
-        // matching `unlock` below, and a cancelled future left the lock held
-        // for the life of the process.
+        // here including a panic and a cancelled future.
         let _lock = acquire(Arc::clone(&self.storage), &lock_key).await?;
-
-        if interactive {
-            self.do_obtain(domain).await
-        } else {
-            do_with_retry(&RetryConfig::default(), |_| self.do_obtain(domain)).await
-        }
+        self.do_obtain(domain).await
     }
 
     /// The inner obtain logic, called once per attempt (with or without
@@ -1230,9 +1294,9 @@ impl CertManager {
             return match self.cache_certificate(domain).await {
                 Ok(_) => Ok(()),
                 Err(Error::Cert(CertError::Expired(_) | CertError::NotYetValid(_))) => {
-                    // The obtain caller owns the domain lock and retry loop.
-                    // Reuse the leaf lock without reacquiring the domain lock.
-                    self.renew_with_domain_lock(domain, false, true).await
+                    // The obtain caller owns the domain lock for this attempt.
+                    // Reuse the domain lock and run a single renewal attempt.
+                    self.renew_with_domain_lock(domain, false).await
                 }
                 Err(error) => Err(error),
             };
@@ -1246,17 +1310,14 @@ impl CertManager {
             &serde_json::json!({"identifier": domain, "renewal": false}),
         )?;
 
-        // Generate or reuse private key (Task 5).
+        let domains = vec![domain.to_string()];
         let (private_key, private_key_pem) = if self.policy.reuse_private_keys {
             self.load_or_generate_private_key(domain).await?
         } else {
-            let pk = generate_private_key_async(self.policy.key_type).await?;
-            let pem = encode_private_key_pem(&pk)?;
-            (pk, pem)
+            self.generate_certificate_key(&domains).await?
         };
 
         // Generate CSR.
-        let domains = vec![domain.to_string()];
         let csr_der = generate_csr(&private_key, &domains, self.policy.must_staple)?;
 
         // Build issuer list, applying IssuerPolicy (Task 5).
@@ -1287,13 +1348,13 @@ impl CertManager {
             );
 
             match issuer.issue(&csr_der, &domains).await {
-                Ok(issued) => {
+                Ok(mut issued) => {
                     // Success -- store the certificate resource.
                     let cert_res = CertificateResource {
                         sans: domains.clone(),
-                        certificate_pem: issued.certificate_pem,
+                        certificate_pem: std::mem::take(&mut issued.certificate_pem),
                         private_key_pem: private_key_pem.as_bytes().to_vec(),
-                        issuer_data: Some(issued.metadata),
+                        issuer_data: Some(std::mem::take(&mut issued.metadata)),
                         issuer_key: ik.clone(),
                     };
 
@@ -1368,18 +1429,27 @@ impl CertManager {
         domain: &str,
     ) -> Result<(crate::crypto::PrivateKey, String)> {
         for issuer in &self.issuers {
-            if let Some(resource) = self.load_issuer_resource(issuer.as_ref(), domain).await? {
-                let pem = String::from_utf8(resource.private_key_pem)
+            if let Some(mut resource) = self.load_issuer_resource(issuer.as_ref(), domain).await? {
+                let pem = String::from_utf8(std::mem::take(&mut resource.private_key_pem))
                     .map_err(|e| Error::Config(format!("invalid private key PEM: {e}")))?;
                 let key = decode_private_key_pem(&pem)?;
                 return Ok((key, pem));
             }
         }
 
-        // No existing key found; generate a new one.
-        let pk = generate_private_key_async(self.policy.key_type).await?;
-        let pem = encode_private_key_pem(&pk)?;
-        Ok((pk, pem))
+        self.generate_certificate_key(&[domain.to_owned()]).await
+    }
+
+    async fn generate_certificate_key(
+        &self,
+        domains: &[String],
+    ) -> Result<(crate::PrivateKey, String)> {
+        let key = match &self.key_source {
+            Some(source) => source.generate_key(domains, self.policy.key_type).await?,
+            None => generate_private_key_async(self.policy.key_type).await?,
+        };
+        let pem = encode_private_key_pem(&key)?;
+        Ok((key, pem))
     }
 }
 
@@ -1401,24 +1471,63 @@ impl CertManager {
         self.renew_cert(domain, force, true).await
     }
 
-    /// Renew a certificate asynchronously (background, with retries).
+    /// Renew a certificate asynchronously via the background job queue.
     ///
-    /// Same as [`CertManager::renew`] but wraps the
-    /// operation in [`do_with_retry`],
-    /// automatically retrying transient failures with exponential backoff.
+    /// Validates configuration immediately, then schedules a retrying
+    /// background job on the manager's [`JobQueue`] so backoff sleeps do not
+    /// block the caller or hold distributed locks.
     pub async fn renew_in_background(&self, domain: &str, force: bool) -> Result<()> {
-        self.renew_cert(domain, force, false).await
+        if self.issuers.is_empty() {
+            return Err(Error::Config(
+                "no issuers configured; cannot renew certificate".into(),
+            ));
+        }
+        self.background_retry.validate()?;
+        let job_name = format!("renew_{domain}");
+        let detached = Arc::new(self.detached("bg_renew"));
+        let domain_owned = domain.to_owned();
+        let domain_log = domain.to_owned();
+
+        self.job_queue
+            .submit_retrying(
+                job_name,
+                self.background_retry.clone(),
+                {
+                    let detached = detached.clone();
+                    move |_| {
+                        let cfg = detached.clone();
+                        let domain = domain_owned.clone();
+                        async move { cfg.renew_cert(&domain, force, true).await }
+                    }
+                },
+                move |result| {
+                    if let Err(failure) = result {
+                        error!(
+                            domain = %domain_log,
+                            error = %failure.error,
+                            error_kind = failure.kind,
+                            "background certificate renewal failed"
+                        );
+                        let _ = detached.emit(
+                            EVENT_CERT_FAILED,
+                            &serde_json::json!({
+                                "identifier": domain_log,
+                                "background": true,
+                                "error_kind": failure.kind,
+                                "error": failure.error.to_string(),
+                            }),
+                        );
+                    }
+                },
+            )
+            .await;
+        Ok(())
     }
 
     /// Core certificate renewal logic.
     ///
-    /// 1. Acquire a distributed lock.
-    /// 2. Load the existing certificate from storage.
-    /// 3. Check if renewal is actually needed (unless `force`).
-    /// 4. Generate a new private key and CSR.
-    /// 5. Try each issuer in order.
-    /// 6. Store the new certificate resource.
-    /// 7. Emit lifecycle events.
+    /// Each attempt acquires the distributed domain lock and leaf lock inside
+    /// [`Self::renew_once`], releasing them before any retry backoff sleep.
     async fn renew_cert(&self, domain: &str, force: bool, interactive: bool) -> Result<()> {
         if self.issuers.is_empty() {
             return Err(Error::Config(
@@ -1426,13 +1535,22 @@ impl CertManager {
             ));
         }
 
+        if interactive {
+            self.renew_once(domain, force).await
+        } else {
+            do_with_retry(&RetryConfig::default(), |_| self.renew_once(domain, force)).await
+        }
+    }
+
+    /// Acquire the distributed domain and leaf locks for a single renewal
+    /// attempt, releasing them when the attempt finishes.
+    async fn renew_once(&self, domain: &str, force: bool) -> Result<()> {
         info!(domain = %domain, "acquiring lock for certificate renewal");
 
         let lock_key = Self::lock_key(CERT_ISSUE_LOCK_OP, domain);
         let _lock = acquire(Arc::clone(&self.storage), &lock_key).await?;
 
-        self.renew_with_domain_lock(domain, force, interactive)
-            .await
+        self.renew_with_domain_lock(domain, force).await
     }
 
     /// Re-evaluate the current resource for a delayed OCSP recovery request.
@@ -1524,12 +1642,7 @@ impl CertManager {
 
     /// The caller already owns the domain lifecycle lock. Keep the same leaf
     /// lock and post-lock identity recheck for initial-load repair and renewal.
-    async fn renew_with_domain_lock(
-        &self,
-        domain: &str,
-        force: bool,
-        interactive: bool,
-    ) -> Result<()> {
+    async fn renew_with_domain_lock(&self, domain: &str, force: bool) -> Result<()> {
         loop {
             let resource = self.load_cert_resource_for_operation(domain, force).await?;
             let leaf_hash = crate::storage::resource_leaf_hash(&resource)?;
@@ -1546,11 +1659,7 @@ impl CertManager {
                 drop(leaf_lock);
                 continue;
             }
-            return if interactive {
-                self.do_renew(domain, force).await
-            } else {
-                do_with_retry(&RetryConfig::default(), |_| self.do_renew(domain, force)).await
-            };
+            return self.do_renew(domain, force).await;
         }
     }
 
@@ -1600,7 +1709,9 @@ impl CertManager {
             }
         }
 
-        let force = force || matches!(cert.ocsp_status, Some(OcspStatus::Revoked));
+        let force = force
+            || (self.policy.ocsp.replace_revoked
+                && matches!(cert.ocsp_status, Some(OcspStatus::Revoked)));
         if !needs_renewal && !force && !coverage_gap {
             info!(
                 domain = %domain,
@@ -1641,9 +1752,7 @@ impl CertManager {
             let key = decode_private_key_pem(pem)?;
             (key, pem.to_owned())
         } else {
-            let pk = generate_private_key_async(self.policy.key_type).await?;
-            let pem = encode_private_key_pem(&pk)?;
-            (pk, pem)
+            self.generate_certificate_key(&domains).await?
         };
 
         // Generate CSR.
@@ -1699,14 +1808,14 @@ impl CertManager {
                 )
                 .await
             {
-                Ok(issued) => {
+                Ok(mut issued) => {
                     let new_cert_res = CertificateResource {
                         // Preserve the existing names_key / lookup alias. The
                         // renewed certificate may carry more SANs than this key.
                         sans: cert_res.sans.clone(),
-                        certificate_pem: issued.certificate_pem,
+                        certificate_pem: std::mem::take(&mut issued.certificate_pem),
                         private_key_pem: private_key_pem.as_bytes().to_vec(),
-                        issuer_data: Some(issued.metadata),
+                        issuer_data: Some(std::mem::take(&mut issued.metadata)),
                         issuer_key: ik.clone(),
                     };
 
@@ -2362,11 +2471,11 @@ mod tests {
             }
         }
 
-        async fn lock(&self, _name: &str) -> Result<()> {
-            Ok(())
+        async fn lock(&self, _name: &str) -> Result<crate::LockToken> {
+            Ok(crate::LockToken::new())
         }
 
-        async fn unlock(&self, _name: &str) -> Result<()> {
+        async fn unlock(&self, _name: &str, _: &crate::LockToken) -> Result<()> {
             Ok(())
         }
     }
@@ -2685,19 +2794,17 @@ mod tests {
             let cross_signed = cross_params
                 .signed_by(fixture.issuer.ca.key(), &other_issuer)
                 .unwrap();
-            let resource = CertificateResource {
-                certificate_pem: format!(
-                    "{}{}{}",
-                    ::pem::encode(&::pem::Pem::new(
-                        "CERTIFICATE",
-                        fixture.old.cert_chain[0].as_ref()
-                    )),
-                    cross_signed.pem(),
-                    other_root.pem()
-                )
-                .into_bytes(),
-                ..fixture.resource.clone()
-            };
+            let mut resource = fixture.resource.clone();
+            resource.certificate_pem = format!(
+                "{}{}{}",
+                ::pem::encode(&::pem::Pem::new(
+                    "CERTIFICATE",
+                    fixture.old.cert_chain[0].as_ref()
+                )),
+                cross_signed.pem(),
+                other_root.pem()
+            )
+            .into_bytes();
             let alternate =
                 Certificate::from_pem(&resource.certificate_pem, &resource.private_key_pem)
                     .unwrap();
@@ -2757,19 +2864,17 @@ mod tests {
             let leaf = params(-60, 90 * 86400, true)
                 .signed_by(&key, &fixture.issuer.ca)
                 .unwrap();
-            let resource = CertificateResource {
-                certificate_pem: format!(
-                    "{}{}",
-                    leaf.pem(),
-                    ::pem::encode(&::pem::Pem::new(
-                        "CERTIFICATE",
-                        fixture.issuer.root.as_ref()
-                    ))
-                )
-                .into_bytes(),
-                private_key_pem: key.serialize_pem().into_bytes(),
-                ..fixture.resource.clone()
-            };
+            let mut resource = fixture.resource.clone();
+            resource.certificate_pem = format!(
+                "{}{}",
+                leaf.pem(),
+                ::pem::encode(&::pem::Pem::new(
+                    "CERTIFICATE",
+                    fixture.issuer.root.as_ref()
+                ))
+            )
+            .into_bytes();
+            resource.private_key_pem = key.serialize_pem().into_bytes();
             let replacement =
                 Certificate::from_pem(&resource.certificate_pem, &resource.private_key_pem)
                     .unwrap();
@@ -3541,5 +3646,134 @@ mod tests {
                 if fail { &[None][..] } else { &[] }
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn obtain_releases_lock_between_retry_attempts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TransientIssuer {
+            attempts: AtomicUsize,
+            entered_first: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl CertIssuer for TransientIssuer {
+            async fn issue(
+                &self,
+                _csr_der: &[u8],
+                _sans: &[String],
+            ) -> Result<crate::IssuedCertificate> {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.entered_first.notify_one();
+                    return Err(Error::Other("transient acme failure".into()));
+                }
+                Err(Error::Config("stop after second attempt".into()))
+            }
+            fn issuer_key(&self) -> String {
+                "transient-ca".into()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(crate::FileStorage::new(dir.path()));
+        let issuer = Arc::new(TransientIssuer {
+            attempts: AtomicUsize::new(0),
+            entered_first: tokio::sync::Notify::new(),
+        });
+        let manager = Arc::new(
+            CertManager::builder()
+                .storage(Arc::clone(&storage))
+                .issuers(vec![issuer.clone()])
+                .build(),
+        );
+
+        let obtain = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            async move {
+                manager
+                    .obtain_canonical("retry-lock.example.com", false)
+                    .await
+            }
+        });
+
+        issuer.entered_first.notified().await;
+        // Let the first attempt return and enter the 60s retry sleep.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let lock_key = CertManager::lock_key(CERT_ISSUE_LOCK_OP, "retry-lock.example.com");
+        let token = storage
+            .try_lock(&lock_key, std::time::Duration::from_millis(50))
+            .await
+            .unwrap()
+            .expect("distributed lock must be released during retry backoff sleep");
+        storage.unlock(&lock_key, &token).await.unwrap();
+
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        assert!(matches!(obtain.await.unwrap(), Err(Error::Config(_))));
+        assert_eq!(issuer.attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn replace_revoked_false_skips_forced_renewal_in_plan_and_do_renew() {
+        struct NeverIssuer;
+        #[async_trait::async_trait]
+        impl CertIssuer for NeverIssuer {
+            async fn issue(&self, _: &[u8], _: &[String]) -> Result<crate::IssuedCertificate> {
+                panic!("replace_revoked = false must not trigger issuance")
+            }
+            fn issuer_key(&self) -> String {
+                "ca".into()
+            }
+        }
+
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let ocsp = OcspConfig {
+            replace_revoked: false,
+            ..Default::default()
+        };
+        let manager = CertManager::builder()
+            .storage(Arc::clone(&storage))
+            .issuers(vec![Arc::new(NeverIssuer)])
+            .ocsp(ocsp)
+            .build();
+
+        let pk = rcgen::KeyPair::generate().unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec!["no-replace.example.com".into()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2099, 1, 1);
+        let rcgen_cert = params.self_signed(&pk).unwrap();
+        let res = CertificateResource {
+            sans: vec!["no-replace.example.com".into()],
+            certificate_pem: rcgen_cert.pem().into_bytes(),
+            private_key_pem: pk.serialize_pem().into_bytes(),
+            issuer_data: None,
+            issuer_key: "ca".into(),
+        };
+        KeyValueCertStore::new(Arc::clone(&storage))
+            .save("ca", &res)
+            .await
+            .unwrap();
+
+        let mut cert = manager
+            .load_stored_certificate("no-replace.example.com")
+            .await
+            .unwrap();
+        cert.ocsp_status = Some(OcspStatus::Revoked);
+
+        let plan = manager
+            .plan_managed_certificate(cert, "no-replace.example.com", None)
+            .await
+            .unwrap();
+        assert!(!plan.needs_renewal);
+        assert!(!plan.revoked);
+
+        // do_renew with force=false should also honor replace_revoked=false.
+        manager
+            .do_renew("no-replace.example.com", false)
+            .await
+            .unwrap();
     }
 }

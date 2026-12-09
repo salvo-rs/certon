@@ -171,11 +171,11 @@ impl Storage for FaultStorage {
     async fn stat(&self, k: &str) -> certon::Result<certon::storage::KeyInfo> {
         self.inner.stat(k).await
     }
-    async fn lock(&self, k: &str) -> certon::Result<()> {
+    async fn lock(&self, k: &str) -> certon::Result<certon::LockToken> {
         self.inner.lock(k).await
     }
-    async fn unlock(&self, k: &str) -> certon::Result<()> {
-        self.inner.unlock(k).await
+    async fn unlock(&self, k: &str, token: &certon::LockToken) -> certon::Result<()> {
+        self.inner.unlock(k, token).await
     }
 }
 

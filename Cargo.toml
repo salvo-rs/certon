@@ -17,11 +17,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 # Everything is on by default, so nothing changes for anybody who does not ask.
 # Turning one off is how you stop paying for something you do not use: in
 # compile time, in API surface, and in the dependency tree an auditor reads.
-default = ["aws-lc-rs", "zerossl", "dns-01", "rsa-keys"]
+default = ["aws-lc-rsa-keys", "zerossl", "dns-01"]
 
 # At least one cryptography provider must be chosen.
 aws-lc-rs = ["dep:aws-lc-rs", "rustls/aws_lc_rs", "tokio-rustls/aws_lc_rs", "rcgen/aws_lc_rs", "reqwest/rustls", "x509-parser/verify-aws"]
-ring = ["dep:ring", "rustls/ring", "tokio-rustls/ring", "rcgen/ring", "reqwest/rustls-no-provider", "x509-parser/verify"]
+ring = ["dep:ring", "dep:p521", "rustls/ring", "tokio-rustls/ring", "rcgen/ring", "reqwest/rustls-no-provider", "x509-parser/verify"]
 
 # ZeroSSL as an alternative to an ACME CA, including its own REST API.
 zerossl = []
@@ -30,16 +30,14 @@ zerossl = []
 # is the one with a dependency tree behind it.
 dns-01 = ["dep:hickory-resolver"]
 
-# RSA certificate keys. Turning this off drops the `rsa` crate, which carries
-# RUSTSEC-2023-0071 (the Marvin attack: a timing side channel in private-key
-# operations) with no fixed version available. A deployment that only issues
-# ECDSA or Ed25519 keys — which is most of them — should not have to carry an
-# advisory for a code path it never reaches.
+# Preserve RSA support for existing feature selections, including ring-only builds.
 rsa-keys = ["dep:rsa"]
+# Native RSA on AWS-LC without pulling in a second RSA implementation.
+aws-lc-rsa-keys = ["aws-lc-rs"]
 
 [dependencies]
 # Async runtime
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "fs", "macros"] }
 
 # HTTP client
 reqwest = { version = "0.13", default-features = false, features = ["json", "charset", "form"] }
@@ -56,15 +54,13 @@ pem = "4"
 # Crypto primitives
 aws-lc-rs = { version = "1.16.3", optional = true }
 ring = { version = "0.17", optional = true }
-sha1 = "0.11"
-sha2 = "0.11"
 
-# Key generation and signing
-p521 = { version = "0.14", features = ["ecdsa"] }
-ecdsa = "0.17"
-elliptic-curve = { version = "0.14", features = ["sec1"] }
-signature = "3"
-rsa = { version = "0.9", features = ["sha2"], optional = true }
+# Key generation and signing (only needed when using `ring` without `aws-lc-rs`)
+p521 = { version = "0.14", features = ["ecdsa"], optional = true }
+rsa = { version = "0.10", optional = true }
+
+# Memory zeroization
+zeroize = { version = "1", features = ["derive"] }
 
 # Encoding
 base64 = "0.23"
@@ -100,7 +96,10 @@ hickory-resolver = { version = "0.26", optional = true }
 [dev-dependencies]
 tempfile = "3"
 tracing-subscriber = "0.3"
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "signal"] }
+signature = "3"
+sha1 = "0.11"
+sha2 = "0.11"
 
 # An example that demonstrates a feature only builds when that feature is on.
 [[example]]

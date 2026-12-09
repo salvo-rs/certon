@@ -47,11 +47,11 @@ impl Storage for FaultStorage {
     async fn stat(&self, key: &str) -> Result<KeyInfo> {
         self.inner.stat(key).await
     }
-    async fn lock(&self, name: &str) -> Result<()> {
+    async fn lock(&self, name: &str) -> Result<certon::LockToken> {
         self.inner.lock(name).await
     }
-    async fn unlock(&self, name: &str) -> Result<()> {
-        self.inner.unlock(name).await
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> Result<()> {
+        self.inner.unlock(name, token).await
     }
 }
 
@@ -337,63 +337,70 @@ async fn corrupt_legacy_lock_metadata_and_old_owner_release_do_not_break_ownersh
     let contender = FileStorage::new(directory.path());
     std::fs::create_dir_all(directory.path().join("locks")).unwrap();
     std::fs::write(directory.path().join("locks/test.lock"), b"{broken json").unwrap();
-    assert!(old.try_lock("test", Duration::from_secs(1)).await.unwrap());
-    assert!(
-        !successor
-            .try_lock("test", Duration::from_millis(80))
-            .await
-            .unwrap()
-    );
-    old.unlock("test").await.unwrap();
+    let old_token = old
+        .try_lock("test", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         successor
-            .try_lock("test", Duration::from_secs(1))
-            .await
-            .unwrap()
-    );
-    old.unlock("test").await.unwrap();
-    assert!(
-        !contender
             .try_lock("test", Duration::from_millis(80))
             .await
             .unwrap()
+            .is_none()
     );
-    successor.unlock("test").await.unwrap();
+    old.unlock("test", &old_token).await.unwrap();
+    let successor_token = successor
+        .try_lock("test", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    old.unlock("test", &old_token).await.unwrap();
     assert!(
         contender
-            .try_lock("test", Duration::from_secs(1))
+            .try_lock("test", Duration::from_millis(80))
             .await
             .unwrap()
+            .is_none()
     );
-    contender.unlock("test").await.unwrap();
+    successor.unlock("test", &successor_token).await.unwrap();
+    let contender_token = contender
+        .try_lock("test", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    contender.unlock("test", &contender_token).await.unwrap();
 }
 
 #[tokio::test]
 async fn cancelled_file_lock_waiter_cannot_strand_the_os_lock() {
     let directory = tempfile::tempdir().unwrap();
     let owner = FileStorage::new(directory.path());
-    owner.lock("cancelled").await.unwrap();
+    let owner_token = owner.lock("cancelled").await.unwrap();
     let waiter = Arc::new(FileStorage::new(directory.path()));
     let waiting = waiter.clone();
     let task = tokio::spawn(async move { waiting.lock("cancelled").await });
     // Observe contention through a separate backend before cancelling the waiter.
     let successor = FileStorage::new(directory.path());
     assert!(
-        !successor
+        successor
             .try_lock("cancelled", Duration::from_millis(80))
             .await
             .unwrap()
+            .is_none()
     );
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    owner.unlock("cancelled").await.unwrap();
-    assert!(
-        successor
-            .try_lock("cancelled", Duration::from_secs(1))
-            .await
-            .unwrap()
-    );
-    successor.unlock("cancelled").await.unwrap();
+    owner.unlock("cancelled", &owner_token).await.unwrap();
+    let successor_token = successor
+        .try_lock("cancelled", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    successor
+        .unlock("cancelled", &successor_token)
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -431,10 +438,11 @@ async fn process_crash_releases_lock_without_deleting_its_inode() {
     })
     .await;
     let held = if started.is_ok() {
-        !storage
+        storage
             .try_lock("process", Duration::from_millis(80))
             .await
             .unwrap()
+            .is_none()
     } else {
         false
     };
@@ -442,14 +450,13 @@ async fn process_crash_releases_lock_without_deleting_its_inode() {
     child.wait().unwrap();
     assert!(started.is_ok(), "child must acquire its OS lock");
     assert!(held, "a live process owns its lock");
-    assert!(
-        storage
-            .try_lock("process", Duration::from_secs(1))
-            .await
-            .unwrap()
-    );
+    let token = storage
+        .try_lock("process", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(directory.path().join("locks/process.lock").exists());
-    storage.unlock("process").await.unwrap();
+    storage.unlock("process", &token).await.unwrap();
 }
 
 #[tokio::test]

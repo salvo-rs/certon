@@ -305,11 +305,11 @@ impl Storage for ControlledStorage {
     async fn stat(&self, key: &str) -> Result<crate::storage::KeyInfo> {
         self.files.stat(key).await
     }
-    async fn lock(&self, key: &str) -> Result<()> {
+    async fn lock(&self, key: &str) -> Result<crate::LockToken> {
         self.files.lock(key).await
     }
-    async fn unlock(&self, key: &str) -> Result<()> {
-        self.files.unlock(key).await
+    async fn unlock(&self, key: &str, token: &crate::LockToken) -> Result<()> {
+        self.files.unlock(key, token).await
     }
 }
 

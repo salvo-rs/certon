@@ -1263,11 +1263,11 @@ mod tests {
         async fn list(&self, prefix: &str, recursive: bool) -> Result<Vec<String>> {
             self.storage.list(prefix, recursive).await
         }
-        async fn lock(&self, name: &str) -> Result<()> {
+        async fn lock(&self, name: &str) -> Result<crate::LockToken> {
             self.storage.lock(name).await
         }
-        async fn unlock(&self, name: &str) -> Result<()> {
-            self.storage.unlock(name).await
+        async fn unlock(&self, name: &str, token: &crate::LockToken) -> Result<()> {
+            self.storage.unlock(name, token).await
         }
     }
 

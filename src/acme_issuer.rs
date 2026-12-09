@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use x509_parser::prelude::FromDer;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::rate_limiter::RateLimiter;
 
@@ -296,14 +297,16 @@ pub trait Manager: Send + Sync {
 /// Contains the PEM-encoded certificate chain, the private key (if one was
 /// generated during issuance), and arbitrary issuer-specific metadata
 /// (such as the ACME order URL and certificate URL).
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct IssuedCertificate {
     /// PEM-encoded certificate chain.
+    #[zeroize(skip)]
     pub certificate_pem: Vec<u8>,
     /// PEM-encoded private key (if one was generated during issuance).
     pub private_key_pem: Vec<u8>,
     /// Arbitrary issuer-specific metadata (e.g. the ACME certificate URL,
     /// order details, etc.).
+    #[zeroize(skip)]
     pub metadata: serde_json::Value,
 }
 

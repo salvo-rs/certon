@@ -1012,11 +1012,11 @@ impl certon::Storage for ConfirmationFaultStorage {
     async fn stat(&self, key: &str) -> certon::Result<certon::storage::KeyInfo> {
         self.inner.stat(key).await
     }
-    async fn lock(&self, name: &str) -> certon::Result<()> {
+    async fn lock(&self, name: &str) -> certon::Result<certon::LockToken> {
         self.inner.lock(name).await
     }
-    async fn unlock(&self, name: &str) -> certon::Result<()> {
-        self.inner.unlock(name).await
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> certon::Result<()> {
+        self.inner.unlock(name, token).await
     }
 }
 

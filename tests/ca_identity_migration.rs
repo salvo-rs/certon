@@ -260,15 +260,14 @@ async fn canonical_urls_and_versioned_paths_keep_legacy_slugs_distinct() {
     );
     let new_lock = format!("acme_account_{first}");
     let old_lock = format!("acme_account_{old_slug}");
-    storage.lock(&new_lock).await.unwrap();
-    assert!(
-        storage
-            .try_lock(&old_lock, std::time::Duration::from_secs(2))
-            .await
-            .unwrap()
-    );
-    storage.unlock(&old_lock).await.unwrap();
-    storage.unlock(&new_lock).await.unwrap();
+    let new_token = storage.lock(&new_lock).await.unwrap();
+    let old_token = storage
+        .try_lock(&old_lock, std::time::Duration::from_secs(2))
+        .await
+        .unwrap()
+        .expect("distinct legacy lock should be acquired");
+    storage.unlock(&old_lock, &old_token).await.unwrap();
+    storage.unlock(&new_lock, &new_token).await.unwrap();
 }
 
 struct ReceiptStorage {
@@ -314,11 +313,11 @@ impl Storage for ReceiptStorage {
     async fn stat(&self, key: &str) -> certon::Result<certon::KeyInfo> {
         self.files.stat(key).await
     }
-    async fn lock(&self, key: &str) -> certon::Result<()> {
+    async fn lock(&self, key: &str) -> certon::Result<certon::LockToken> {
         self.files.lock(key).await
     }
-    async fn unlock(&self, key: &str) -> certon::Result<()> {
-        self.files.unlock(key).await
+    async fn unlock(&self, key: &str, token: &certon::LockToken) -> certon::Result<()> {
+        self.files.unlock(key, token).await
     }
 }
 

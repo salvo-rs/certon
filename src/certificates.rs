@@ -22,8 +22,8 @@ use std::path::Path;
 
 use ::time::{Duration as TimeDuration, OffsetDateTime};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use sha2::{Digest, Sha256};
 use x509_parser::prelude::*;
+use zeroize::Zeroize;
 
 use crate::acme_client::RenewalInfo;
 use crate::error::{CertError, CryptoError, Result};
@@ -137,6 +137,12 @@ pub struct Certificate {
     /// emergency expiration guards still apply. A manager with `disable_ari`
     /// ignores the suggestion without erasing a shared cache's metadata.
     pub ari: Option<RenewalInfo>,
+}
+
+impl Zeroize for Certificate {
+    fn zeroize(&mut self) {
+        self.private_key_der.zeroize();
+    }
 }
 
 impl std::fmt::Debug for Certificate {
@@ -927,22 +933,8 @@ fn asn1_time_to_offset_datetime(t: x509_parser::time::ASN1Time) -> Result<Offset
 /// This hash serves as a unique, stable identifier for the certificate chain
 /// and is used as the primary key in the certificate cache.
 pub fn hash_certificate_chain(chain: &[CertificateDer<'_>]) -> String {
-    let mut hasher = Sha256::new();
-    for cert_der in chain {
-        hasher.update(cert_der.as_ref());
-    }
-    let digest = hasher.finalize();
-    hex_encode(&digest)
-}
-
-/// Lowercase hex encoding of a byte slice.
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
+    let digest = crate::crypto::sha256_chunks(chain.iter().map(|c| c.as_ref()));
+    crate::crypto::hex_encode(&digest)
 }
 
 // ---------------------------------------------------------------------------

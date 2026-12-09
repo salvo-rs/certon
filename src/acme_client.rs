@@ -22,12 +22,12 @@ use reqwest::header::HeaderValue;
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring as crypto_provider;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::{Rfc2822, Rfc3339};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, warn};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::crypto::PrivateKey;
 use crate::error::{AcmeError, Result};
@@ -544,9 +544,10 @@ pub struct AccountResponse {
 /// ACME account registration. The binding ties the ACME account to an
 /// existing account on the CA's system using a key identifier and an
 /// HMAC key provided out-of-band by the CA.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ExternalAccountBinding {
     /// The key ID provided by the CA.
+    #[zeroize(skip)]
     pub kid: String,
     /// The HMAC key (raw bytes) provided by the CA.
     pub hmac_key: Vec<u8>,
@@ -662,7 +663,7 @@ fn jwk_thumbprint(jwk: &Jwk) -> String {
         y: &jwk.y,
     };
     let json = serde_json::to_vec(&thumb).expect("JWK thumbprint serialization should not fail");
-    let digest = Sha256::digest(&json);
+    let digest = crate::crypto::sha256(&json);
     URL_SAFE_NO_PAD.encode(digest)
 }
 
@@ -687,7 +688,7 @@ pub fn key_authorization(token: &str, account_key: &PrivateKey) -> Result<String
 /// of this digest is the DNS TXT record value).
 pub fn key_authorization_sha256(token: &str, account_key: &PrivateKey) -> Result<Vec<u8>> {
     let ka = key_authorization(token, account_key)?;
-    Ok(Sha256::digest(ka.as_bytes()).to_vec())
+    Ok(crate::crypto::sha256(ka.as_bytes()).to_vec())
 }
 
 // ---------------------------------------------------------------------------

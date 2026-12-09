@@ -118,7 +118,7 @@ impl CertIssuer for MockCa {
             .subject_public_key_info();
         assert!(csr.windows(spki.len()).any(|part| part == spki));
         Ok(IssuedCertificate {
-            certificate_pem: self.resource(names).certificate_pem,
+            certificate_pem: self.resource(names).certificate_pem.clone(),
             private_key_pem: Vec::new(),
             metadata: Default::default(),
         })

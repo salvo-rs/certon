@@ -89,15 +89,15 @@ impl Storage for FaultStorage {
     async fn stat(&self, key: &str) -> Result<KeyInfo> {
         self.inner.stat(key).await
     }
-    async fn lock(&self, key: &str) -> Result<()> {
+    async fn lock(&self, key: &str) -> Result<crate::LockToken> {
         if self.mode.load(Ordering::SeqCst) == 6 {
             self.entered.notify_one();
             self.release.notified().await;
         }
         self.inner.lock(key).await
     }
-    async fn unlock(&self, key: &str) -> Result<()> {
-        self.inner.unlock(key).await
+    async fn unlock(&self, key: &str, token: &crate::LockToken) -> Result<()> {
+        self.inner.unlock(key, token).await
     }
 }
 

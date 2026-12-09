@@ -71,10 +71,10 @@ impl Storage for Memory {
     async fn stat(&self, _: &str) -> Result<KeyInfo> {
         unreachable!()
     }
-    async fn lock(&self, _: &str) -> Result<()> {
-        Ok(())
+    async fn lock(&self, _: &str) -> Result<certon::LockToken> {
+        Ok(certon::LockToken::new())
     }
-    async fn unlock(&self, _: &str) -> Result<()> {
+    async fn unlock(&self, _: &str, _: &certon::LockToken) -> Result<()> {
         Ok(())
     }
 }
@@ -314,16 +314,17 @@ async fn file_storage_missing_old_long_keys_and_long_lock_exclusion() {
         format!("issue_cert_{}", name(false)),
         format!("issue_cert_{}", name(true)),
     ] {
-        first.lock(&lock).await.unwrap();
+        let first_token = first.lock(&lock).await.unwrap();
         assert!(
-            !second
+            second
                 .try_lock(&lock, Duration::from_millis(100))
                 .await
                 .unwrap()
+                .is_none()
         );
-        first.unlock(&lock).await.unwrap();
-        second.lock(&lock).await.unwrap();
-        second.unlock(&lock).await.unwrap();
+        first.unlock(&lock, &first_token).await.unwrap();
+        let second_token = second.lock(&lock).await.unwrap();
+        second.unlock(&lock, &second_token).await.unwrap();
     }
 }
 
