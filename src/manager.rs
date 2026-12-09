@@ -1680,7 +1680,11 @@ impl CertManager {
             issuer_keys.push(ik.clone());
 
             match issuer
-                .issue_replacement(&csr_der, &domains, replaces.as_deref())
+                .issue_replacement(
+                    &csr_der,
+                    &domains,
+                    replaces.as_deref().filter(|_| ik == cert_res.issuer_key),
+                )
                 .await
             {
                 Ok(issued) => {
@@ -3421,6 +3425,8 @@ mod tests {
         use std::sync::Mutex;
 
         struct RecordingIssuer {
+            key: &'static str,
+            fail: bool,
             replaces_seen: Arc<Mutex<Vec<Option<String>>>>,
             replacement_pem: Vec<u8>,
         }
@@ -3441,6 +3447,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(replaces.map(str::to_owned));
+                if self.fail {
+                    return Err(Error::Config("original issuer unavailable".into()));
+                }
                 Ok(crate::IssuedCertificate {
                     certificate_pem: self.replacement_pem.clone(),
                     metadata: serde_json::Value::Null,
@@ -3449,7 +3458,7 @@ mod tests {
             }
 
             fn issuer_key(&self) -> String {
-                "ca".into()
+                self.key.into()
             }
         }
 
@@ -3472,7 +3481,8 @@ mod tests {
         let new_cert = new_params.signed_by(&leaf_key, &ca_issuer).unwrap();
 
         let key_pem = leaf_key.serialize_pem();
-        for (disable_ari, expected) in [(false, Some(expected_ari)), (true, None)] {
+        for (disable_ari, fail) in [(false, false), (true, false), (false, true)] {
+            let expected = (!disable_ari).then(|| expected_ari.clone());
             let store = Arc::new(crate::cert_store::tests::InMemory::default());
             store
                 .save(
@@ -3490,13 +3500,22 @@ mod tests {
 
             let replaces_seen = Arc::new(Mutex::new(Vec::new()));
             let issuer = Arc::new(RecordingIssuer {
+                key: "ca",
+                fail,
                 replaces_seen: Arc::clone(&replaces_seen),
+                replacement_pem: new_cert.pem().into_bytes(),
+            });
+            let fallback_seen = Arc::new(Mutex::new(Vec::new()));
+            let fallback = Arc::new(RecordingIssuer {
+                key: "backup-ca",
+                fail: false,
+                replaces_seen: fallback_seen.clone(),
                 replacement_pem: new_cert.pem().into_bytes(),
             });
             let manager = CertManager::builder()
                 .storage(Arc::new(MemoryStorage::new()))
                 .certificates(store)
-                .issuers(vec![issuer])
+                .issuers(vec![issuer, fallback])
                 .reuse_private_keys(true)
                 .disable_ari(disable_ari)
                 .build();
@@ -3504,6 +3523,11 @@ mod tests {
             manager.do_renew("example.com", true).await.unwrap();
             let seen = replaces_seen.lock().unwrap();
             assert_eq!(seen.as_slice(), &[expected]);
+            let fallback_seen = fallback_seen.lock().unwrap();
+            assert_eq!(
+                fallback_seen.as_slice(),
+                if fail { &[None][..] } else { &[] }
+            );
         }
     }
 }

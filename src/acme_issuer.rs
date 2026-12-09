@@ -1020,7 +1020,9 @@ impl AcmeIssuer {
             profile: self.profile.clone(),
             not_before: self.not_before.map(offset).transpose()?,
             not_after: self.not_after.map(offset).transpose()?,
-            replaces: replaces.filter(|_| !use_test_ca).map(str::to_owned),
+            replaces: replaces
+                .filter(|_| !use_test_ca && client.directory().renewal_info.is_some())
+                .map(str::to_owned),
         };
         let order_result = client
             .new_order_for_issuer(&account_key, &acct.location, domains, &options)
@@ -1043,9 +1045,18 @@ impl AcmeIssuer {
                 )
                 .map_err(|e| AcmeError::Account(format!("failed to decode account key: {e}")))?;
 
-                // Retry order creation with the new account.
+                // A replacement hint belongs to the predecessor's account.
+                let new_account_options = crate::acme_client::OrderOptions {
+                    replaces: None,
+                    ..options
+                };
                 let order = client
-                    .new_order_with_options(&new_account_key, &new_acct.location, domains, &options)
+                    .new_order_with_options(
+                        &new_account_key,
+                        &new_acct.location,
+                        domains,
+                        &new_account_options,
+                    )
                     .await?;
                 acct = new_acct;
                 account_key = new_account_key;
@@ -1366,6 +1377,14 @@ impl AcmeIssuer {
         match result {
             Ok((cert, _used_test)) => Ok(cert),
             Err(first_err) => {
+                if matches!(
+                    &first_err,
+                    Error::Acme(
+                        AcmeError::RateLimited { .. } | AcmeError::HttpResponse { status: 429, .. }
+                    )
+                ) {
+                    return Err(first_err);
+                }
                 // If a test CA is configured and different from production,
                 // try the test CA as a fallback to verify our setup is
                 // correct.

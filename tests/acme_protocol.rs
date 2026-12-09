@@ -567,11 +567,17 @@ impl Server {
                 let mut status = 200;
                 let mut extra = String::new();
                 let body = match path.as_str() {
-                    "/directory" => json!({
-                        "newNonce": format!("{base}/nonce"), "newAccount": format!("{base}/new-account"),
-                        "newOrder": format!("{base}{}",response_order_path.lock().unwrap()), "revokeCert": format!("{base}/revoke"),
-                        "keyChange": format!("{base}/key-change"), "renewalInfo": format!("{base}/ari")
-                    }).to_string(),
+                    "/directory" | "/directory-no-ari" => {
+                        let mut directory = json!({
+                            "newNonce": format!("{base}/nonce"), "newAccount": format!("{base}/new-account"),
+                            "newOrder": format!("{base}{}",response_order_path.lock().unwrap()), "revokeCert": format!("{base}/revoke"),
+                            "keyChange": format!("{base}/key-change")
+                        });
+                        if path == "/directory" {
+                            directory["renewalInfo"] = json!(format!("{base}/ari"));
+                        }
+                        directory.to_string()
+                    },
                     "/nonce" => String::new(),
                     "/new-account" => {
                         let response=account_lookups.lock().unwrap().pop_front();
@@ -1666,7 +1672,7 @@ async fn distinct_configured_email_issuers_keep_signers_separate_through_recover
 }
 
 #[tokio::test]
-async fn new_order_sends_ari_replaces_when_provided_and_omits_when_none() {
+async fn new_order_sends_ari_replaces_only_when_supported_and_provided() {
     let server = Server::start(false).await;
     let directory = tempfile::tempdir().unwrap();
     let storage = Arc::new(FileStorage::new(directory.path()));
@@ -1692,9 +1698,27 @@ async fn new_order_sends_ari_replaces_when_provided_and_omits_when_none() {
         .await
         .unwrap();
 
+    let no_ari_ca = format!("{}/directory-no-ari", server.url);
+    let no_ari = AcmeIssuer::builder()
+        .ca(&no_ari_ca)
+        .test_ca(&no_ari_ca)
+        .storage(Arc::new(FileStorage::new(directory.path())))
+        .email("review@example.com")
+        .agreed(true)
+        .build();
+    no_ari
+        .issue_replacement(
+            b"csr",
+            &["review.example.com".into()],
+            Some("aki.serial123"),
+        )
+        .await
+        .unwrap();
+
     let requests = server.requests.lock().unwrap();
     let orders: Vec<_> = requests.iter().filter(|r| r.path == "/new-order").collect();
-    assert_eq!(orders.len(), 2);
+    assert_eq!(orders.len(), 3);
+    assert!(orders[2].payload.get("replaces").is_none());
     assert!(
         orders[0].payload.get("replaces").is_none(),
         "plain issue() must omit `replaces`, got {:?}",
