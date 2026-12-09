@@ -59,11 +59,11 @@ impl Storage for TestStorage {
         }
         Ok(info)
     }
-    async fn lock(&self, key: &str) -> Result<()> {
+    async fn lock(&self, key: &str) -> Result<certon::LockToken> {
         self.files.lock(key).await
     }
-    async fn unlock(&self, key: &str) -> Result<()> {
-        self.files.unlock(key).await
+    async fn unlock(&self, key: &str, token: &certon::LockToken) -> Result<()> {
+        self.files.unlock(key, token).await
     }
 }
 

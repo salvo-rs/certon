@@ -61,15 +61,17 @@ fn independent_unlock(cancel_first_await: bool) {
         .build()
         .unwrap();
     let storage = FileStorage::new(directory.path());
-    runtime_a.block_on(async {
-        storage.lock("a").await.unwrap();
-        storage.lock("b").await.unwrap();
+    let (token_a, token_b) = runtime_a.block_on(async {
+        (
+            storage.lock("a").await.unwrap(),
+            storage.lock("b").await.unwrap(),
+        )
     });
     let mut gate = {
         let _entered = runtime_a.enter();
         BlockingGate::enter()
     };
-    let mut unlock_a = Some(Box::pin(storage.unlock("a")));
+    let mut unlock_a = Some(Box::pin(storage.unlock("a", &token_a)));
     {
         let _entered = runtime_a.enter();
         let mut context = Context::from_waker(Waker::noop());
@@ -85,7 +87,7 @@ fn independent_unlock(cancel_first_await: bool) {
         42
     );
     runtime_b.block_on(async {
-        tokio::time::timeout(Duration::from_secs(5), storage.unlock("b"))
+        tokio::time::timeout(Duration::from_secs(5), storage.unlock("b", &token_b))
             .await
             .expect("independent key B was blocked by A's queued close")
             .unwrap();

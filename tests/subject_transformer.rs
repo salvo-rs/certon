@@ -46,13 +46,13 @@ impl Storage for TrackedStorage {
         self.io.fetch_add(1, Ordering::SeqCst);
         self.inner.stat(key).await
     }
-    async fn lock(&self, name: &str) -> Result<()> {
+    async fn lock(&self, name: &str) -> Result<certon::LockToken> {
         self.locks.lock().unwrap().push(name.into());
         self.changed.notify_one();
         self.inner.lock(name).await
     }
-    async fn unlock(&self, name: &str) -> Result<()> {
-        self.inner.unlock(name).await
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> Result<()> {
+        self.inner.unlock(name, token).await
     }
 }
 
@@ -256,8 +256,12 @@ async fn aliases_share_the_canonical_lock_and_issue_only_one_wildcard() {
         .unwrap();
     // An unrelated real lock must not count as the second alias's lifecycle
     // attempt or become one of the two names compared below.
-    fixture.storage.lock("ari_fixture_probe").await.unwrap();
-    fixture.storage.unlock("ari_fixture_probe").await.unwrap();
+    let token = fixture.storage.lock("ari_fixture_probe").await.unwrap();
+    fixture
+        .storage
+        .unlock("ari_fixture_probe", &token)
+        .await
+        .unwrap();
     let b = tokio::spawn({
         let manager = fixture.manager.clone();
         async move { manager.obtain("b.example.com").await }
@@ -441,27 +445,26 @@ async fn queued_aliases_are_deduplicated_before_taking_lifecycle_locks() {
     fixture.assert_no_alias_storage();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn direct_background_obtain_retries_without_transforming_again() {
     let fixture = Fixture::new();
     *fixture.issuer.failures.lock().unwrap() = 1;
     fixture.issuer.release.add_permits(2);
-    // File I/O and key generation use the blocking pool. Prevent auto-advance
-    // from consuming their virtual deadline while waiting for real work.
-    let keep_awake = tokio::spawn(async {
-        loop {
-            tokio::task::yield_now().await;
-        }
-    });
-    let obtain = tokio::spawn({
-        let manager = fixture.manager.clone();
-        async move { manager.obtain_in_background("a.example.com").await }
-    });
+    fixture
+        .manager
+        .obtain_in_background("a.example.com")
+        .await
+        .unwrap();
     fixture.issuer.entered.notified().await;
-    tokio::time::advance(Duration::from_secs(61)).await;
-    obtain.await.unwrap().unwrap();
-    keep_awake.abort();
-    keep_awake.await.unwrap_err();
+    while fixture
+        .manager
+        .cache
+        .get_by_name("a.example.com")
+        .await
+        .is_none()
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(fixture.transforms.load(Ordering::SeqCst), 1);
     assert_eq!(
         *fixture.issuer.subjects.lock().unwrap(),

@@ -115,7 +115,7 @@ pub use solvers::{
 #[cfg(feature = "dns-01")]
 pub use solvers::{Dns01Solver, DnsProvider};
 pub use storage::{
-    CertificateResource, KeyInfo, LockGuard, Storage, StorageKeys, acquire, try_acquire,
+    CertificateResource, KeyInfo, LockGuard, LockToken, Storage, StorageKeys, acquire, try_acquire,
 };
 pub use tls_listener::{BoundTlsListener, TlsListenerLimits};
 #[cfg(feature = "zerossl")]
