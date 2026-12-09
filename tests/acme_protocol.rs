@@ -1693,7 +1693,10 @@ async fn new_order_sends_ari_replaces_only_when_supported_and_provided() {
         .issue_replacement(
             b"csr",
             &["review.example.com".into()],
-            Some("aki.serial123"),
+            Some(certon::ReplacementHint {
+                certificate_id: "aki.serial123",
+                account_location: None,
+            }),
         )
         .await
         .unwrap();
@@ -1710,15 +1713,31 @@ async fn new_order_sends_ari_replaces_only_when_supported_and_provided() {
         .issue_replacement(
             b"csr",
             &["review.example.com".into()],
-            Some("aki.serial123"),
+            Some(certon::ReplacementHint {
+                certificate_id: "aki.serial123",
+                account_location: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+    issuer
+        .issue_replacement(
+            b"csr",
+            &["review.example.com".into()],
+            Some(certon::ReplacementHint {
+                certificate_id: "aki.serial123",
+                account_location: Some("https://previous.example.com/account/1"),
+            }),
         )
         .await
         .unwrap();
 
     let requests = server.requests.lock().unwrap();
     let orders: Vec<_> = requests.iter().filter(|r| r.path == "/new-order").collect();
-    assert_eq!(orders.len(), 3);
+    assert_eq!(orders.len(), 4);
     assert!(orders[2].payload.get("replaces").is_none());
+    assert!(orders[3].payload.get("replaces").is_none());
     assert!(
         orders[0].payload.get("replaces").is_none(),
         "plain issue() must omit `replaces`, got {:?}",

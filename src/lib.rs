@@ -86,7 +86,8 @@ pub use acme_client::{
     ari_cert_id,
 };
 pub use acme_issuer::{
-    AcmeIssuer, AcmeIssuerBuilder, CertIssuer, IssuedCertificate, Manager, PreChecker, Revoker,
+    AcmeIssuer, AcmeIssuerBuilder, CertIssuer, IssuedCertificate, Manager, PreChecker,
+    ReplacementHint, Revoker,
 };
 pub use cache::{CacheOptions, CertCache};
 pub use cert_store::{CertStore, KeyValueCertStore};

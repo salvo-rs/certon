@@ -1660,6 +1660,12 @@ impl CertManager {
             None
         };
 
+        let predecessor_account = cert_res
+            .issuer_data
+            .as_ref()
+            .and_then(|metadata| metadata.get("account_location"))
+            .and_then(serde_json::Value::as_str);
+
         // Build issuer list, applying IssuerPolicy.
         let mut issuers: Vec<Arc<dyn CertIssuer>> = self.issuers.clone();
         if matches!(
@@ -1683,7 +1689,13 @@ impl CertManager {
                 .issue_replacement(
                     &csr_der,
                     &domains,
-                    replaces.as_deref().filter(|_| ik == cert_res.issuer_key),
+                    replaces
+                        .as_deref()
+                        .filter(|_| ik == cert_res.issuer_key)
+                        .map(|certificate_id| crate::acme_issuer::ReplacementHint {
+                            certificate_id,
+                            account_location: predecessor_account,
+                        }),
                 )
                 .await
             {
@@ -3441,12 +3453,12 @@ mod tests {
                 &self,
                 _csr_der: &[u8],
                 _domains: &[String],
-                replaces: Option<&str>,
+                replaces: Option<crate::acme_issuer::ReplacementHint<'_>>,
             ) -> Result<crate::IssuedCertificate> {
                 self.replaces_seen
                     .lock()
                     .unwrap()
-                    .push(replaces.map(str::to_owned));
+                    .push(replaces.map(|hint| hint.certificate_id.to_owned()));
                 if self.fail {
                     return Err(Error::Config("original issuer unavailable".into()));
                 }

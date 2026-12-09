@@ -129,6 +129,15 @@ const DEFAULT_ORDER_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 // CertIssuer / Revoker traits
 // ---------------------------------------------------------------------------
 
+/// Identifies the predecessor of a renewal order and its account, when known.
+#[derive(Clone, Copy, Debug)]
+pub struct ReplacementHint<'a> {
+    /// RFC 9773 certificate identifier for the predecessor.
+    pub certificate_id: &'a str,
+    /// ACME account URL recorded at issuance, if available.
+    pub account_location: Option<&'a str>,
+}
+
 /// Abstract interface for certificate issuers.
 ///
 /// Implementors know how to obtain a certificate for a set of domain names
@@ -158,7 +167,7 @@ pub trait CertIssuer: Send + Sync {
         &self,
         csr_der: &[u8],
         domains: &[String],
-        _replaces: Option<&str>,
+        _replaces: Option<ReplacementHint<'_>>,
     ) -> Result<IssuedCertificate> {
         self.issue(csr_der, domains).await
     }
@@ -964,7 +973,7 @@ impl AcmeIssuer {
         domains: &[String],
         use_test_ca: bool,
         attempt: usize,
-        replaces: Option<&str>,
+        replaces: Option<ReplacementHint<'_>>,
         deadline: Instant,
     ) -> Result<(IssuedCertificate, bool)> {
         let ca_url = if use_test_ca { &self.test_ca } else { &self.ca };
@@ -1021,8 +1030,14 @@ impl AcmeIssuer {
             not_before: self.not_before.map(offset).transpose()?,
             not_after: self.not_after.map(offset).transpose()?,
             replaces: replaces
-                .filter(|_| !use_test_ca && client.directory().renewal_info.is_some())
-                .map(str::to_owned),
+                .filter(|hint| {
+                    !use_test_ca
+                        && client.directory().renewal_info.is_some()
+                        && hint
+                            .account_location
+                            .is_none_or(|previous| previous == acct.location)
+                })
+                .map(|hint| hint.certificate_id.to_owned()),
         };
         let order_result = client
             .new_order_for_issuer(&account_key, &acct.location, domains, &options)
@@ -1359,7 +1374,7 @@ impl AcmeIssuer {
         &self,
         csr_der: &[u8],
         domains: &[String],
-        replaces: Option<&str>,
+        replaces: Option<ReplacementHint<'_>>,
         deadline: Instant,
     ) -> Result<IssuedCertificate> {
         if self.resolver.is_some() {
@@ -1438,7 +1453,7 @@ impl CertIssuer for AcmeIssuer {
         &self,
         csr_der: &[u8],
         domains: &[String],
-        replaces: Option<&str>,
+        replaces: Option<ReplacementHint<'_>>,
     ) -> Result<IssuedCertificate> {
         let deadline = Instant::now() + self.cert_obtain_timeout;
         tokio::time::timeout_at(
