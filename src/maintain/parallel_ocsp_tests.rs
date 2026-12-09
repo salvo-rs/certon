@@ -507,7 +507,7 @@ async fn queued_force_renewals_skip_removed_or_retagged_certificates() {
         observed.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     });
-    run_forced_renewals(&cache, renew.as_ref(), None, None, receiver).await;
+    run_forced_renewals(&cache, renew.as_ref(), None, None, None, receiver).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -631,7 +631,7 @@ async fn cancelling_force_workers_drops_callbacks_before_releasing_deduplication
         })
     });
     let worker = tokio::spawn(async move {
-        run_forced_renewals(&cache, renew.as_ref(), None, None, receiver).await
+        run_forced_renewals(&cache, renew.as_ref(), None, None, None, receiver).await
     });
     wait_for(|| active.load(Ordering::SeqCst) == FORCED_RENEWAL_CONCURRENCY).await;
     worker.abort();
@@ -889,6 +889,7 @@ async fn forced_renewal_backoff_suppresses_repeated_failures() {
             run_forced_renewals(
                 &cache,
                 renew.as_ref(),
+                None,
                 None,
                 Some((&cache, &backoff)),
                 receiver,

@@ -542,7 +542,7 @@ fn schedule(timers: &mut Timers, id: &str, entry: &Scheduled) {
 /// Four borrowed requests, one indexed timer per live leaf, and a low-frequency
 /// membership scan. Finishing a request does not rescan every managed entry.
 pub(crate) async fn run(manager: &CertManager) {
-    if manager.policy.disable_ari {
+    if manager.policy.disable_ari && !manager.has_maintenance_selector() {
         std::future::pending::<()>().await;
     }
     type Work<'a> = Pin<Box<dyn Future<Output = (String, OffsetDateTime)> + Send + 'a>>;
@@ -564,7 +564,15 @@ pub(crate) async fn run(manager: &CertManager) {
             let hash = entry.snapshot.hash.clone();
             work.push(Box::pin(async move {
                 let deadline = match manager.cache.ari_certificate(&hash) {
-                    Some(cert) => refresh(manager, &cert).await,
+                    Some(cert) => match manager.select_maintenance_manager(&cert) {
+                        Ok(selected) => {
+                            refresh(selected.as_deref().unwrap_or(manager), &cert).await
+                        }
+                        Err(error) => {
+                            tracing::warn!(%hash, %error, "maintenance: skipping ARI refresh");
+                            after(FALLBACK)
+                        }
+                    },
                     None => after(FALLBACK),
                 };
                 (id, deadline)

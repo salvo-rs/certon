@@ -103,7 +103,7 @@ pub use file_storage::FileStorage;
 pub use handshake::{CertResolver, OnDemandConfig};
 pub use http::set_user_agent;
 pub use maintain::MaintenanceConfig;
-pub use manager::{CertManager, CertManagerBuilder};
+pub use manager::{CertManager, CertManagerBuilder, MaintenanceSelector};
 pub use ocsp::OcspConfig;
 pub use policy::{CertificateSelector, IssuerPolicy, Policy};
 pub use redirect::{

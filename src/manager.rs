@@ -106,6 +106,14 @@ const CERT_ISSUE_LOCK_OP: &str = "issue_cert";
 // CertManager
 // ---------------------------------------------------------------------------
 
+/// Select the manager responsible for a cached certificate's background maintenance.
+///
+/// Return `None` to use the manager that started maintenance. A selected manager
+/// must share the same [`CertCache`]. Map each leaf (including alternate chains)
+/// consistently to the manager that owns its stored certificate and revocation
+/// records. Use weak references when the callback needs to refer to its owner.
+pub type MaintenanceSelector = dyn Fn(&Certificate) -> Option<Arc<CertManager>> + Send + Sync;
+
 /// Central configuration for automatic TLS certificate management.
 ///
 /// `CertManager` coordinates the full certificate lifecycle: obtainment, renewal,
@@ -115,6 +123,8 @@ const CERT_ISSUE_LOCK_OP: &str = "issue_cert";
 ///
 /// Use [`CertManager::builder()`] to construct an instance with sensible defaults.
 pub struct CertManager {
+    maintenance_selector: Option<Arc<MaintenanceSelector>>,
+
     /// What should happen. Plain data, so it can be built, cloned, compared
     /// and printed on its own.
     pub policy: Policy,
@@ -195,6 +205,7 @@ impl std::fmt::Debug for CertManager {
 /// Created via [`CertManager::builder()`]. At a minimum, a [`Storage`]
 /// implementation must be provided before calling [`build()`](CertManagerBuilder::build).
 pub struct CertManagerBuilder {
+    maintenance_selector: Option<Arc<MaintenanceSelector>>,
     background_retry: RetryConfig,
     policy: Policy,
     on_demand: Option<Arc<OnDemandConfig>>,
@@ -299,6 +310,17 @@ impl CertManagerBuilder {
         self
     }
 
+    /// Choose the manager used for each certificate's background maintenance.
+    ///
+    /// This applies to [`crate::start_maintenance`], including renewal and storage
+    /// preflight, OCSP, revocation markers, and ACME Renewal Info. The cache's
+    /// configured intervals and the maintenance loop's concurrency limits apply
+    /// to all certificates. The callback runs outside cache locks.
+    pub fn maintenance_selector(mut self, selector: Arc<MaintenanceSelector>) -> Self {
+        self.maintenance_selector = Some(selector);
+        self
+    }
+
     /// Set whether user interaction is allowed.
     pub fn interactive(mut self, interactive: bool) -> Self {
         self.policy.interactive = interactive;
@@ -395,6 +417,7 @@ impl CertManagerBuilder {
             .unwrap_or_else(|| Arc::new(KeyValueCertStore::new(Arc::clone(&storage))));
 
         Ok(CertManager {
+            maintenance_selector: self.maintenance_selector,
             policy: self.policy,
             certificates,
             issuers,
@@ -431,6 +454,7 @@ impl CertManager {
     /// the original queue's admission budget and named-job registry.
     pub(crate) fn detached(&self, _job_name: &'static str) -> Self {
         Self {
+            maintenance_selector: self.maintenance_selector.clone(),
             policy: Policy {
                 interactive: false,
                 ..self.policy.clone()
@@ -456,6 +480,7 @@ impl CertManager {
     /// hooks — starts empty, and a [`Storage`] must be given.
     pub fn builder() -> CertManagerBuilder {
         CertManagerBuilder {
+            maintenance_selector: None,
             background_retry: RetryConfig::default(),
             policy: Policy::default(),
             on_demand: None,
@@ -476,6 +501,29 @@ impl CertManager {
 // ---------------------------------------------------------------------------
 
 impl CertManager {
+    pub(crate) fn has_maintenance_selector(&self) -> bool {
+        self.maintenance_selector.is_some()
+    }
+
+    pub(crate) fn select_maintenance_manager(
+        &self,
+        cert: &Certificate,
+    ) -> Result<Option<Arc<Self>>> {
+        let selected = self
+            .maintenance_selector
+            .as_ref()
+            .and_then(|select| select(cert));
+        if selected
+            .as_ref()
+            .is_some_and(|manager| !Arc::ptr_eq(&self.cache, &manager.cache))
+        {
+            return Err(Error::Config(
+                "maintenance selector returned a manager with a different certificate cache".into(),
+            ));
+        }
+        Ok(selected)
+    }
+
     /// Emit a lifecycle event to the configured callback, if any.
     ///
     /// Returns `Ok(())` if no callback is configured or the callback
