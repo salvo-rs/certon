@@ -1526,13 +1526,14 @@ impl CertCache {
         // Keep a version token while preparation awaits. Holding this Arc makes
         // any concurrent OCSP metadata write use copy-on-write, so pointer
         // identity detects intervening updates without a separate generation.
-        let original = self
+        let (original, original_ari) = self
             .state
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .certificates
             .get(&cert.hash)
-            .map(|entry| Arc::clone(&entry.certificate));
+            .map(|entry| (Some(Arc::clone(&entry.certificate)), entry.ari.clone()))
+            .unwrap_or_default();
         let published_hash = cert.hash.clone();
         let published_issuer = cert.issuer_key.clone();
         let mut key = PreparedKey::for_certificate(&cert).await;
@@ -1577,6 +1578,7 @@ impl CertCache {
                     .filter(|entry| entry.certificate.issuer_key == cert.issuer_key)
                 && (cert.ari.is_none()
                     || current.ari_unpersisted.is_some()
+                    || current.ari != original_ari
                     || original
                         .as_ref()
                         .is_some_and(|original| !Arc::ptr_eq(original, &current.certificate)))
@@ -2743,8 +2745,9 @@ pub(crate) mod tests {
         // Revoked versus a concurrent Good update (replace/add); 6..9:
         // Must-Staple readiness versus Unknown/Revoked or duplicate admission;
         // 10: a different chain for the same leaf becomes revoked during AIA;
-        // 11..12: a same-hash Unknown entry is inserted/reinserted during AIA.
-        for scenario in 0..13 {
+        // 11..12: a same-hash Unknown entry is inserted/reinserted during AIA;
+        // 13: a persisted ARI update arrives without replacing the certificate Arc.
+        for scenario in 0..14 {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/issuer", listener.local_addr().unwrap());
             let issuer_key = rcgen::KeyPair::generate().unwrap();
@@ -2756,7 +2759,7 @@ pub(crate) mod tests {
             let leaf_key = rcgen::KeyPair::generate().unwrap();
             let mut params =
                 rcgen::CertificateParams::new(vec!["ocsp.example.com".into()]).unwrap();
-            if scenario >= 6 {
+            if (6..=12).contains(&scenario) {
                 params
                     .custom_extensions
                     .push(rcgen::CustomExtension::from_oid_content(
@@ -2788,7 +2791,13 @@ pub(crate) mod tests {
             let hash = cert.hash.clone();
             let cache = CertCache::new(CacheOptions::default());
             let incoming_leaf = crate::storage::certificate_leaf_hash(&cert).unwrap();
-            let old = if matches!(scenario, 0 | 3 | 4 | 5 | 6 | 7 | 8 | 12) {
+            if scenario == 13 {
+                cert.ari = Some(crate::RenewalInfo {
+                    retry_after: Some(60),
+                    ..Default::default()
+                });
+            }
+            let old = if matches!(scenario, 0 | 3 | 4 | 5 | 6 | 7 | 8 | 12 | 13) {
                 cert.clone()
             } else if scenario == 10 {
                 // Omitting the trusted root is a valid alternate TLS chain.
@@ -2889,6 +2898,17 @@ pub(crate) mod tests {
                     }
                     cache.add(concurrent_entry).await;
                 }
+                13 => {
+                    cache.update_ari(
+                        "",
+                        &incoming_leaf,
+                        Some(crate::RenewalInfo {
+                            retry_after: Some(180),
+                            ..Default::default()
+                        }),
+                        None,
+                    );
+                }
                 _ => unreachable!(),
             }
             let current_key = cache
@@ -2922,7 +2942,7 @@ pub(crate) mod tests {
                 assert!(current.ocsp_response.is_none());
                 continue;
             }
-            if scenario >= 6 {
+            if (6..=12).contains(&scenario) {
                 assert!(
                     matches!(
                         result,
@@ -2957,6 +2977,10 @@ pub(crate) mod tests {
             }
             result.unwrap();
             let current = cache.get_by_hash(&hash).await.unwrap();
+            if scenario == 13 {
+                assert_eq!(current.ari.unwrap().retry_after, Some(180));
+                continue;
+            }
             if scenario == 2 {
                 assert!(cache.get_by_hash(&old_hash).await.is_none());
                 assert_eq!(current.ocsp_status, Some(crate::ocsp::OcspStatus::Good));
