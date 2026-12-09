@@ -1116,8 +1116,7 @@ impl AcmeClient {
                     .as_ref()
                     .is_some_and(|p| p.problem_type.ends_with("rateLimited"));
                 let is_rate_limited = is_rate_limited_problem
-                    || (status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        && retry_after.is_some());
+                    || (status == reqwest::StatusCode::TOO_MANY_REQUESTS && retry_after.is_some());
                 if is_rate_limited {
                     let detail = problem.map_or_else(
                         || String::from_utf8_lossy(&resp_bytes).into_owned(),
