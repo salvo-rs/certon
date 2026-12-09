@@ -1737,6 +1737,7 @@ impl CertCache {
                         current.ocsp_validity = validity;
                     }
                     if keep_revoked
+                        || !was_scheduled
                         || current.certificate.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked)
                         || current.ocsp_validity.is_some()
                     {
@@ -1751,7 +1752,6 @@ impl CertCache {
                     current.ocsp_retry_after = if validity.is_some()
                         || was_scheduled
                         || current.certificate.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked)
-                        || current.ocsp_failures > 0
                     {
                         let delay = ocsp_retry_delay(
                             now,
