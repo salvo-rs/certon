@@ -35,7 +35,10 @@ impl Issuer {
         let mut ca = CertificateParams::new(vec!["short-lived-root".into()]).unwrap();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         Self {
-            ca: rcgen::Issuer::new(ca, KeyPair::generate().unwrap()),
+            ca: rcgen::Issuer::new(
+                ca,
+                KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
+            ),
             lifetime: Duration::from_secs(hours * HOUR),
             calls: AtomicUsize::new(0),
             ari: AtomicU8::new(ari),
@@ -43,7 +46,7 @@ impl Issuer {
     }
 
     fn seed(&self, before: SystemTime, after: SystemTime) -> CertificateResource {
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = CertificateParams::new(vec![DOMAIN.into()]).unwrap();
         params.not_before = before.into();
         params.not_after = after.into();
@@ -96,15 +99,19 @@ impl CertIssuer for Issuer {
     async fn renewal_info(&self, _: &[u8]) -> Result<Option<RenewalInfo>> {
         let (start, end) = match self.ari.load(Ordering::SeqCst) {
             0 => return Ok(None),
-            1 => (chrono::Duration::hours(3), chrono::Duration::hours(4)),
-            2 => (chrono::Duration::minutes(-2), chrono::Duration::minutes(-1)),
+            1 => (time::Duration::hours(3), time::Duration::hours(4)),
+            2 => (time::Duration::minutes(-2), time::Duration::minutes(-1)),
             _ => unreachable!(),
         };
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         Ok(Some(RenewalInfo {
             suggested_window: Some(RenewalWindow {
-                start: (now + start).to_rfc3339(),
-                end: (now + end).to_rfc3339(),
+                start: (now + start)
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+                end: (now + end)
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
             }),
             retry_after: Some(3600),
             ..Default::default()
@@ -132,7 +139,9 @@ async fn fresh_without_reissuance(hours: u64, ari: u8) {
     manager.manage(&[DOMAIN.into()]).await.unwrap();
     let initial = manager.cache.get_by_name(DOMAIN).await.unwrap();
     if ari == 1 {
-        assert!(initial.ari.as_ref().unwrap().selected_time.unwrap() > chrono::Utc::now());
+        assert!(
+            initial.ari.as_ref().unwrap().selected_time.unwrap() > time::OffsetDateTime::now_utc()
+        );
     }
     for _ in 0..3 {
         manager.renew(DOMAIN, false).await.unwrap();
@@ -177,7 +186,7 @@ async fn due_ari_still_renews_a_six_hour_leaf_once_and_keeps_its_fresh_replaceme
     let manager = manager(Arc::new(FileStorage::new(directory.path())), issuer.clone());
     manager.manage(&[DOMAIN.into()]).await.unwrap();
     let initial = manager.cache.get_by_name(DOMAIN).await.unwrap();
-    assert!(initial.ari.as_ref().unwrap().selected_time.unwrap() < chrono::Utc::now());
+    assert!(initial.ari.as_ref().unwrap().selected_time.unwrap() < time::OffsetDateTime::now_utc());
     assert!(initial.needs_renewal(1.0 / 3.0));
     issuer.ari.store(1, Ordering::SeqCst);
     manager.renew(DOMAIN, false).await.unwrap();

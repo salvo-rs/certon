@@ -834,7 +834,7 @@ pub async fn most_recent_account_email(
     }
 
     let mut best_email: Option<String> = None;
-    let mut best_modified: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut best_modified: Option<time::OffsetDateTime> = None;
 
     for entry in &entries {
         let bucket = entry.rsplit('/').next().unwrap_or("");
@@ -875,7 +875,7 @@ pub async fn most_recent_account_email(
 async fn account_asset_modified(
     storage: &dyn Storage,
     key: &str,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+) -> Result<Option<time::OffsetDateTime>> {
     match storage.stat(key).await {
         Ok(info) if info.is_terminal => Ok(Some(info.modified)),
         Ok(_) => Err(AcmeError::Account(format!("account resource is not a file: {key}")).into()),
@@ -887,7 +887,7 @@ async fn account_asset_modified(
 async fn account_modified(
     storage: &dyn Storage,
     entry: &str,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+) -> Result<Option<time::OffsetDateTime>> {
     if let Some(modified) =
         account_asset_modified(storage, &format!("{entry}/_certon/account.v1.key")).await?
     {

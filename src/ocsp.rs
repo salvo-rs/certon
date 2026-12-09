@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use ::time::{Duration as TimeDuration, OffsetDateTime};
 use sha1::{Digest as Sha1Digest, Sha1};
 use tracing::{debug, warn};
 use x509_parser::asn1_rs::FromDer;
@@ -133,18 +133,18 @@ pub struct OcspResponse {
 
     /// The `thisUpdate` field from the response -- the time at which the
     /// status was known to be correct.
-    pub this_update: DateTime<Utc>,
+    pub this_update: OffsetDateTime,
 
     /// The `nextUpdate` field from the response -- the time after which
     /// the client should fetch a new response. `None` if the responder
     /// did not include this field.
-    pub next_update: Option<DateTime<Utc>>,
+    pub next_update: Option<OffsetDateTime>,
 
     /// The `producedAt` field from the response envelope.
-    pub produced_at: DateTime<Utc>,
+    pub produced_at: OffsetDateTime,
 
     /// If the certificate is revoked, the time at which revocation occurred.
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug)]
@@ -369,9 +369,9 @@ pub(crate) async fn staple_ocsp_with_outcome(
     // typically need refreshing, so stapling adds overhead with little
     // benefit.
     let lifetime = cert.not_after - cert.not_before;
-    if lifetime < ChronoDuration::days(SHORT_LIVED_CERT_DAYS) && !requires_ocsp_staple(cert)? {
+    if lifetime < TimeDuration::days(SHORT_LIVED_CERT_DAYS) && !requires_ocsp_staple(cert)? {
         debug!(
-            lifetime_hours = lifetime.num_hours(),
+            lifetime_hours = lifetime.whole_hours(),
             "certificate lifetime is shorter than {SHORT_LIVED_CERT_DAYS} days; skipping OCSP stapling"
         );
         return Ok(OcspRefreshOutcome::cached(false));
@@ -508,8 +508,8 @@ pub(crate) async fn staple_ocsp_with_outcome(
 /// - If `next_update` is absent: fresh for `DEFAULT_OCSP_LIFETIME_HOURS` (24) hours after
 ///   `this_update`.
 pub fn is_ocsp_fresh(response: &OcspResponse) -> bool {
-    let now = Utc::now();
-    let latest = now + ChronoDuration::seconds(OCSP_CLOCK_SKEW_SECONDS);
+    let now = OffsetDateTime::now_utc();
+    let latest = now + TimeDuration::seconds(OCSP_CLOCK_SKEW_SECONDS);
     if response.this_update > latest || response.produced_at > latest {
         return false;
     }
@@ -518,7 +518,7 @@ pub fn is_ocsp_fresh(response: &OcspResponse) -> bool {
         response.this_update < next_update && now < next_update
     } else {
         // No nextUpdate; consider fresh for DEFAULT_OCSP_LIFETIME_HOURS.
-        let expires = response.this_update + ChronoDuration::hours(DEFAULT_OCSP_LIFETIME_HOURS);
+        let expires = response.this_update + TimeDuration::hours(DEFAULT_OCSP_LIFETIME_HOURS);
         now < expires
     }
 }
@@ -534,11 +534,11 @@ pub fn ocsp_needs_update(response: &OcspResponse) -> bool {
         return true;
     }
 
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
 
     if let Some(next_update) = response.next_update {
         // Refresh when within 1 hour of expiration.
-        if next_update - now < ChronoDuration::hours(1) {
+        if next_update - now < TimeDuration::hours(1) {
             return true;
         }
 
@@ -550,8 +550,7 @@ pub fn ocsp_needs_update(response: &OcspResponse) -> bool {
         }
     } else {
         // No nextUpdate: refresh after half the default lifetime.
-        let half_life =
-            response.this_update + ChronoDuration::hours(DEFAULT_OCSP_LIFETIME_HOURS / 2);
+        let half_life = response.this_update + TimeDuration::hours(DEFAULT_OCSP_LIFETIME_HOURS / 2);
         if now > half_life {
             return true;
         }
@@ -1167,9 +1166,9 @@ fn parse_ocsp_response_der<'a>(
             response: OcspResponse {
                 status: OcspStatus::ServerFailed,
                 raw: data.to_vec(),
-                this_update: Utc::now(),
+                this_update: OffsetDateTime::now_utc(),
                 next_update: None,
-                produced_at: Utc::now(),
+                produced_at: OffsetDateTime::now_utc(),
                 revoked_at: None,
             },
             basic: None,
@@ -1389,7 +1388,7 @@ fn parse_tbs_response_data(
 /// }
 fn parse_single_response(
     obj: &x509_parser::der_parser::ber::BerObject<'_>,
-    produced_at: DateTime<Utc>,
+    produced_at: OffsetDateTime,
 ) -> Result<(OcspResponse, OcspCertId)> {
     let seq = obj
         .as_sequence()
@@ -1450,7 +1449,7 @@ fn parse_single_response(
 /// }
 fn parse_cert_status(
     obj: &x509_parser::der_parser::ber::BerObject<'_>,
-) -> Result<(OcspStatus, Option<DateTime<Utc>>)> {
+) -> Result<(OcspStatus, Option<OffsetDateTime>)> {
     // The CertStatus is context-tagged (IMPLICIT).
     let tag = obj.header.tag();
 
@@ -1826,7 +1825,7 @@ fn get_context_content<'a>(
 /// `YYYYMMDDHHMMSSZ`.
 fn parse_generalized_time_from_obj(
     obj: &x509_parser::der_parser::ber::BerObject<'_>,
-) -> Option<DateTime<Utc>> {
+) -> Option<OffsetDateTime> {
     use x509_parser::der_parser::ber::BerObjectContent;
     let BerObjectContent::GeneralizedTime(value) = &obj.content else {
         return None;
@@ -1834,23 +1833,25 @@ fn parse_generalized_time_from_obj(
     if value.tz != x509_parser::asn1_rs::ASN1TimeZone::Z {
         return None;
     }
-    let date = chrono::NaiveDate::from_ymd_opt(
+    let date = ::time::Date::from_calendar_date(
         value.year.try_into().ok()?,
-        value.month.into(),
-        value.day.into(),
-    )?;
-    let time = date.and_hms_milli_opt(
-        value.hour.into(),
-        value.minute.into(),
-        value.second.into(),
-        value.millisecond.unwrap_or(0).into(),
-    )?;
-    Some(DateTime::from_naive_utc_and_offset(time, Utc))
+        ::time::Month::try_from(value.month).ok()?,
+        value.day,
+    )
+    .ok()?;
+    let time = ::time::Time::from_hms_milli(
+        value.hour,
+        value.minute,
+        value.second,
+        value.millisecond.unwrap_or(0),
+    )
+    .ok()?;
+    Some(::time::PrimitiveDateTime::new(date, time).assume_utc())
 }
 
 /// Parse a GeneralizedTime from raw DER bytes (the content of an
 /// explicitly tagged wrapper that contains a GeneralizedTime).
-fn parse_generalized_time_from_bytes(bytes: &[u8]) -> Option<DateTime<Utc>> {
+fn parse_generalized_time_from_bytes(bytes: &[u8]) -> Option<OffsetDateTime> {
     use x509_parser::der_parser::parse_der;
     if let Ok(([], obj)) = parse_der(bytes) {
         return parse_generalized_time_from_obj(&obj);
@@ -1870,7 +1871,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn short_lived_certificate(feature: Option<u8>) -> (Certificate, rcgen::KeyPair) {
-        let issuer_key = rcgen::KeyPair::generate().unwrap();
+        let issuer_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params.key_usages = vec![
@@ -1879,10 +1880,14 @@ pub(crate) mod tests {
         ];
         let ca = params.self_signed(&issuer_key).unwrap();
         let issuer = rcgen::Issuer::new(params, &issuer_key);
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["ocsp.example.com".into()]).unwrap();
         params.not_before = rcgen::date_time_ymd(1970, 1, 1)
-            + std::time::Duration::from_secs((Utc::now().timestamp() - 3600).try_into().unwrap());
+            + std::time::Duration::from_secs(
+                (OffsetDateTime::now_utc().unix_timestamp() - 3600)
+                    .try_into()
+                    .unwrap(),
+            );
         params.not_after = params.not_before + std::time::Duration::from_secs(2 * 24 * 60 * 60);
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         if let Some(feature) = feature {
@@ -1910,8 +1915,8 @@ pub(crate) mod tests {
                 &cert.cert_chain,
                 &issuer,
                 0,
-                Utc::now(),
-                Utc::now() + ChronoDuration::hours(4),
+                OffsetDateTime::now_utc(),
+                OffsetDateTime::now_utc() + TimeDuration::hours(4),
             );
             let directory = tempfile::tempdir().unwrap();
             let storage = crate::FileStorage::new(directory.path());
@@ -1965,8 +1970,8 @@ pub(crate) mod tests {
             &cert.cert_chain,
             &issuer,
             0,
-            Utc::now(),
-            Utc::now() + ChronoDuration::seconds(3),
+            OffsetDateTime::now_utc(),
+            OffsetDateTime::now_utc() + TimeDuration::seconds(3),
         );
         cert.ocsp_status = Some(OcspStatus::Good);
         cert.ocsp_response = Some(raw.clone());
@@ -1993,7 +1998,7 @@ pub(crate) mod tests {
         rcgen::KeyPair,
         String,
     ) {
-        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params.key_usages = vec![
@@ -2002,7 +2007,7 @@ pub(crate) mod tests {
         ];
         let ca = params.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::new(params, &ca_key);
-        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let leaf = rcgen::CertificateParams::new(vec!["ocsp.example.com".into()])
             .unwrap()
             .signed_by(&leaf_key, &issuer)
@@ -2018,8 +2023,8 @@ pub(crate) mod tests {
         chain: &[rustls::pki_types::CertificateDer<'static>],
         key: &rcgen::KeyPair,
         status: u8,
-        this_update: DateTime<Utc>,
-        next_update: DateTime<Utc>,
+        this_update: OffsetDateTime,
+        next_update: OffsetDateTime,
     ) -> Vec<u8> {
         signed_response_with_next_update(chain, key, status, this_update, Some(next_update))
     }
@@ -2028,14 +2033,23 @@ pub(crate) mod tests {
         chain: &[rustls::pki_types::CertificateDer<'static>],
         key: &rcgen::KeyPair,
         status: u8,
-        this_update: DateTime<Utc>,
-        next_update: Option<DateTime<Utc>>,
+        this_update: OffsetDateTime,
+        next_update: Option<OffsetDateTime>,
     ) -> Vec<u8> {
         use rcgen::SigningKey;
         let (_, leaf) = X509Certificate::from_der(chain[0].as_ref()).unwrap();
         let (_, issuer) = X509Certificate::from_der(chain[1].as_ref()).unwrap();
-        let time = |value: DateTime<Utc>| {
-            der_wrap(0x18, value.format("%Y%m%d%H%M%SZ").to_string().as_bytes())
+        let time = |value: OffsetDateTime| {
+            let formatted = format!(
+                "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+                value.year(),
+                u8::from(value.month()),
+                value.day(),
+                value.hour(),
+                value.minute(),
+                value.second(),
+            );
+            der_wrap(0x18, formatted.as_bytes())
         };
         let id = der_wrap(
             0x30,
@@ -2059,15 +2073,24 @@ pub(crate) mod tests {
             0x30,
             &[
                 der_wrap(0xa1, issuer.subject().as_raw()),
-                time(Utc::now()),
+                time(OffsetDateTime::now_utc()),
                 der_wrap(0x30, &single),
             ]
             .concat(),
         );
-        let algorithm = der_wrap(
-            0x30,
-            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
-        );
+        let alg_oid: &[u8] = if key.algorithm() == &rcgen::PKCS_ECDSA_P256_SHA256 {
+            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+        } else if key.algorithm() == &rcgen::PKCS_ECDSA_P384_SHA384 {
+            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]
+        } else if key.algorithm() == &rcgen::PKCS_ED25519 {
+            &[0x06, 0x03, 0x2b, 0x65, 0x70]
+        } else {
+            panic!(
+                "unsupported test OCSP signing algorithm: {:?}",
+                key.algorithm()
+            );
+        };
+        let algorithm = der_wrap(0x30, alg_oid);
         let signature = key.sign(&tbs).unwrap();
         let signature = der_wrap(0x03, &[vec![0], signature].concat());
         let basic = der_wrap(0x30, &[tbs, algorithm, signature].concat());
@@ -2090,24 +2113,24 @@ pub(crate) mod tests {
         let (chain, key, _) = signed_chain();
         let (_, leaf) = X509Certificate::from_der(chain[0].as_ref()).unwrap();
         let (_, issuer) = X509Certificate::from_der(chain[1].as_ref()).unwrap();
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         for (start, end, accepted) in [
             (
-                now - ChronoDuration::hours(1),
-                now + ChronoDuration::hours(1),
+                now - TimeDuration::hours(1),
+                now + TimeDuration::hours(1),
                 true,
             ),
             (
-                now - ChronoDuration::hours(2),
-                now - ChronoDuration::hours(1),
+                now - TimeDuration::hours(2),
+                now - TimeDuration::hours(1),
                 false,
             ),
             (
-                now + ChronoDuration::hours(1),
-                now + ChronoDuration::hours(2),
+                now + TimeDuration::hours(1),
+                now + TimeDuration::hours(2),
                 false,
             ),
-            (now, now - ChronoDuration::seconds(1), false),
+            (now, now - TimeDuration::seconds(1), false),
         ] {
             let raw = signed_response(&chain, &key, 0, start, end);
             let result = parse_and_validate_ocsp_response_raw(&raw, &leaf, &issuer);
@@ -2124,8 +2147,8 @@ pub(crate) mod tests {
             &forged,
             &attacker_key,
             0,
-            Utc::now() - ChronoDuration::hours(1),
-            Utc::now() + ChronoDuration::hours(1),
+            OffsetDateTime::now_utc() - TimeDuration::hours(1),
+            OffsetDateTime::now_utc() + TimeDuration::hours(1),
         );
         let (_, leaf) = X509Certificate::from_der(forged[0].as_ref()).unwrap();
         let (_, attacker) = X509Certificate::from_der(forged[1].as_ref()).unwrap();
@@ -2157,8 +2180,8 @@ pub(crate) mod tests {
                 &chain,
                 &key,
                 wire_status,
-                Utc::now() - ChronoDuration::hours(1),
-                Utc::now() + ChronoDuration::hours(1),
+                OffsetDateTime::now_utc() - TimeDuration::hours(1),
+                OffsetDateTime::now_utc() + TimeDuration::hours(1),
             );
             storage.store(&cache_key, &raw).await.unwrap();
             assert_eq!(
@@ -2236,8 +2259,8 @@ pub(crate) mod tests {
             &chain,
             &key,
             0,
-            Utc::now() - ChronoDuration::hours(2),
-            Utc::now() - ChronoDuration::hours(1),
+            OffsetDateTime::now_utc() - TimeDuration::hours(2),
+            OffsetDateTime::now_utc() - TimeDuration::hours(1),
         );
         let url = response_server(raw, false).await;
         let overrides = HashMap::from([("ocsp.example.com".to_string(), url)]);
@@ -2276,9 +2299,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(1),
-            next_update: Some(Utc::now() + ChronoDuration::hours(23)),
-            produced_at: Utc::now() - ChronoDuration::hours(1),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(1),
+            next_update: Some(OffsetDateTime::now_utc() + TimeDuration::hours(23)),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(1),
             revoked_at: None,
         };
         assert!(is_ocsp_fresh(&response));
@@ -2289,9 +2312,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(48),
-            next_update: Some(Utc::now() - ChronoDuration::hours(1)),
-            produced_at: Utc::now() - ChronoDuration::hours(48),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(48),
+            next_update: Some(OffsetDateTime::now_utc() - TimeDuration::hours(1)),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(48),
             revoked_at: None,
         };
         assert!(!is_ocsp_fresh(&response));
@@ -2302,9 +2325,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(1),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(1),
             next_update: None,
-            produced_at: Utc::now() - ChronoDuration::hours(1),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(1),
             revoked_at: None,
         };
         assert!(is_ocsp_fresh(&response));
@@ -2315,9 +2338,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(25),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(25),
             next_update: None,
-            produced_at: Utc::now() - ChronoDuration::hours(25),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(25),
             revoked_at: None,
         };
         assert!(!is_ocsp_fresh(&response));
@@ -2328,9 +2351,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(48),
-            next_update: Some(Utc::now() - ChronoDuration::hours(1)),
-            produced_at: Utc::now() - ChronoDuration::hours(48),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(48),
+            next_update: Some(OffsetDateTime::now_utc() - TimeDuration::hours(1)),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(48),
             revoked_at: None,
         };
         assert!(ocsp_needs_update(&response));
@@ -2341,9 +2364,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(23),
-            next_update: Some(Utc::now() + ChronoDuration::minutes(30)),
-            produced_at: Utc::now() - ChronoDuration::hours(23),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(23),
+            next_update: Some(OffsetDateTime::now_utc() + TimeDuration::minutes(30)),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(23),
             revoked_at: None,
         };
         assert!(ocsp_needs_update(&response));
@@ -2354,9 +2377,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(18),
-            next_update: Some(Utc::now() + ChronoDuration::hours(6)),
-            produced_at: Utc::now() - ChronoDuration::hours(18),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(18),
+            next_update: Some(OffsetDateTime::now_utc() + TimeDuration::hours(6)),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(18),
             revoked_at: None,
         };
         // Total window: 24h, elapsed: 18h -> past midpoint (12h).
@@ -2368,9 +2391,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(2),
-            next_update: Some(Utc::now() + ChronoDuration::hours(22)),
-            produced_at: Utc::now() - ChronoDuration::hours(2),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(2),
+            next_update: Some(OffsetDateTime::now_utc() + TimeDuration::hours(22)),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(2),
             revoked_at: None,
         };
         // Total window: 24h, elapsed: 2h -> before midpoint (12h).
@@ -2382,9 +2405,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(2),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(2),
             next_update: None,
-            produced_at: Utc::now() - ChronoDuration::hours(2),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(2),
             revoked_at: None,
         };
         // Half of default 24h lifetime = 12h. Elapsed = 2h -> no update needed.
@@ -2396,9 +2419,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: Utc::now() - ChronoDuration::hours(13),
+            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(13),
             next_update: None,
-            produced_at: Utc::now() - ChronoDuration::hours(13),
+            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(13),
             revoked_at: None,
         };
         // Half of default 24h lifetime = 12h. Elapsed = 13h -> update needed.

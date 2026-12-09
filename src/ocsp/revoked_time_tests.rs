@@ -1,6 +1,6 @@
 use super::*;
 
-fn status(payload: &[u8]) -> (OcspStatus, Option<DateTime<Utc>>) {
+fn status(payload: &[u8]) -> (OcspStatus, Option<OffsetDateTime>) {
     let encoded = der_wrap(0xa1, payload);
     let (rest, object) = x509_parser::der_parser::parse_der(&encoded).unwrap();
     assert!(rest.is_empty());
@@ -10,9 +10,11 @@ fn status(payload: &[u8]) -> (OcspStatus, Option<DateTime<Utc>>) {
 #[test]
 fn implicit_revocation_time_is_preserved_with_or_without_a_reason() {
     let timestamp = der_wrap(0x18, b"20240102030405Z");
-    let expected = DateTime::parse_from_rfc3339("2024-01-02T03:04:05Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let expected = OffsetDateTime::parse(
+        "2024-01-02T03:04:05Z",
+        &::time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
     for reason in [None, Some(0), Some(1), Some(6), Some(10)] {
         let mut payload = timestamp.clone();
         if let Some(reason) = reason {
@@ -50,13 +52,13 @@ fn good_and_unknown_do_not_gain_revocation_metadata() {
 #[tokio::test]
 async fn verified_cache_parser_keeps_the_signed_revocation_time() {
     let (chain, key, _) = super::tests::signed_chain();
-    let start = Utc::now() - chrono::Duration::minutes(1);
+    let start = OffsetDateTime::now_utc() - TimeDuration::minutes(1);
     let raw = super::tests::signed_response(
         &chain,
         &key,
         1,
         start,
-        Utc::now() + chrono::Duration::hours(1),
+        OffsetDateTime::now_utc() + TimeDuration::hours(1),
     );
     let verified = parse_ocsp_response_for_cert_chain(&raw, &chain)
         .await
@@ -64,7 +66,7 @@ async fn verified_cache_parser_keeps_the_signed_revocation_time() {
     assert_eq!(verified.status, OcspStatus::Revoked);
     assert_eq!(verified.raw, raw);
     assert_eq!(
-        verified.revoked_at.map(|time| time.timestamp()),
-        Some(start.timestamp())
+        verified.revoked_at.map(|time| time.unix_timestamp()),
+        Some(start.unix_timestamp())
     );
 }

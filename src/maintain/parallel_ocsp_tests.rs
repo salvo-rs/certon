@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use chrono::{Duration as ChronoDuration, Utc};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore};
 
@@ -44,8 +44,8 @@ fn response(cert: &Certificate, key: &rcgen::KeyPair, status: u8, hours_ago: i64
         &cert.cert_chain,
         key,
         status,
-        Utc::now() - ChronoDuration::hours(hours_ago),
-        Utc::now() + ChronoDuration::hours(1),
+        OffsetDateTime::now_utc() - TimeDuration::hours(hours_ago),
+        OffsetDateTime::now_utc() + TimeDuration::hours(1),
     )
 }
 
@@ -555,7 +555,7 @@ async fn saturated_force_renewals_never_hold_ocsp_admission_or_spin_the_due_inde
             && hashes.iter().all(|hash| !cache.ocsp_refresh_due(hash))
     })
     .await;
-    assert!(cache.next_ocsp_deadline().unwrap() > Utc::now());
+    assert!(cache.next_ocsp_deadline().unwrap() > OffsetDateTime::now_utc());
     cache.add(healthy.clone()).await;
     wait_for(|| {
         cache
@@ -860,7 +860,7 @@ async fn a_shared_revoked_replacement_keeps_its_retry_deadline_after_one_failed_
         manager.cache.remove(&old.hash).await;
         assert!(manager.cache.get_by_hash(&old.hash).await.is_none());
         let deadline = manager.cache.next_ocsp_deadline().unwrap();
-        assert!(deadline > Utc::now());
-        assert!(deadline <= Utc::now() + ChronoDuration::seconds(30));
+        assert!(deadline > OffsetDateTime::now_utc());
+        assert!(deadline <= OffsetDateTime::now_utc() + TimeDuration::seconds(30));
     }
 }

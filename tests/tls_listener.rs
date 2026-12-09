@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use certon::{BoundTlsListener, CertCache, CertResolver, Certificate, TlsListenerLimits};
-use chrono::Datelike;
 use rustls::server::{ClientHello, ResolvesServerCert};
+use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -33,7 +33,7 @@ impl Fixture {
         certon::install_default_crypto_provider();
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["example.com".into()]).unwrap();
-        let year = chrono::Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         params.not_before = rcgen::date_time_ymd(year - 1, 1, 1);
         params.not_after = rcgen::date_time_ymd(year + 2, 1, 1);
         let leaf = params.self_signed(&key).unwrap();

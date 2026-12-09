@@ -989,12 +989,15 @@ impl AcmeIssuer {
         );
 
         // Step 3: create order (with account-does-not-exist recovery).
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         let offset = |duration: Duration| -> Result<String> {
-            chrono::Duration::from_std(duration)
+            time::Duration::try_from(duration)
                 .ok()
-                .and_then(|delta| now.checked_add_signed(delta))
-                .map(|date| date.to_rfc3339())
+                .and_then(|delta| now.checked_add(delta))
+                .and_then(|date| {
+                    date.format(&time::format_description::well_known::Rfc3339)
+                        .ok()
+                })
                 .ok_or_else(|| Error::Config("certificate validity offset is out of range".into()))
         };
         let options = crate::acme_client::OrderOptions {

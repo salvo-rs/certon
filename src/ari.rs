@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::format_description::well_known::Rfc3339;
+use time::{Duration as TimeDuration, OffsetDateTime, UtcOffset};
 use tracing::warn;
 
 use crate::acme_client::RenewalInfo;
@@ -29,11 +30,17 @@ struct Record {
     leaf: String,
     info: Option<RenewalInfo>,
     // RenewalInfo deliberately excludes this local choice from wire JSON.
-    selected_time: Option<DateTime<Utc>>,
-    next_check: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    selected_time: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    next_check: OffsetDateTime,
     failures: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    leaf_not_after: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    leaf_not_after: Option<OffsetDateTime>,
 }
 
 fn digest(value: &str) -> String {
@@ -51,19 +58,19 @@ fn key(issuer: &str, leaf: &str) -> String {
     format!("ari/{}/state.json", identity(issuer, leaf))
 }
 
-fn window(info: &RenewalInfo) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+fn window(info: &RenewalInfo) -> Option<(OffsetDateTime, OffsetDateTime)> {
     let window = info.suggested_window.as_ref()?;
-    let start = DateTime::parse_from_rfc3339(&window.start)
+    let start = OffsetDateTime::parse(&window.start, &Rfc3339)
         .ok()?
-        .with_timezone(&Utc);
-    let end = DateTime::parse_from_rfc3339(&window.end)
+        .to_offset(UtcOffset::UTC);
+    let end = OffsetDateTime::parse(&window.end, &Rfc3339)
         .ok()?
-        .with_timezone(&Utc);
+        .to_offset(UtcOffset::UTC);
     (start < end).then_some((start, end))
 }
 
 /// A deterministic fallback also makes manually attached, unprepared ARI pure.
-pub(crate) fn selected_time(cert: &Certificate, info: &RenewalInfo) -> Option<DateTime<Utc>> {
+pub(crate) fn selected_time(cert: &Certificate, info: &RenewalInfo) -> Option<OffsetDateTime> {
     let (start, end) = window(info)?;
     if let Some(selected) = info
         .selected_time
@@ -75,13 +82,13 @@ pub(crate) fn selected_time(cert: &Certificate, info: &RenewalInfo) -> Option<Da
     let digest = Sha256::digest(format!("{leaf}/{start}/{end}").as_bytes());
     let random = u64::from_be_bytes(digest[..8].try_into().ok()?);
     // Whole milliseconds keep checked arithmetic bounded even for hostile dates.
-    let span = (end - start).num_milliseconds();
+    let Ok(span) = i64::try_from((end - start).whole_milliseconds()) else {
+        return Some(start);
+    };
     if span <= 0 {
         return Some(start);
     }
-    start.checked_add_signed(chrono::Duration::milliseconds(
-        (random % span as u64) as i64,
-    ))
+    start.checked_add(TimeDuration::milliseconds((random % span as u64) as i64))
 }
 
 pub(crate) fn needs_renewal(cert: &Certificate, ratio: f64, disabled: bool) -> bool {
@@ -129,15 +136,15 @@ fn fingerprint(record: Option<&Record>) -> Option<String> {
         .map(|json| digest(&json))
 }
 
-fn leaf_not_after(cert: &Certificate) -> Result<DateTime<Utc>> {
+fn leaf_not_after(cert: &Certificate) -> Result<OffsetDateTime> {
     let der = cert
         .cert_chain
         .first()
         .ok_or_else(|| Error::Other("ARI certificate has no leaf DER".into()))?;
     let (_, parsed) = x509_parser::parse_x509_certificate(der)
         .map_err(|error| Error::Other(format!("cannot parse ARI leaf expiry: {error}")))?;
-    DateTime::from_timestamp(parsed.validity().not_after.timestamp(), 0)
-        .ok_or_else(|| Error::Other("ARI leaf expiry is outside the supported range".into()))
+    OffsetDateTime::from_unix_timestamp(parsed.validity().not_after.timestamp())
+        .map_err(|_| Error::Other("ARI leaf expiry is outside the supported range".into()))
 }
 
 pub(crate) async fn attach(storage: &dyn Storage, cert: &mut Certificate, disabled: bool) {
@@ -191,8 +198,8 @@ async fn attach_impl(
     };
 }
 
-fn after(seconds: i64) -> DateTime<Utc> {
-    Utc::now() + chrono::Duration::seconds(seconds)
+fn after(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::now_utc() + TimeDuration::seconds(seconds)
 }
 
 fn retry_seconds(value: Option<u64>) -> i64 {
@@ -201,7 +208,7 @@ fn retry_seconds(value: Option<u64>) -> i64 {
 
 /// Called only for a managed snapshot; lifecycle locks are never acquired here.
 /// The separate ARI lock serializes the selected point across processes.
-pub(crate) async fn refresh(manager: &CertManager, cert: &Certificate) -> DateTime<Utc> {
+pub(crate) async fn refresh(manager: &CertManager, cert: &Certificate) -> OffsetDateTime {
     if manager.policy.disable_ari || cert.expired() {
         return after(FALLBACK);
     }
@@ -225,7 +232,7 @@ async fn refresh_inner(
     manager: &CertManager,
     cert: &Certificate,
     leaf: &str,
-) -> Result<DateTime<Utc>> {
+) -> Result<OffsetDateTime> {
     let name = cert
         .names
         .first()
@@ -276,7 +283,7 @@ async fn refresh_inner(
         .cache
         .has_unpersisted_ari(&cert.hash, &cert.issuer_key);
     if let Some(record) = &previous
-        && record.next_check > Utc::now()
+        && record.next_check > OffsetDateTime::now_utc()
         && !unpersisted
     {
         manager
@@ -403,8 +410,8 @@ async fn current_leaf(
 
 /// Called by borrowed storage GC, with the same timestamp as its other scans.
 /// No lock is acquired: the caller must coordinate all writers externally.
-pub(crate) async fn clean_expired(storage: &dyn Storage, now: DateTime<Utc>, grace: Duration) {
-    let Ok(grace) = chrono::Duration::from_std(grace) else {
+pub(crate) async fn clean_expired(storage: &dyn Storage, now: OffsetDateTime, grace: Duration) {
+    let Ok(grace) = TimeDuration::try_from(grace) else {
         return;
     };
     let entries = match storage.list("ari", true).await {
@@ -441,7 +448,7 @@ pub(crate) async fn clean_expired(storage: &dyn Storage, now: DateTime<Utc>, gra
         }
         if record
             .leaf_not_after
-            .and_then(|expiry| expiry.checked_add_signed(grace))
+            .and_then(|expiry| expiry.checked_add(grace))
             .is_none_or(|expiry_with_grace| expiry_with_grace >= now)
         {
             continue;
@@ -481,14 +488,14 @@ fn retention_identity(path: &str) -> Option<(&str, &str)> {
 
 struct Scheduled {
     cert: Arc<Certificate>,
-    next_check: DateTime<Utc>,
-    notified: Option<DateTime<Utc>>,
+    next_check: OffsetDateTime,
+    notified: Option<OffsetDateTime>,
     queued: bool,
     refresh_requested: bool,
 }
 
 impl Scheduled {
-    fn deadline(&self) -> Option<DateTime<Utc>> {
+    fn deadline(&self) -> Option<OffsetDateTime> {
         let selected = self
             .cert
             .ari
@@ -503,7 +510,7 @@ impl Scheduled {
     }
 }
 
-type Timers = BTreeMap<DateTime<Utc>, HashSet<String>>;
+type Timers = BTreeMap<OffsetDateTime, HashSet<String>>;
 
 fn unschedule(timers: &mut Timers, id: &str, entry: &Scheduled) {
     if let Some(time) = entry.deadline()
@@ -528,7 +535,7 @@ pub(crate) async fn run(manager: &CertManager) {
     if manager.policy.disable_ari {
         std::future::pending::<()>().await;
     }
-    type Work<'a> = Pin<Box<dyn Future<Output = (String, DateTime<Utc>)> + Send + 'a>>;
+    type Work<'a> = Pin<Box<dyn Future<Output = (String, OffsetDateTime)> + Send + 'a>>;
     let mut work: Vec<Work<'_>> = Vec::new();
     let mut entries = HashMap::<String, Scheduled>::new();
     let mut timers = Timers::new();
@@ -548,8 +555,7 @@ pub(crate) async fn run(manager: &CertManager) {
             work.push(Box::pin(async move { (id, refresh(manager, &cert).await) }));
         }
         let delay = timers.first_key_value().map(|(time, _)| {
-            (*time - Utc::now())
-                .to_std()
+            Duration::try_from(*time - OffsetDateTime::now_utc())
                 .unwrap_or_default()
                 .min(Duration::from_secs(86400))
         });
@@ -566,11 +572,11 @@ pub(crate) async fn run(manager: &CertManager) {
                         unschedule(&mut timers, &id, entry);
                         entry.cert = cert;
                         if reload_schedules {
-                            if entry.queued { entry.refresh_requested = true; } else { entry.next_check = Utc::now(); }
+                            if entry.queued { entry.refresh_requested = true; } else { entry.next_check = OffsetDateTime::now_utc(); }
                         }
                         schedule(&mut timers, &id, entry);
                     } else {
-                        let entry = Scheduled { cert, next_check: Utc::now(), notified: None, queued: false, refresh_requested: false };
+                        let entry = Scheduled { cert, next_check: OffsetDateTime::now_utc(), notified: None, queued: false, refresh_requested: false };
                         schedule(&mut timers, &id, &entry);
                         entries.insert(id, entry);
                     }
@@ -589,17 +595,17 @@ pub(crate) async fn run(manager: &CertManager) {
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                while timers.first_key_value().is_some_and(|(time, _)| *time <= Utc::now()) {
+                while timers.first_key_value().is_some_and(|(time, _)| *time <= OffsetDateTime::now_utc()) {
                     let (_, ids) = timers.pop_first().unwrap();
                     let mut notify = false;
                     for id in ids {
                         let Some(entry) = entries.get_mut(&id) else { continue; };
                         if let Some(selected) = entry.cert.ari.as_ref().and_then(|info| selected_time(&entry.cert, info))
-                            && selected <= Utc::now() && entry.notified != Some(selected) {
+                            && selected <= OffsetDateTime::now_utc() && entry.notified != Some(selected) {
                                 entry.notified = Some(selected);
                                 notify = true;
                             }
-                        if !entry.queued && entry.next_check <= Utc::now() {
+                        if !entry.queued && entry.next_check <= OffsetDateTime::now_utc() {
                             entry.queued = true;
                             ready.push_back(id.clone());
                         }
@@ -618,11 +624,11 @@ pub(crate) async fn run(manager: &CertManager) {
                                     unschedule(&mut timers, &id, entry);
                                     entry.cert = cert;
                                     if change.reload {
-                                        if entry.queued { entry.refresh_requested = true; } else { entry.next_check = Utc::now(); }
+                                        if entry.queued { entry.refresh_requested = true; } else { entry.next_check = OffsetDateTime::now_utc(); }
                                     }
                                     schedule(&mut timers, &id, entry);
                                 } else {
-                                    let entry = Scheduled { cert, next_check: Utc::now(), notified: None, queued: false, refresh_requested: false };
+                                    let entry = Scheduled { cert, next_check: OffsetDateTime::now_utc(), notified: None, queued: false, refresh_requested: false };
                                     schedule(&mut timers, &id, &entry);
                                     entries.insert(id, entry);
                                 }
@@ -644,7 +650,7 @@ pub(crate) async fn run(manager: &CertManager) {
                 drop(work.swap_remove(index));
                 if let Some(entry) = entries.get_mut(&id) {
                     unschedule(&mut timers, &id, entry);
-                    entry.next_check = if entry.refresh_requested { Utc::now() } else { deadline };
+                    entry.next_check = if entry.refresh_requested { OffsetDateTime::now_utc() } else { deadline };
                     entry.refresh_requested = false;
                     entry.queued = false;
                     if let Some(cert) = manager.cache.ari_certificate(&entry.cert.hash) {

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use certon::maintain::{CleanStorageOptions, clean_storage};
 use certon::{CertificateResource, KeyInfo, Result, Storage};
-use chrono::Utc;
+use time::OffsetDateTime;
 
 #[derive(Default)]
 struct MemoryStorage {
@@ -77,7 +77,7 @@ impl Storage for MemoryStorage {
     async fn stat(&self, key: &str) -> Result<KeyInfo> {
         Ok(KeyInfo {
             key: key.into(),
-            modified: Utc::now(),
+            modified: OffsetDateTime::now_utc(),
             size: self.load(key).await?.len() as u64,
             is_terminal: true,
         })

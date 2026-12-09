@@ -32,9 +32,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::error::{Error, Result, StorageError};
@@ -261,7 +261,8 @@ pub struct KeyInfo {
     pub key: String,
 
     /// Last modification timestamp (UTC).
-    pub modified: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub modified: OffsetDateTime,
 
     /// Size of the stored value in bytes.
     pub size: u64,

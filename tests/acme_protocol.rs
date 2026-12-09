@@ -45,7 +45,9 @@ async fn explicitly_migrated_ca_account_recovers_without_resurrecting_legacy_ide
         400,
         json!({"type":"urn:ietf:params:acme:error:accountDoesNotExist"}).to_string(),
     ));
-    let supplied = rcgen::KeyPair::generate().unwrap().serialize_pem();
+    let supplied = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .unwrap()
+        .serialize_pem();
     let build = || {
         AcmeIssuer::builder()
             .ca(&ca)
@@ -209,7 +211,9 @@ async fn round9_only_the_exact_account_missing_problem_may_replace_a_persisted_a
                 .await
                 .unwrap();
             let old_thumbprint = round9_account_thumbprint(&original);
-            let supplied = rcgen::KeyPair::generate().unwrap().serialize_pem();
+            let supplied = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                .unwrap()
+                .serialize_pem();
             let issuer = AcmeIssuer::builder()
                 .ca(&ca)
                 .test_ca(&ca)
@@ -660,7 +664,7 @@ async fn recovered_account_signs_all_following_requests_and_client_is_reused() {
     certon::account::save_account(storage.as_ref(), &ca, &old)
         .await
         .unwrap();
-    let supplied = rcgen::KeyPair::generate().unwrap();
+    let supplied = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let issuer = AcmeIssuer::builder()
         .ca(&ca)
         .test_ca(&ca)
@@ -717,14 +721,17 @@ async fn recovered_account_signs_all_following_requests_and_client_is_reused() {
         .unwrap();
         if request.path == "/new-order" {
             assert_eq!(request.payload["profile"], "shortlived");
-            let before = chrono::DateTime::parse_from_rfc3339(
+            let before = time::OffsetDateTime::parse(
                 request.payload["notBefore"].as_str().unwrap(),
+                &time::format_description::well_known::Rfc3339,
             )
             .unwrap();
-            let after =
-                chrono::DateTime::parse_from_rfc3339(request.payload["notAfter"].as_str().unwrap())
-                    .unwrap();
-            assert_eq!((after - before).num_seconds(), 3590);
+            let after = time::OffsetDateTime::parse(
+                request.payload["notAfter"].as_str().unwrap(),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .unwrap();
+            assert_eq!((after - before).whole_seconds(), 3590);
         }
     }
 }
@@ -883,7 +890,7 @@ async fn acme_revocation_accepts_only_the_exact_already_revoked_problem() {
     let client = AcmeClient::new(&format!("{}/directory", server.url))
         .await
         .unwrap();
-    let supplied = rcgen::KeyPair::generate().unwrap();
+    let supplied = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let key = certon::crypto::decode_private_key_pem(&supplied.serialize_pem()).unwrap();
     for (status, problem_type, succeeds) in [
         (400, "urn:ietf:params:acme:error:alreadyRevoked", true),
@@ -1035,7 +1042,7 @@ async fn acme_revocation_retries_confirmation_failure_and_cleans_up_already_revo
             ..Default::default()
         })
         .build();
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec!["review.example.com".into()])
         .unwrap()
         .self_signed(&key)
@@ -1539,9 +1546,9 @@ async fn distinct_configured_email_issuers_keep_signers_separate_through_recover
     let ca = format!("{}/directory", server.url);
     let plus = "operator+prod@example.com";
     let literal = "operator_plus_prod@example.com";
-    let plus_key = rcgen::KeyPair::generate().unwrap();
-    let literal_key = rcgen::KeyPair::generate().unwrap();
-    let replacement_key = rcgen::KeyPair::generate().unwrap();
+    let plus_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let literal_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let replacement_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut first = certon::account::new_account(plus, KeyType::EcdsaP256).unwrap();
     first.status = "valid".into();
     first.location = format!("{}/account/plus", server.url);

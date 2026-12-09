@@ -21,9 +21,10 @@ fn resource_with_window(
         rcgen::CertificateParams::new(names.iter().map(|name| (*name).into()).collect::<Vec<_>>())
             .unwrap();
     let epoch = rcgen::date_time_ymd(1970, 1, 1);
-    params.not_before =
-        epoch + Duration::from_secs((chrono::Utc::now().timestamp() + before) as u64);
-    params.not_after = epoch + Duration::from_secs((chrono::Utc::now().timestamp() + after) as u64);
+    params.not_before = epoch
+        + Duration::from_secs((time::OffsetDateTime::now_utc().unix_timestamp() + before) as u64);
+    params.not_after = epoch
+        + Duration::from_secs((time::OffsetDateTime::now_utc().unix_timestamp() + after) as u64);
     let leaf = params.self_signed(&key).unwrap();
     let resource = CertificateResource {
         sans: names.iter().map(|name| (*name).into()).collect(),

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
 use crate::error::{Error, Result, StorageError};
@@ -604,7 +604,7 @@ impl Storage for FileStorage {
             }
         })?;
 
-        let modified: DateTime<Utc> = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
+        let modified: OffsetDateTime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
 
         Ok(KeyInfo {
             key: key.to_string(),

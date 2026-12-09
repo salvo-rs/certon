@@ -989,7 +989,8 @@ async fn run_ocsp_refreshes(
         let due = async {
             match deadline {
                 Some(deadline) => {
-                    let delay = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
+                    let delay = Duration::try_from(deadline - time::OffsetDateTime::now_utc())
+                        .unwrap_or_default();
                     tokio::time::sleep(delay).await;
                 }
                 None => std::future::pending::<()>().await,
@@ -1149,7 +1150,7 @@ async fn check_renewals_with_backoff(
     );
 
     for (cert, identity) in managed_certs.iter().zip(identities) {
-        if cert.not_before <= chrono::Utc::now()
+        if cert.not_before <= time::OffsetDateTime::now_utc()
             && !crate::ari::needs_renewal(
                 cert,
                 policy.ratio,
@@ -1283,7 +1284,7 @@ fn current_renewal_candidate(
     cache.managed_certificate(&snapshot.hash).filter(|current| {
         current.issuer_key == snapshot.issuer_key
             && current.names.first().is_some_and(|name| name == domain)
-            && (current.not_before > chrono::Utc::now()
+            && (current.not_before > time::OffsetDateTime::now_utc()
                 || crate::ari::needs_renewal(
                     current,
                     policy.ratio,
@@ -1334,7 +1335,7 @@ async fn try_reload_from_storage(
     // If the stored cert has a different hash AND does not need renewal,
     // it was renewed by another instance — reload it into the cache.
     if stored_cert.hash != cached_cert.hash
-        && stored_cert.not_before <= chrono::Utc::now()
+        && stored_cert.not_before <= time::OffsetDateTime::now_utc()
         && !stored_cert.expired()
         && !crate::ari::needs_renewal(&stored_cert, renewal_ratio, disable_ari)
         && crate::manager::CertManager::covers_certificate(&stored_cert, cached_cert)
@@ -1609,7 +1610,7 @@ pub async fn clean_storage(
         }
     };
 
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
 
     // Group old three-file layouts and new private snapshots by site. Always
     // inspect the canonical resource: a stale legacy .crt must not cause a
@@ -1737,9 +1738,9 @@ pub async fn clean_storage(
         let not_after = match x509_parser::parse_x509_certificate(leaf_der) {
             Ok((_, cert)) => {
                 let epoch = cert.validity().not_after.timestamp();
-                match chrono::DateTime::<chrono::Utc>::from_timestamp(epoch, 0) {
-                    Some(dt) => dt,
-                    None => continue,
+                match time::OffsetDateTime::from_unix_timestamp(epoch) {
+                    Ok(dt) => dt,
+                    Err(_) => continue,
                 }
             }
             Err(_) => continue,
@@ -1865,13 +1866,13 @@ pub async fn clean_storage(
 
 /// Unknown or unrepresentable deletion deadlines are not expiry evidence.
 fn retention_has_elapsed(
-    since: chrono::DateTime<chrono::Utc>,
+    since: time::OffsetDateTime,
     retention: Duration,
-    now: chrono::DateTime<chrono::Utc>,
+    now: time::OffsetDateTime,
 ) -> bool {
-    chrono::Duration::from_std(retention)
+    time::Duration::try_from(retention)
         .ok()
-        .and_then(|retention| since.checked_add_signed(retention))
+        .and_then(|retention| since.checked_add(retention))
         .is_some_and(|deadline| deadline < now)
 }
 
@@ -1915,7 +1916,7 @@ mod ocsp_backoff_tests;
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use chrono::{Duration as ChronoDuration, Utc};
+    use time::{Duration as TimeDuration, OffsetDateTime};
 
     use super::*;
     use crate::cache::CacheOptions;
@@ -1923,23 +1924,23 @@ mod tests {
 
     #[test]
     fn cleanup_retention_deadlines_are_strict_and_preserve_overflow() {
-        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let retention = Duration::from_secs(60);
-        let boundary = now - ChronoDuration::seconds(60);
+        let boundary = now - TimeDuration::seconds(60);
         assert!(!retention_has_elapsed(boundary, retention, now));
         assert!(retention_has_elapsed(
-            boundary - ChronoDuration::nanoseconds(1),
+            boundary - TimeDuration::nanoseconds(1),
             retention,
             now
         ));
         assert!(!retention_has_elapsed(
-            boundary + ChronoDuration::nanoseconds(1),
+            boundary + TimeDuration::nanoseconds(1),
             retention,
             now
         ));
         assert!(!retention_has_elapsed(now, Duration::ZERO, now));
         assert!(retention_has_elapsed(
-            now - ChronoDuration::nanoseconds(1),
+            now - TimeDuration::nanoseconds(1),
             Duration::ZERO,
             now
         ));
@@ -1949,7 +1950,10 @@ mod tests {
             Duration::from_secs(10_000_000_000_000),
             now
         ));
-        let maximum = chrono::DateTime::<chrono::Utc>::MAX_UTC;
+        let maximum = time::Date::MAX
+            .with_hms_nano(23, 59, 59, 999_999_999)
+            .unwrap()
+            .assume_utc();
         assert!(!retention_has_elapsed(
             maximum,
             Duration::from_nanos(1),
@@ -1957,7 +1961,7 @@ mod tests {
         ));
         assert!(!retention_has_elapsed(maximum, Duration::ZERO, maximum));
         assert!(retention_has_elapsed(
-            maximum - ChronoDuration::nanoseconds(1),
+            maximum - TimeDuration::nanoseconds(1),
             Duration::ZERO,
             maximum
         ));
@@ -2038,8 +2042,8 @@ mod tests {
             &cert.cert_chain,
             issuer,
             status,
-            Utc::now() - ChronoDuration::hours(1),
-            Utc::now() + ChronoDuration::hours(1),
+            OffsetDateTime::now_utc() - TimeDuration::hours(1),
+            OffsetDateTime::now_utc() + TimeDuration::hours(1),
         )
     }
 
@@ -2190,8 +2194,8 @@ mod tests {
                 &cert.cert_chain,
                 &issuer,
                 0,
-                Utc::now() - ChronoDuration::hours(1),
-                Utc::now() + ChronoDuration::seconds(10),
+                OffsetDateTime::now_utc() - TimeDuration::hours(1),
+                OffsetDateTime::now_utc() + TimeDuration::seconds(10),
             );
             cert.ocsp_status = Some(ocsp::OcspStatus::Good);
             cert.ocsp_response = Some(response.clone());
@@ -2235,7 +2239,7 @@ mod tests {
                 Some(&response)
             );
             let deadline = cache.next_ocsp_deadline().unwrap();
-            assert!(deadline > Utc::now());
+            assert!(deadline > OffsetDateTime::now_utc());
             for _ in 0..5 {
                 update_ocsp_staples(&cache, storage.as_ref(), &ocsp, &|_, _| {
                     Box::pin(async { Ok(()) })
@@ -2545,7 +2549,7 @@ mod tests {
 
     /// Helper: build a minimal managed test certificate.
     fn make_managed_cert(names: &[&str], hash: &str, days_remaining: i64) -> Certificate {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Certificate {
             cert_chain: Vec::new(),
             private_key_der: None,
@@ -2557,8 +2561,8 @@ mod tests {
             hash: hash.to_string(),
             ocsp_response: None,
             ocsp_status: None,
-            not_after: now + ChronoDuration::days(days_remaining),
-            not_before: now - ChronoDuration::days(90 - days_remaining),
+            not_after: now + TimeDuration::days(days_remaining),
+            not_before: now - TimeDuration::days(90 - days_remaining),
             ari: None,
         }
     }
@@ -2827,9 +2831,8 @@ mod tests {
     }
 
     fn cleanup_resource(expired: bool) -> crate::CertificateResource {
-        use chrono::Datelike;
         let mut params = rcgen::CertificateParams::new(vec!["example.com".into()]).unwrap();
-        let year = Utc::now().year();
+        let year = OffsetDateTime::now_utc().year();
         params.not_before = rcgen::date_time_ymd(year - 4, 1, 1);
         params.not_after = rcgen::date_time_ymd(if expired { year - 2 } else { year + 4 }, 1, 1);
         let key = rcgen::KeyPair::generate().unwrap();
