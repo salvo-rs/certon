@@ -194,6 +194,17 @@ impl CertIssuer for ZeroSslIssuer {
         self.inner.issue(csr_der, domains).await
     }
 
+    async fn issue_replacement(
+        &self,
+        csr_der: &[u8],
+        domains: &[String],
+        replaces: Option<crate::acme_issuer::ReplacementHint<'_>>,
+    ) -> Result<IssuedCertificate> {
+        self.inner
+            .issue_replacement(csr_der, domains, replaces)
+            .await
+    }
+
     async fn renewal_info(&self, leaf_der: &[u8]) -> Result<Option<crate::RenewalInfo>> {
         self.inner.renewal_info(leaf_der).await
     }

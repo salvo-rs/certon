@@ -243,8 +243,7 @@ where
                     {
                         return Err(err);
                     }
-                    let idx = (attempts - 1).min(config.intervals.len() - 1);
-                    let next_wait = config.intervals[idx];
+                    let next_wait = retry_delay(config, attempts, &err, deadline);
                     tracing::error!(
                         %err,
                         attempts,
@@ -267,6 +266,24 @@ where
         Ok(result) => result,
         Err(_) => Err(retry_budget_error(config, attempts)),
     }
+}
+
+fn retry_after_hint(err: &Error) -> Option<Duration> {
+    match err {
+        Error::Acme(AcmeError::RateLimited {
+            retry_after: Some(delay),
+            ..
+        }) => Some(*delay),
+        _ => None,
+    }
+}
+
+fn retry_delay(config: &RetryConfig, attempts: usize, err: &Error, deadline: Instant) -> Duration {
+    let idx = (attempts - 1).min(config.intervals.len() - 1);
+    let base = config.intervals[idx];
+    let hinted = retry_after_hint(err).map_or(base, |hint| base.max(hint));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    hinted.min(remaining)
 }
 
 fn retry_budget_error(config: &RetryConfig, attempts: usize) -> Error {
@@ -403,7 +420,7 @@ where
                             RetryFailure { error: Error::Other(message.into()), kind }
                         })?);
                     }
-                    let delay = config.intervals[(attempts - 1).min(config.intervals.len() - 1)];
+                    let delay = retry_delay(&config, attempts, &error, deadline);
                     tracing::error!(%error, attempts, retrying_in = ?delay, "background attempt failed; releasing execution until retry");
                     if delay.is_zero() {
                         tokio::task::yield_now().await;
