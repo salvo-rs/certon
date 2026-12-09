@@ -319,7 +319,7 @@ where
 }
 
 /// Helper: map RSA modulus bit length to [`KeyType`].
-#[cfg(feature = "rsa-keys")]
+#[cfg(all(feature = "rsa-keys", any(feature = "aws-lc-rs", feature = "rsa")))]
 fn rsa_key_type_for_bits(bits: usize) -> KeyType {
     if bits <= 2048 {
         KeyType::Rsa2048
@@ -1116,7 +1116,7 @@ mod tests {
         assert_eq!(decoded.key_type(), KeyType::Ed25519);
     }
 
-    #[cfg(feature = "rsa-keys")]
+    #[cfg(all(feature = "rsa-keys", any(feature = "aws-lc-rs", feature = "rsa")))]
     #[test]
     fn test_generate_and_roundtrip_rsa2048() {
         let key = generate_private_key(KeyType::Rsa2048).unwrap();
@@ -1525,7 +1525,7 @@ mod async_key_generation_tests {
             KeyType::EcdsaP384,
             KeyType::EcdsaP521,
             KeyType::Ed25519,
-            #[cfg(feature = "rsa-keys")]
+            #[cfg(all(feature = "rsa-keys", any(feature = "aws-lc-rs", feature = "rsa")))]
             KeyType::Rsa2048,
         ] {
             let key = generate_private_key_async(key_type).await.unwrap();
