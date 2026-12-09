@@ -6,10 +6,10 @@
 //! overwhelmed.
 
 use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::error::{Error, Result};
@@ -76,7 +76,7 @@ impl RateLimiter {
     /// disables the limiter.
     pub async fn configure(&self, max_events: usize, window: Duration) -> Result<()> {
         validate(max_events, window)?;
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.max_events = max_events;
         inner.window = window;
         drop(inner);
@@ -93,7 +93,7 @@ impl RateLimiter {
     /// Panics without changing the configuration if zero is supplied while the
     /// current window is non-zero.
     pub async fn set_max_events(&self, max_events: usize) {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         validate(max_events, inner.window).unwrap_or_else(|error| panic!("{error}"));
         inner.max_events = max_events;
         drop(inner);
@@ -109,7 +109,7 @@ impl RateLimiter {
     /// Panics without changing the configuration if the pair would allow no
     /// events or the window exceeds the monotonic clock range.
     pub async fn set_window(&self, window: Duration) {
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         validate(inner.max_events, window).unwrap_or_else(|error| panic!("{error}"));
         inner.window = window;
         drop(inner);
@@ -128,7 +128,7 @@ impl RateLimiter {
 
         loop {
             let wait_duration = {
-                let mut inner = self.inner.lock().await;
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
                 // Rate limiting disabled.
                 if inner.max_events == 0 && inner.window.is_zero() {
@@ -182,12 +182,12 @@ impl RateLimiter {
         }
     }
 
-    /// Try to allow an event without blocking.
+    /// Try to allow an event without blocking or awaiting.
     ///
     /// Returns `true` if the event was permitted (and has been recorded),
     /// `false` if the rate limit is currently exhausted.
-    pub async fn try_allow(&self) -> bool {
-        let mut inner = self.inner.lock().await;
+    pub fn try_allow_sync(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         if inner.max_events == 0 && inner.window.is_zero() {
             return true;
@@ -213,15 +213,23 @@ impl RateLimiter {
         }
     }
 
+    /// Try to allow an event without blocking.
+    ///
+    /// Returns `true` if the event was permitted (and has been recorded),
+    /// `false` if the rate limit is currently exhausted.
+    pub async fn try_allow(&self) -> bool {
+        self.try_allow_sync()
+    }
+
     /// Returns the maximum number of events allowed in the sliding window.
     pub async fn max_events(&self) -> usize {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.max_events
     }
 
     /// Returns the size of the sliding window.
     pub async fn window(&self) -> Duration {
-        let inner = self.inner.lock().await;
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.window
     }
 }
@@ -295,6 +303,18 @@ mod tests {
         assert!(rl.try_allow().await);
         assert!(rl.try_allow().await);
         assert!(!rl.try_allow().await);
+    }
+
+    #[tokio::test]
+    async fn try_allow_sync_respects_limit() {
+        let rl = RateLimiter::new(2, Duration::from_secs(60));
+        assert!(rl.try_allow_sync());
+        assert!(rl.try_allow_sync());
+        assert!(!rl.try_allow_sync());
+
+        let unlimited = RateLimiter::new(0, Duration::ZERO);
+        assert!(unlimited.try_allow_sync());
+        assert!(unlimited.try_allow_sync());
     }
 
     #[tokio::test]

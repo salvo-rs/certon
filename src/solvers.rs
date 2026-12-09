@@ -561,6 +561,7 @@ async fn serve_http_challenge<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
     // hit a size limit.
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 1024];
+    let mut search_from = 0usize;
     let headers_end;
     loop {
         let n = match stream.read(&mut tmp).await {
@@ -571,10 +572,11 @@ async fn serve_http_challenge<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
         buf.extend_from_slice(&tmp[..n]);
 
         // Check for end-of-headers marker.
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            headers_end = pos;
+        if let Some(pos) = buf[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            headers_end = search_from + pos;
             break;
         }
+        search_from = buf.len().saturating_sub(3);
 
         // Prevent unbounded reads (64 KB limit for headers).
         if buf.len() > 65536 {

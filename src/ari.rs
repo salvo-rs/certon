@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+#[cfg(test)]
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -67,6 +68,11 @@ fn window(info: &RenewalInfo) -> Option<(OffsetDateTime, OffsetDateTime)> {
 
 /// A deterministic fallback also makes manually attached, unprepared ARI pure.
 pub(crate) fn selected_time(cert: &Certificate, info: &RenewalInfo) -> Option<OffsetDateTime> {
+    let leaf = certificate_leaf_hash(cert)?;
+    selected_time_for_leaf(&leaf, info)
+}
+
+pub(crate) fn selected_time_for_leaf(leaf: &str, info: &RenewalInfo) -> Option<OffsetDateTime> {
     let (start, end) = window(info)?;
     if let Some(selected) = info
         .selected_time
@@ -74,7 +80,6 @@ pub(crate) fn selected_time(cert: &Certificate, info: &RenewalInfo) -> Option<Of
     {
         return Some(selected);
     }
-    let leaf = certificate_leaf_hash(cert)?;
     let digest = crate::crypto::sha256(format!("{leaf}/{start}/{end}").as_bytes());
     let random = u64::from_be_bytes(digest[..8].try_into().ok()?);
     // Whole milliseconds keep checked arithmetic bounded even for hostile dates.
@@ -89,6 +94,15 @@ pub(crate) fn selected_time(cert: &Certificate, info: &RenewalInfo) -> Option<Of
 
 pub(crate) fn needs_renewal(cert: &Certificate, ratio: f64, disabled: bool) -> bool {
     cert.needs_renewal_with_ari(ratio, !disabled)
+}
+
+pub(crate) fn needs_renewal_with_ari(
+    cert: &Certificate,
+    ari: Option<&RenewalInfo>,
+    ratio: f64,
+    disabled: bool,
+) -> bool {
+    cert.needs_renewal_with_ari_info(ari, ratio, !disabled)
 }
 
 async fn load(storage: &dyn Storage, issuer: &str, leaf: &str) -> Result<Option<Record>> {
@@ -483,7 +497,7 @@ fn retention_identity(path: &str) -> Option<(&str, &str)> {
 }
 
 struct Scheduled {
-    cert: Arc<Certificate>,
+    snapshot: crate::cache::AriSnapshot,
     next_check: OffsetDateTime,
     notified: Option<OffsetDateTime>,
     queued: bool,
@@ -493,10 +507,10 @@ struct Scheduled {
 impl Scheduled {
     fn deadline(&self) -> Option<OffsetDateTime> {
         let selected = self
-            .cert
+            .snapshot
             .ari
             .as_ref()
-            .and_then(|info| selected_time(&self.cert, info))
+            .and_then(|info| selected_time_for_leaf(&self.snapshot.leaf_hash, info))
             .filter(|time| self.notified != Some(*time));
         (!self.queued)
             .then_some(self.next_check)
@@ -547,8 +561,14 @@ pub(crate) async fn run(manager: &CertManager) {
             let Some(entry) = entries.get(&id) else {
                 continue;
             };
-            let cert = entry.cert.clone();
-            work.push(Box::pin(async move { (id, refresh(manager, &cert).await) }));
+            let hash = entry.snapshot.hash.clone();
+            work.push(Box::pin(async move {
+                let deadline = match manager.cache.ari_certificate(&hash) {
+                    Some(cert) => refresh(manager, &cert).await,
+                    None => after(FALLBACK),
+                };
+                (id, deadline)
+            }));
         }
         let delay = timers.first_key_value().map(|(time, _)| {
             Duration::try_from(*time - OffsetDateTime::now_utc())
@@ -558,21 +578,21 @@ pub(crate) async fn run(manager: &CertManager) {
         tokio::select! {
             _ = scan.tick() => {
                 let mut live = HashSet::new();
-                for cert in manager.cache.maintenance_snapshot(true) {
-                    if cert.expired() { continue; }
-                    let Some(leaf) = certificate_leaf_hash(&cert) else { continue; };
-                    let id = identity(&cert.issuer_key, &leaf);
+                let now = OffsetDateTime::now_utc();
+                for snapshot in manager.cache.ari_snapshot() {
+                    if snapshot.not_after <= now { continue; }
+                    let id = identity(&snapshot.issuer_key, &snapshot.leaf_hash);
                     // Alternate chains share one request and selected point.
                     if !live.insert(id.clone()) { continue; }
                     if let Some(entry) = entries.get_mut(&id) {
                         unschedule(&mut timers, &id, entry);
-                        entry.cert = cert;
+                        entry.snapshot = snapshot;
                         if reload_schedules {
                             if entry.queued { entry.refresh_requested = true; } else { entry.next_check = OffsetDateTime::now_utc(); }
                         }
                         schedule(&mut timers, &id, entry);
                     } else {
-                        let entry = Scheduled { cert, next_check: OffsetDateTime::now_utc(), notified: None, queued: false, refresh_requested: false };
+                        let entry = Scheduled { snapshot, next_check: OffsetDateTime::now_utc(), notified: None, queued: false, refresh_requested: false };
                         schedule(&mut timers, &id, &entry);
                         entries.insert(id, entry);
                     }
@@ -596,7 +616,7 @@ pub(crate) async fn run(manager: &CertManager) {
                     let mut notify = false;
                     for id in ids {
                         let Some(entry) = entries.get_mut(&id) else { continue; };
-                        if let Some(selected) = entry.cert.ari.as_ref().and_then(|info| selected_time(&entry.cert, info))
+                        if let Some(selected) = entry.snapshot.ari.as_ref().and_then(|info| selected_time_for_leaf(&entry.snapshot.leaf_hash, info))
                             && selected <= OffsetDateTime::now_utc() && entry.notified != Some(selected) {
                                 entry.notified = Some(selected);
                                 notify = true;
@@ -613,18 +633,17 @@ pub(crate) async fn run(manager: &CertManager) {
             notification = changed.recv() => {
                 match notification {
                     Ok(change) => {
-                        if let Some(cert) = manager.cache.ari_certificate(&change.hash).filter(|cert| !cert.expired())
-                            && let Some(leaf) = certificate_leaf_hash(&cert) {
-                                let id = identity(&cert.issuer_key, &leaf);
+                        if let Some(snapshot) = manager.cache.ari_entry(&change.hash).filter(|s| s.not_after > OffsetDateTime::now_utc()) {
+                                let id = identity(&snapshot.issuer_key, &snapshot.leaf_hash);
                                 if let Some(entry) = entries.get_mut(&id) {
                                     unschedule(&mut timers, &id, entry);
-                                    entry.cert = cert;
+                                    entry.snapshot = snapshot;
                                     if change.reload {
                                         if entry.queued { entry.refresh_requested = true; } else { entry.next_check = OffsetDateTime::now_utc(); }
                                     }
                                     schedule(&mut timers, &id, entry);
                                 } else {
-                                    let entry = Scheduled { cert, next_check: OffsetDateTime::now_utc(), notified: None, queued: false, refresh_requested: false };
+                                    let entry = Scheduled { snapshot, next_check: OffsetDateTime::now_utc(), notified: None, queued: false, refresh_requested: false };
                                     schedule(&mut timers, &id, &entry);
                                     entries.insert(id, entry);
                                 }
@@ -649,8 +668,8 @@ pub(crate) async fn run(manager: &CertManager) {
                     entry.next_check = if entry.refresh_requested { OffsetDateTime::now_utc() } else { deadline };
                     entry.refresh_requested = false;
                     entry.queued = false;
-                    if let Some(cert) = manager.cache.ari_certificate(&entry.cert.hash) {
-                        entry.cert = cert;
+                    if let Some(snapshot) = manager.cache.ari_entry(&entry.snapshot.hash) {
+                        entry.snapshot = snapshot;
                     }
                     schedule(&mut timers, &id, entry);
                 }

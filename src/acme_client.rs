@@ -288,7 +288,7 @@ pub struct DirectoryMeta {
 /// explanation URL. The `selected_time` field is computed locally by
 /// deriving a stable, distributed instant from the leaf and suggested window.
 /// Managed certificates persist that local choice separately from wire JSON.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct RenewalInfo {
     /// Suggested renewal window (start and end timestamps).
     #[serde(rename = "suggestedWindow")]
@@ -313,7 +313,7 @@ pub struct RenewalInfo {
 
 /// A time window within which the server suggests the certificate should be
 /// renewed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RenewalWindow {
     /// RFC 3339 timestamp for the start of the renewal window.
     pub start: String,

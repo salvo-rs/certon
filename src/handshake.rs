@@ -18,6 +18,7 @@
 //! certificate) for the current handshake. The next handshake for the same
 //! name will find the certificate in cache.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
@@ -409,8 +410,8 @@ impl CertResolver {
         hello: Option<&ClientHello<'_>>,
     ) -> Option<Arc<CertifiedKey>> {
         let schemes = hello.map(ClientHello::signature_schemes);
-        let name = match server_name {
-            Some(n) if !n.is_empty() => n.to_lowercase(),
+        let name: Cow<'_, str> = match server_name {
+            Some(n) if !n.is_empty() => ascii_lower(n),
             _ => {
                 // No SNI: try default_server_name from config.
                 if let Some(ref default_name) = self.default_server_name {
@@ -418,7 +419,7 @@ impl CertResolver {
                         default_server_name = %default_name,
                         "no SNI in ClientHello; using default_server_name",
                     );
-                    default_name.clone()
+                    ascii_lower(default_name)
                 } else {
                     debug!("no SNI in ClientHello; returning default cert");
                     return self.try_default_cert(schemes);
@@ -454,7 +455,7 @@ impl CertResolver {
         // Step 3: Try fallback_server_name if set and different from the
         // original name.
         if let Some(ref fallback) = self.fallback_server_name
-            && fallback != &name
+            && fallback.as_str() != name.as_ref()
         {
             debug!(
                 sni = %name,
@@ -528,7 +529,7 @@ impl CertResolver {
         let lookup = self.resolve_cached_key(name, hello);
         let refresh_hash = if self.ocsp_refresh_func.is_some() {
             match lookup.selected.as_ref() {
-                Some(key) => key.needs_ocsp.then(|| key.hash.clone()),
+                Some(key) => key.needs_ocsp.then(|| Arc::clone(&key.hash)),
                 None => self.cache.ocsp_refresh_candidate(name, |key| {
                     accepts_schemes(key, hello.map(ClientHello::signature_schemes))
                 }),
@@ -539,7 +540,8 @@ impl CertResolver {
         if let Some(hash) = refresh_hash
             && let Some(refresh_fn) = &self.ocsp_refresh_func
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
-            && let Some(work) = BackgroundWork::try_start(&self.pending_ocsp, hash)
+            && let Some(work) =
+                BackgroundWork::try_start(&self.pending_ocsp, hash.as_ref().to_owned())
         {
             let refresh = Arc::clone(refresh_fn);
             let domain = name.to_owned();
@@ -560,8 +562,19 @@ impl CertResolver {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let Some(work) = BackgroundWork::try_start(&self.pending_obtains, name.to_lowercase())
-        else {
+        let key = ascii_lower(name).into_owned();
+        let Some(work) = BackgroundWork::try_start_if(&self.pending_obtains, key, || {
+            if let Some(ref limiter) = on_demand.rate_limit
+                && !limiter.try_allow_sync()
+            {
+                warn!(
+                    sni = %name,
+                    "on-demand certificate obtain rate-limited; skipping",
+                );
+                return false;
+            }
+            true
+        }) else {
             return;
         };
         let on_demand = Arc::clone(on_demand);
@@ -572,19 +585,8 @@ impl CertResolver {
         });
     }
 
-    /// Execute the on-demand obtain, respecting rate limits.
+    /// Execute the on-demand obtain (rate limit already checked synchronously).
     async fn do_on_demand_obtain(on_demand: &OnDemandConfig, name: &str) {
-        // Check rate limit.
-        if let Some(ref limiter) = on_demand.rate_limit
-            && !limiter.try_allow().await
-        {
-            warn!(
-                sni = %name,
-                "on-demand certificate obtain rate-limited; skipping",
-            );
-            return;
-        }
-
         if let Some(ref obtain) = on_demand.obtain_func
             && let Err(e) = obtain(name.to_owned()).await
         {
@@ -639,6 +641,18 @@ impl ResolvesServerCert for CertResolver {
     }
 }
 
+fn ascii_lower(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+            Cow::Borrowed(s)
+        } else {
+            Cow::Owned(s.to_ascii_lowercase())
+        }
+    } else {
+        Cow::Owned(s.to_lowercase())
+    }
+}
+
 fn accepts_schemes(key: &CertifiedKey, schemes: Option<&[SignatureScheme]>) -> bool {
     schemes.is_none_or(|schemes| key.key.choose_scheme(schemes).is_some())
 }
@@ -646,10 +660,11 @@ fn accepts_schemes(key: &CertifiedKey, schemes: Option<&[SignatureScheme]>) -> b
 impl CertResolver {
     /// Attempt a synchronous lookup for a TLS-ALPN-01 challenge certificate.
     fn try_challenge_lookup(&self, name: &str) -> Option<Arc<CertifiedKey>> {
+        let lower = ascii_lower(name);
         self.acme_challenges
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&name.to_lowercase())
+            .get(lower.as_ref())
             .map(|entry| Arc::clone(&entry.cert))
     }
 }
@@ -678,16 +693,35 @@ struct BackgroundWork {
 
 impl BackgroundWork {
     fn try_start(tasks: &Arc<Mutex<BackgroundTasks>>, key: String) -> Option<Self> {
+        Self::try_start_if(tasks, key, || true)
+    }
+
+    fn try_start_if(
+        tasks: &Arc<Mutex<BackgroundTasks>>,
+        key: String,
+        allow: impl FnOnce() -> bool,
+    ) -> Option<Self> {
         let now = Instant::now();
         let mut state = tasks.lock().unwrap_or_else(|e| e.into_inner());
         state
             .entries
             .retain(|_, retry| retry.is_none_or(|at| at > now));
         if state.entries.contains_key(&key)
-            || state.entries.len() >= MAX_BACKGROUND_KEYS
             || state.entries.values().filter(|at| at.is_none()).count() >= MAX_BACKGROUND_TASKS
         {
             return None;
+        }
+        if !allow() {
+            return None;
+        }
+        if state.entries.len() >= MAX_BACKGROUND_KEYS {
+            let oldest_key = state
+                .entries
+                .iter()
+                .filter_map(|(k, v)| v.map(|at| (k, at)))
+                .min_by_key(|(_, at)| *at)
+                .map(|(k, _)| k.clone())?;
+            state.entries.remove(&oldest_key);
         }
         state.entries.insert(key.clone(), None);
         Some(Self {
@@ -1178,10 +1212,13 @@ mod tests {
         let cache = CertCache::new(CacheOptions::default());
         cache.add(ordinary.clone()).await;
         cache.add(must).await;
-        assert_eq!(cache.resolve("ocsp.example.com").unwrap().hash, must_hash);
+        assert_eq!(
+            cache.resolve("ocsp.example.com").unwrap().hash.as_ref(),
+            must_hash
+        );
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(
-            cache.resolve("ocsp.example.com").unwrap().hash,
+            cache.resolve("ocsp.example.com").unwrap().hash.as_ref(),
             ordinary.hash
         );
         for custom in [false, true] {
@@ -1329,13 +1366,60 @@ mod tests {
         for i in MAX_BACKGROUND_TASKS..MAX_BACKGROUND_KEYS {
             drop(BackgroundWork::try_start(&tasks, i.to_string()).unwrap());
         }
-        assert!(BackgroundWork::try_start(&tasks, "overflow".into()).is_none());
+        // When at MAX_BACKGROUND_KEYS, a new key evicts the oldest cooldown entry
+        // rather than starving new legitimate domains.
+        let overflow = BackgroundWork::try_start(&tasks, "overflow".into());
+        assert!(overflow.is_some());
+        drop(overflow);
+        assert_eq!(tasks.lock().unwrap().entries.len(), MAX_BACKGROUND_KEYS);
+        assert!(BackgroundWork::try_start(&tasks, "1".into()).is_none());
         tasks
             .lock()
             .unwrap()
             .entries
-            .insert("0".into(), Some(Instant::now() - Duration::from_secs(1)));
-        assert!(BackgroundWork::try_start(&tasks, "0".into()).is_some());
+            .insert("1".into(), Some(Instant::now() - Duration::from_secs(1)));
+        assert!(BackgroundWork::try_start(&tasks, "1".into()).is_some());
+    }
+
+    #[tokio::test]
+    async fn on_demand_random_sni_rate_limit_does_not_starve_pending_table() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let config = Arc::new(OnDemandConfig {
+            decision_func: Some(Arc::new(|_| true)),
+            host_allowlist: None,
+            rate_limit: Some(Arc::new(crate::rate_limiter::RateLimiter::new(
+                2,
+                Duration::from_secs(60),
+            ))),
+            obtain_func: Some(Arc::new({
+                let calls = Arc::clone(&calls);
+                move |_| {
+                    let calls = Arc::clone(&calls);
+                    Box::pin(async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }
+            })),
+        });
+        let resolver =
+            CertResolver::with_on_demand(CertCache::new(CacheOptions::default()), config);
+
+        // Exhaust the rate limit with 2 requests.
+        assert!(resolver.resolve_name(Some("init-0.example.com")).is_none());
+        assert!(resolver.resolve_name(Some("init-1.example.com")).is_none());
+
+        // Flood with > MAX_BACKGROUND_KEYS random SNIs while rate-limited.
+        for i in 0..(MAX_BACKGROUND_KEYS + 64) {
+            let sni = format!("dos-{i}.example.com");
+            assert!(resolver.resolve_name(Some(&sni)).is_none());
+        }
+        tokio::task::yield_now().await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let pending_len = resolver.pending_obtains.lock().unwrap().entries.len();
+        assert_eq!(pending_len, 2);
     }
 
     #[tokio::test]
