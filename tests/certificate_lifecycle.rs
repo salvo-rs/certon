@@ -115,6 +115,65 @@ impl CertIssuer for TestIssuer {
         self.name.into()
     }
 }
+struct RejectingPreChecker {
+    checks: std::sync::Mutex<Vec<(Vec<String>, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl certon::PreChecker for RejectingPreChecker {
+    async fn pre_check(&self, names: &[String], interactive: bool) -> Result<()> {
+        self.checks
+            .lock()
+            .unwrap()
+            .push((names.to_vec(), interactive));
+        Err(certon::Error::Config("issuer rejected subject".into()))
+    }
+}
+
+#[async_trait::async_trait]
+impl CertIssuer for RejectingPreChecker {
+    async fn issue(&self, _: &[u8], _: &[String]) -> Result<IssuedCertificate> {
+        panic!("a rejected pre-check must prevent issuance");
+    }
+
+    fn issuer_key(&self) -> String {
+        "rejecting-ca".into()
+    }
+
+    fn as_pre_checker(&self) -> Option<&dyn certon::PreChecker> {
+        Some(self)
+    }
+}
+
+#[tokio::test]
+async fn rejected_issuer_pre_checks_fall_back_during_obtain_and_renewal() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = Arc::new(RejectingPreChecker {
+        checks: std::sync::Mutex::new(Vec::new()),
+    });
+    let fallback = Arc::new(TestIssuer::new());
+    let manager = CertManager::builder()
+        .storage(Arc::new(FileStorage::new(directory.path())))
+        .interactive(true)
+        .issuers(vec![first.clone(), fallback.clone()])
+        .build();
+
+    manager.obtain("EXAMPLE.COM").await.unwrap();
+    manager
+        .renew_in_background("example.com", true)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *first.checks.lock().unwrap(),
+        [
+            (vec!["example.com".into()], true),
+            (vec!["example.com".into()], false)
+        ],
+    );
+    assert_eq!(fallback.calls.load(Ordering::SeqCst), 2);
+}
+
 fn manager(storage: Arc<dyn Storage>, issuer: Arc<TestIssuer>) -> Arc<CertManager> {
     Arc::new(
         CertManager::builder()

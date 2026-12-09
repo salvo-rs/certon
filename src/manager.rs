@@ -417,7 +417,10 @@ impl CertManager {
     /// the original queue's admission budget and named-job registry.
     pub(crate) fn detached(&self, _job_name: &'static str) -> Self {
         Self {
-            policy: self.policy.clone(),
+            policy: Policy {
+                interactive: false,
+                ..self.policy.clone()
+            },
             issuers: self.issuers.clone(),
             certificates: Arc::clone(&self.certificates),
             storage: Arc::clone(&self.storage),
@@ -1215,15 +1218,15 @@ impl CertManager {
         let _lock = acquire(Arc::clone(&self.storage), &lock_key).await?;
 
         if interactive {
-            self.do_obtain(domain).await
+            self.do_obtain(domain, true).await
         } else {
-            do_with_retry(&RetryConfig::default(), |_| self.do_obtain(domain)).await
+            do_with_retry(&RetryConfig::default(), |_| self.do_obtain(domain, false)).await
         }
     }
 
     /// The inner obtain logic, called once per attempt (with or without
     /// retries).
-    async fn do_obtain(&self, domain: &str) -> Result<()> {
+    async fn do_obtain(&self, domain: &str, interactive: bool) -> Result<()> {
         // Re-check storage: another instance may have obtained the cert
         // while we were waiting for the lock.
         if self.storage_has_cert_resources_any_issuer(domain).await? {
@@ -1232,7 +1235,8 @@ impl CertManager {
                 Err(Error::Cert(CertError::Expired(_) | CertError::NotYetValid(_))) => {
                     // The obtain caller owns the domain lock and retry loop.
                     // Reuse the leaf lock without reacquiring the domain lock.
-                    self.renew_with_domain_lock(domain, false, true).await
+                    self.renew_with_domain_lock(domain, false, interactive, false)
+                        .await
                 }
                 Err(error) => Err(error),
             };
@@ -1286,7 +1290,10 @@ impl CertManager {
                 "trying issuer"
             );
 
-            match issuer.issue(&csr_der, &domains).await {
+            match self
+                .issue_with_pre_check(issuer.as_ref(), &csr_der, &domains, interactive)
+                .await
+            {
                 Ok(issued) => {
                     // Success -- store the certificate resource.
                     let cert_res = CertificateResource {
@@ -1361,6 +1368,21 @@ impl CertManager {
             .unwrap_or_else(|| Error::Config(format!("[{domain}] obtain: all issuers failed"))))
     }
 
+    async fn issue_with_pre_check(
+        &self,
+        issuer: &dyn CertIssuer,
+        csr_der: &[u8],
+        domains: &[String],
+        interactive: bool,
+    ) -> Result<crate::IssuedCertificate> {
+        if let Some(checker) = issuer.as_pre_checker() {
+            checker
+                .pre_check(domains, interactive && self.policy.interactive)
+                .await?;
+        }
+        issuer.issue(csr_der, domains).await
+    }
+
     /// Try to load an existing private key from storage for reuse, or
     /// generate a fresh one if none exists.
     async fn load_or_generate_private_key(
@@ -1431,7 +1453,7 @@ impl CertManager {
         let lock_key = Self::lock_key(CERT_ISSUE_LOCK_OP, domain);
         let _lock = acquire(Arc::clone(&self.storage), &lock_key).await?;
 
-        self.renew_with_domain_lock(domain, force, interactive)
+        self.renew_with_domain_lock(domain, force, interactive, !interactive)
             .await
     }
 
@@ -1511,14 +1533,14 @@ impl CertManager {
                 }
                 let plan = plan?;
                 return if plan.needs_renewal {
-                    self.do_renew(domain, plan.revoked).await
+                    self.do_renew(domain, plan.revoked, false).await
                 } else {
                     Ok(())
                 };
             }
             // Maintenance uses one foreground attempt, without long background
             // retry/backoff while holding these locks.
-            return self.do_renew(domain, true).await;
+            return self.do_renew(domain, true, false).await;
         }
     }
 
@@ -1529,6 +1551,7 @@ impl CertManager {
         domain: &str,
         force: bool,
         interactive: bool,
+        retry: bool,
     ) -> Result<()> {
         loop {
             let resource = self.load_cert_resource_for_operation(domain, force).await?;
@@ -1546,16 +1569,19 @@ impl CertManager {
                 drop(leaf_lock);
                 continue;
             }
-            return if interactive {
-                self.do_renew(domain, force).await
+            return if retry {
+                do_with_retry(&RetryConfig::default(), |_| {
+                    self.do_renew(domain, force, interactive)
+                })
+                .await
             } else {
-                do_with_retry(&RetryConfig::default(), |_| self.do_renew(domain, force)).await
+                self.do_renew(domain, force, interactive).await
             };
         }
     }
 
     /// The inner renewal logic, called once per attempt.
-    async fn do_renew(&self, domain: &str, force: bool) -> Result<()> {
+    async fn do_renew(&self, domain: &str, force: bool, interactive: bool) -> Result<()> {
         // Load the existing certificate resource from storage.
         let cert_res = self.load_cert_resource_for_operation(domain, force).await?;
 
@@ -1668,7 +1694,10 @@ impl CertManager {
             let ik = issuer.issuer_key();
             issuer_keys.push(ik.clone());
 
-            match issuer.issue(&csr_der, &domains).await {
+            match self
+                .issue_with_pre_check(issuer.as_ref(), &csr_der, &domains, interactive)
+                .await
+            {
                 Ok(issued) => {
                     let new_cert_res = CertificateResource {
                         // Preserve the existing names_key / lookup alias. The
