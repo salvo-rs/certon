@@ -38,6 +38,7 @@ async fn main() -> certon::Result<()> {
   - [ZeroSSL](#zerossl)
   - [自定义存储后端](#自定义存储后端)
   - [按需 TLS](#按需-tls)
+  - [外部证书源和维护配置](#外部证书源和维护配置)
   - [事件回调](#事件回调)
 - [架构概览](#架构概览)
 - [ACME 验证方式](#acme-验证方式)
@@ -336,7 +337,7 @@ impl Storage for MyDatabaseStorage {
 ```rust
 use std::collections::HashSet;
 use std::sync::Arc;
-use certon::OnDemandConfig;
+use certon::{CertManager, OnDemandConfig};
 
 let on_demand = Arc::new(OnDemandConfig {
     host_allowlist: Some(HashSet::from([
@@ -352,7 +353,19 @@ let manager = CertManager::builder()
     .storage(storage)
     .on_demand(on_demand)
     .build();
+
+// 在通过 listener.accept() 接受连接期间保留维护任务句柄。
+let maintenance = certon::start_maintenance(&manager);
+let listener = manager.bind_tls("127.0.0.1:8443", Default::default()).await?;
 ```
+
+### 外部证书源和维护配置
+
+运行 `cargo run --example on_demand_tls` 可以在本地回环地址完成两次真实的 TLS 握手。[该示例](examples/on_demand_tls.rs) 使用本地测试证书，无需 ACME 账户。
+
+实现 `Manager`，再通过 `CertManagerBuilder::certificate_managers` 注册证书源。缓存未命中时，异步监听器会按注册顺序查询证书源，再尝试经授权的按需签发。外部证书由其来源负责维护。
+
+使用 `CertManagerBuilder::maintenance_selector` 为每张缓存证书选择负责续期和其他维护工作的管理器。选中的管理器必须共享同一缓存。返回 `None` 时使用启动维护任务的管理器。运行 `cargo run --example maintenance_config`，可以看到维护任务如何[按证书选择管理器](examples/maintenance_config.rs)。
 
 ### 事件回调
 
@@ -522,7 +535,7 @@ let handle = certon::start_maintenance(&manager);
 
 ## 按需 TLS（详细说明）
 
-按需 TLS 在 TLS 握手时为未预配置的域名获取证书。当收到包含未知 SNI 值的 `ClientHello` 时，`CertResolver` 可以触发后台证书获取，使同一域名的后续握手成功。
+按需 TLS 可以在获准域名的首次握手期间获取证书。通过 `CertManager::bind_tls` 创建监听器，再调用 `BoundTlsListener::accept`，即可在握手超时预算内等待证书。同一域名的并发握手共用一次获取。
 
 这个功能强大但必须谨慎限制以防止滥用：
 
@@ -534,7 +547,7 @@ let handle = certon::start_maintenance(&manager);
 
 如果 `decision_func` 和 `host_allowlist` 均未配置，按需颁发将被**拒绝**（默认安全），以防止无限制的证书请求。
 
-由于 `rustls::server::ResolvesServerCert::resolve` 是同步方法，按需获取会在后台生成任务。当前握手会收到默认证书（或 `None`）；同一域名的下次握手将在缓存中找到证书。
+通过 `CertManager::server_config` 直接使用同步 rustls resolver 时，证书获取在后台执行。配置了回退证书时，当前握手可以使用该证书。后续握手可以使用已经获取的证书。
 
 ## API 参考
 

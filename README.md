@@ -38,6 +38,7 @@ async fn main() -> certon::Result<()> {
   - [ZeroSSL](#zerossl)
   - [Custom Storage Backend](#custom-storage-backend)
   - [On-Demand TLS](#on-demand-tls)
+  - [External Certificate Sources and Maintenance](#external-certificate-sources-and-maintenance)
   - [Event Callbacks](#event-callbacks)
 - [Architecture Overview](#architecture-overview)
 - [The ACME Challenges](#the-acme-challenges)
@@ -353,7 +354,7 @@ On-demand TLS obtains certificates at TLS handshake time for domains that have n
 ```rust
 use std::collections::HashSet;
 use std::sync::Arc;
-use certon::OnDemandConfig;
+use certon::{CertManager, OnDemandConfig};
 
 let on_demand = Arc::new(OnDemandConfig {
     host_allowlist: Some(HashSet::from([
@@ -369,7 +370,19 @@ let manager = CertManager::builder()
     .storage(storage)
     .on_demand(on_demand)
     .build();
+
+// Keep `maintenance` alive while serving connections with `listener.accept()`.
+let maintenance = certon::start_maintenance(&manager);
+let listener = manager.bind_tls("127.0.0.1:8443", Default::default()).await?;
 ```
+
+### External Certificate Sources and Maintenance
+
+Run `cargo run --example on_demand_tls` to complete two real TLS handshakes over loopback. The [example](examples/on_demand_tls.rs) uses local test credentials and needs no ACME account.
+
+Implement `Manager` and pass the providers to `CertManagerBuilder::certificate_managers`. The async listener tries them in order after a cache miss and before authorized on-demand issuance. Providers retain ownership and maintenance of the certificates they return.
+
+Use `CertManagerBuilder::maintenance_selector` to choose the manager that renews and maintains each cached certificate. The selected manager must share the same cache. Returning `None` uses the manager that started maintenance. Run `cargo run --example maintenance_config` to see a [per-certificate selection](examples/maintenance_config.rs) during a maintenance pass.
 
 ### Event Callbacks
 
@@ -540,7 +553,7 @@ let handle = certon::start_maintenance(&manager);
 
 ## On-Demand TLS (Detailed)
 
-On-demand TLS obtains certificates during TLS handshakes for domains that were not pre-configured. When a `ClientHello` arrives with an unknown SNI value, the `CertResolver` can trigger background certificate acquisition so that subsequent handshakes for the same domain succeed.
+On-demand TLS can acquire a certificate during the first handshake for an allowed name. Use `CertManager::bind_tls` with `BoundTlsListener::accept` to wait within the configured handshake timeout. Concurrent handshakes for the same name share the acquisition.
 
 This is powerful but must be gated carefully to prevent abuse:
 
@@ -552,7 +565,7 @@ This is powerful but must be gated carefully to prevent abuse:
 
 If neither `decision_func` nor `host_allowlist` is configured, on-demand issuance is **denied** (fail-closed) to prevent unbounded certificate requests.
 
-Because `rustls::server::ResolvesServerCert::resolve` is synchronous, on-demand acquisition is spawned in the background. The current handshake receives the default certificate (or `None`); the next handshake for the same domain will find the certificate in cache.
+When integrating directly with the synchronous rustls resolver through `CertManager::server_config`, acquisition runs in the background. The current handshake can use the fallback certificate if configured. Subsequent handshakes can use the acquired certificate.
 
 ## API Reference
 
