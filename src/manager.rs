@@ -1758,6 +1758,23 @@ impl CertManager {
         // Generate CSR.
         let csr_der = generate_csr(&private_key, &domains, self.policy.must_staple)?;
 
+        // Compute the RFC 9773 §5 ARI certificate identifier of the existing
+        // leaf certificate so ACME CAs can exempt this renewal from rate limits
+        // and link it to the replaced certificate.
+        let replaces = if !self.policy.disable_ari {
+            cert.cert_chain
+                .first()
+                .and_then(|leaf_der| crate::acme_client::ari_cert_id(leaf_der).ok())
+        } else {
+            None
+        };
+
+        let predecessor_account = cert_res
+            .issuer_data
+            .as_ref()
+            .and_then(|metadata| metadata.get("account_location"))
+            .and_then(serde_json::Value::as_str);
+
         // Build issuer list, applying IssuerPolicy.
         let mut issuers: Vec<Arc<dyn CertIssuer>> = self.issuers.clone();
         if matches!(
@@ -1777,7 +1794,20 @@ impl CertManager {
             let ik = issuer.issuer_key();
             issuer_keys.push(ik.clone());
 
-            match issuer.issue(&csr_der, &domains).await {
+            match issuer
+                .issue_replacement(
+                    &csr_der,
+                    &domains,
+                    replaces
+                        .as_deref()
+                        .filter(|_| ik == cert_res.issuer_key)
+                        .map(|certificate_id| crate::acme_issuer::ReplacementHint {
+                            certificate_id,
+                            account_location: predecessor_account,
+                        }),
+                )
+                .await
+            {
                 Ok(mut issued) => {
                     let new_cert_res = CertificateResource {
                         // Preserve the existing names_key / lookup alias. The
@@ -3523,6 +3553,117 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reused, pem);
+    }
+
+    #[tokio::test]
+    async fn do_renew_passes_ari_replaces_when_enabled_and_omits_when_disabled() {
+        use std::sync::Mutex;
+
+        struct RecordingIssuer {
+            key: &'static str,
+            fail: bool,
+            replaces_seen: Arc<Mutex<Vec<Option<String>>>>,
+            replacement_pem: Vec<u8>,
+        }
+
+        #[async_trait::async_trait]
+        impl CertIssuer for RecordingIssuer {
+            async fn issue(&self, _: &[u8], _: &[String]) -> Result<crate::IssuedCertificate> {
+                unreachable!("do_renew should call issue_replacement")
+            }
+
+            async fn issue_replacement(
+                &self,
+                _csr_der: &[u8],
+                _domains: &[String],
+                replaces: Option<crate::acme_issuer::ReplacementHint<'_>>,
+            ) -> Result<crate::IssuedCertificate> {
+                self.replaces_seen
+                    .lock()
+                    .unwrap()
+                    .push(replaces.map(|hint| hint.certificate_id.to_owned()));
+                if self.fail {
+                    return Err(Error::Config("original issuer unavailable".into()));
+                }
+                Ok(crate::IssuedCertificate {
+                    certificate_pem: self.replacement_pem.clone(),
+                    metadata: serde_json::Value::Null,
+                    private_key_pem: Vec::new(),
+                })
+            }
+
+            fn issuer_key(&self) -> String {
+                self.key.into()
+            }
+        }
+
+        // Build CA + leaf with AKI so ari_cert_id succeeds.
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["test-ca".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let mut old_params = rcgen::CertificateParams::new(vec!["example.com".into()]).unwrap();
+        old_params.use_authority_key_identifier_extension = true;
+        old_params.serial_number = Some(rcgen::SerialNumber::from(42u64));
+        let old_cert = old_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+        let expected_ari = crate::acme_client::ari_cert_id(old_cert.der()).unwrap();
+
+        let mut new_params = rcgen::CertificateParams::new(vec!["example.com".into()]).unwrap();
+        new_params.use_authority_key_identifier_extension = true;
+        new_params.serial_number = Some(rcgen::SerialNumber::from(43u64));
+        let new_cert = new_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+
+        let key_pem = leaf_key.serialize_pem();
+        for (disable_ari, fail) in [(false, false), (true, false), (false, true)] {
+            let expected = (!disable_ari).then(|| expected_ari.clone());
+            let store = Arc::new(crate::cert_store::tests::InMemory::default());
+            store
+                .save(
+                    "ca",
+                    &CertificateResource {
+                        sans: vec!["example.com".into()],
+                        certificate_pem: old_cert.pem().into_bytes(),
+                        private_key_pem: key_pem.as_bytes().to_vec(),
+                        issuer_data: None,
+                        issuer_key: "ca".into(),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let replaces_seen = Arc::new(Mutex::new(Vec::new()));
+            let issuer = Arc::new(RecordingIssuer {
+                key: "ca",
+                fail,
+                replaces_seen: Arc::clone(&replaces_seen),
+                replacement_pem: new_cert.pem().into_bytes(),
+            });
+            let fallback_seen = Arc::new(Mutex::new(Vec::new()));
+            let fallback = Arc::new(RecordingIssuer {
+                key: "backup-ca",
+                fail: false,
+                replaces_seen: fallback_seen.clone(),
+                replacement_pem: new_cert.pem().into_bytes(),
+            });
+            let manager = CertManager::builder()
+                .storage(Arc::new(MemoryStorage::new()))
+                .certificates(store)
+                .issuers(vec![issuer, fallback])
+                .reuse_private_keys(true)
+                .disable_ari(disable_ari)
+                .build();
+
+            manager.do_renew("example.com", true).await.unwrap();
+            let seen = replaces_seen.lock().unwrap();
+            assert_eq!(seen.as_slice(), &[expected]);
+            let fallback_seen = fallback_seen.lock().unwrap();
+            assert_eq!(
+                fallback_seen.as_slice(),
+                if fail { &[None][..] } else { &[] }
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
