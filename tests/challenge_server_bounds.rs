@@ -1,7 +1,7 @@
 #[path = "common/challenge_tls.rs"]
 mod challenge_tls;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use certon::solvers::{Http01Solver, Solver, TlsAlpn01Solver};
 use challenge_tls::peer_certificate as tls_peer_certificate;
@@ -100,18 +100,18 @@ async fn bounded_slow_peers(kind: &str) {
     let port = reserved.local_addr().unwrap().port();
     drop(reserved);
     let solver: Arc<dyn Solver> = match kind {
-        "http" => Arc::new(Http01Solver::with_limits(port, 2, Duration::from_secs(10)).unwrap()),
-        "tls" => Arc::new(TlsAlpn01Solver::with_limits(port, 2, Duration::from_secs(10)).unwrap()),
+        "http" => Arc::new(
+            Http01Solver::with_limits(port, 2, Duration::from_secs(10))
+                .unwrap()
+                .with_listen_host("127.0.0.1"),
+        ),
+        "tls" => Arc::new(
+            TlsAlpn01Solver::with_limits(port, 2, Duration::from_secs(10))
+                .unwrap()
+                .with_listen_host("127.0.0.1"),
+        ),
         _ => unreachable!(),
     };
-    // Keep paused time runnable while real loopback IO is scheduled. Otherwise
-    // the runtime could auto-advance a deadline before the peer is connected.
-    tokio::time::pause();
-    let runnable = tokio::spawn(async {
-        loop {
-            tokio::task::yield_now().await;
-        }
-    });
     solver
         .present("first-bounds.example", "first", "first.thumb")
         .await
@@ -121,15 +121,29 @@ async fn bounded_slow_peers(kind: &str) {
         .present("second-bounds.example", "second", "second.thumb")
         .await
         .unwrap();
+    // Start with real time so the HTTP solver can complete its bind retry.
+    // Keep paused time runnable while real loopback IO is scheduled. Otherwise
+    // the runtime could auto-advance a deadline before the peer is connected.
+    tokio::time::pause();
+    let runnable = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
     let mut slow = Vec::new();
     for _ in 0..2 {
         slow.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
     }
+    let admission_deadline = Instant::now() + Duration::from_secs(5);
     while tokio::runtime::Handle::current()
         .metrics()
         .num_alive_tasks()
         < baseline + 4
     {
+        assert!(
+            Instant::now() < admission_deadline,
+            "{kind} challenge listener did not admit both slow peers",
+        );
         tokio::task::yield_now().await;
     }
     let owned_kind = kind.to_owned();
