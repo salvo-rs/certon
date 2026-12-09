@@ -260,15 +260,14 @@ async fn canonical_urls_and_versioned_paths_keep_legacy_slugs_distinct() {
     );
     let new_lock = format!("acme_account_{first}");
     let old_lock = format!("acme_account_{old_slug}");
-    storage.lock(&new_lock).await.unwrap();
-    assert!(
-        storage
-            .try_lock(&old_lock, std::time::Duration::from_secs(2))
-            .await
-            .unwrap()
-    );
-    storage.unlock(&old_lock).await.unwrap();
-    storage.unlock(&new_lock).await.unwrap();
+    let new_token = storage.lock(&new_lock).await.unwrap();
+    let old_token = storage
+        .try_lock(&old_lock, std::time::Duration::from_secs(2))
+        .await
+        .unwrap()
+        .expect("distinct legacy lock should be acquired");
+    storage.unlock(&old_lock, &old_token).await.unwrap();
+    storage.unlock(&new_lock, &new_token).await.unwrap();
 }
 
 struct ReceiptStorage {

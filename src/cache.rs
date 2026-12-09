@@ -386,8 +386,8 @@ impl CachedCertificate {
 
 fn renewal_urgency_key(
     cert: &Certificate,
-    now: DateTime<Utc>,
-) -> (u8, DateTime<Utc>, DateTime<Utc>) {
+    now: OffsetDateTime,
+) -> (u8, OffsetDateTime, OffsetDateTime) {
     let expired_rank = u8::from(cert.not_after > now);
     let effective_due = cert
         .ari
@@ -1014,7 +1014,7 @@ impl CertCache {
     /// ordered by urgency (expired first, then earliest ARI selected time or `not_after`).
     pub(crate) fn renewal_snapshot(&self) -> Vec<(Arc<Certificate>, Option<String>)> {
         let state = self.state.read().unwrap_or_else(|error| error.into_inner());
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let mut snapshot: Vec<_> = state
             .managed_hashes
             .iter()
