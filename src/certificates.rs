@@ -586,9 +586,10 @@ fn currently_in_renewal_window_at(
 /// `not_after` is included by truncating to the second and adding one
 /// second.
 fn expires_at(not_after: OffsetDateTime) -> OffsetDateTime {
-    // Truncate sub-second precision, then add 1 second.
+    // Truncate sub-second precision, then add 1 second (saturating at the
+    // maximum representable timestamp, e.g. 9999-12-31T23:59:59Z).
     let truncated = not_after.replace_nanosecond(0).unwrap_or(not_after);
-    truncated + TimeDuration::seconds(1)
+    truncated.saturating_add(TimeDuration::seconds(1))
 }
 
 // ---------------------------------------------------------------------------
@@ -1232,6 +1233,14 @@ mod tests {
         let t = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
         let exp = expires_at(t);
         assert_eq!(exp - t, TimeDuration::seconds(1));
+    }
+
+    #[test]
+    fn expires_at_saturates_at_max_date_limit() {
+        // 9999-12-31T23:59:59Z — maximum valid X.509 GeneralizedTime second.
+        let max_second = OffsetDateTime::from_unix_timestamp(253_402_300_799).unwrap();
+        let exp = expires_at(max_second);
+        assert!(exp >= max_second);
     }
 
     #[test]
