@@ -274,6 +274,8 @@ struct CachedCertificate {
     ocsp_retry_after: Option<OffsetDateTime>,
     // Confirmed, unchanged responder successes, separate from public metadata.
     ocsp_unchanged_refreshes: u8,
+    // Consecutive OCSP refresh failures without a valid Good/Revoked response.
+    ocsp_failures: u32,
     must_staple: bool,
     managed_index: Option<usize>,
     ari_unpersisted: Option<Option<String>>,
@@ -397,12 +399,27 @@ impl CachedCertificate {
     }
 }
 
+fn renewal_urgency_key(
+    cert: &Certificate,
+    leaf: Option<&str>,
+    ari: Option<&crate::RenewalInfo>,
+    now: OffsetDateTime,
+) -> (u8, OffsetDateTime, OffsetDateTime) {
+    let expired_rank = u8::from(cert.not_after > now);
+    let effective_due = leaf
+        .zip(ari)
+        .and_then(|(leaf, info)| crate::ari::selected_time_for_leaf(leaf, info))
+        .map_or(cert.not_after, |ari| ari.min(cert.not_after));
+    (expired_rank, effective_due, cert.not_after)
+}
+
 // Only confirmed, unchanged Good responses far from expiry use the longer
-// retry. Errors/cached fallbacks/changed responses retain the short deadline.
+// retry. Errors/cached fallbacks/changed responses back off exponentially.
 fn ocsp_retry_delay(
     now: OffsetDateTime,
     validity: Option<OcspValidity>,
     unchanged_refreshes: u8,
+    ocsp_failures: u32,
     jitter_percent: u32,
 ) -> TimeDuration {
     if let Some(validity) = validity
@@ -415,10 +432,21 @@ fn ocsp_retry_delay(
             .min(remaining / 8)
             .min((remaining - TimeDuration::hours(1)).max(TimeDuration::seconds(1)));
     }
-    validity.map_or(TimeDuration::seconds(30), |validity| {
-        ((validity.expires_at - now) / 2_i32)
-            .clamp(TimeDuration::seconds(1), TimeDuration::seconds(30))
-    })
+    validity.map_or_else(
+        || {
+            const FAILURE_BACKOFF_SECS: [i64; 6] = [30, 60, 120, 300, 900, 3600];
+            if ocsp_failures == 0 {
+                TimeDuration::seconds(30)
+            } else {
+                let secs = FAILURE_BACKOFF_SECS[ocsp_failures.saturating_sub(1).min(5) as usize];
+                TimeDuration::seconds(secs) * jitter_percent.clamp(80, 100) as i32 / 100_i32
+            }
+        },
+        |validity| {
+            ((validity.expires_at - now) / 2_i32)
+                .clamp(TimeDuration::seconds(1), TimeDuration::seconds(30))
+        },
+    )
 }
 
 /// Renewal policy at the OCSP update's cache linearization point.
@@ -919,6 +947,7 @@ impl CacheState {
                 ocsp_validity: key.validity,
                 ocsp_retry_after: retry_after,
                 ocsp_unchanged_refreshes: 0,
+                ocsp_failures: 0,
                 must_staple: key.must_staple,
                 managed_index,
                 ari_unpersisted: None,
@@ -1168,12 +1197,12 @@ impl CertCache {
         })
     }
 
-    /// Renewal retry identities reuse hashes prepared during publication.
+    /// Snapshot the cached renewal identities in urgency order.
     pub(crate) fn renewal_snapshot(
         &self,
     ) -> Vec<(Arc<Certificate>, Option<String>, Option<crate::RenewalInfo>)> {
         let state = self.state.read().unwrap_or_else(|error| error.into_inner());
-        state
+        let mut snapshot: Vec<_> = state
             .managed_hashes
             .iter()
             .filter_map(|hash| state.certificates.get(hash))
@@ -1184,7 +1213,13 @@ impl CertCache {
                     entry.ari.clone(),
                 )
             })
-            .collect()
+            .collect();
+        drop(state);
+        let now = OffsetDateTime::now_utc();
+        snapshot.sort_by_cached_key(|(cert, leaf, ari)| {
+            renewal_urgency_key(cert, leaf.as_deref(), ari.as_ref(), now)
+        });
+        snapshot
     }
 
     pub(crate) fn subscribe_ari(&self) -> watch::Receiver<u64> {
@@ -1899,6 +1934,15 @@ impl CertCache {
                         });
                         current.ocsp_validity = validity;
                     }
+                    if keep_revoked
+                        || !was_scheduled
+                        || current.certificate.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked)
+                        || current.ocsp_validity.is_some()
+                    {
+                        current.ocsp_failures = 0;
+                    } else {
+                        current.ocsp_failures = current.ocsp_failures.saturating_add(1);
+                    }
                     // Even a rejected stale response consumed a refresh attempt. Keep
                     // sticky revocation, but move its due timer forward to avoid an
                     // immediate retry loop when the responder fails or returns Good.
@@ -1911,6 +1955,7 @@ impl CertCache {
                             now,
                             validity,
                             current.ocsp_unchanged_refreshes,
+                            current.ocsp_failures,
                             rand::rng().random_range(80..=100),
                         );
                         Some(now + delay)
@@ -3723,6 +3768,27 @@ pub(crate) mod tests {
 
         let found = cache.get_by_name("example.com").await.unwrap();
         assert_eq!(found.hash, "long");
+    }
+
+    #[test]
+    fn renewal_urgency_uses_the_cached_ari_window() {
+        let now = OffsetDateTime::now_utc();
+        let mut certificate = make_cert(&["example.com"], "leaf-chain", true);
+        certificate.not_after = now + TimeDuration::days(30);
+        assert!(certificate.ari.is_none());
+
+        let renewal = crate::RenewalInfo {
+            suggested_window: Some(crate::acme_client::RenewalWindow {
+                start: "2000-01-01T00:00:00Z".into(),
+                end: "9999-01-01T00:00:00Z".into(),
+            }),
+            selected_time: Some(now),
+            ..Default::default()
+        };
+        assert_eq!(
+            renewal_urgency_key(&certificate, Some("leaf"), Some(&renewal), now),
+            (1, now, certificate.not_after)
+        );
     }
 
     #[tokio::test]

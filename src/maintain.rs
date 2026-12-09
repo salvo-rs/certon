@@ -602,6 +602,7 @@ async fn run_forced_renewals(
     cache: &CertCache,
     renew: &ReasonedRenewFn,
     observed: Option<&ObservedRenewFn>,
+    backoff: Option<(&Arc<CertCache>, &Arc<RenewalBackoff>)>,
     mut receiver: tokio::sync::mpsc::Receiver<ForcedRenewal>,
 ) {
     let mut running: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> =
@@ -614,27 +615,67 @@ async fn run_forced_renewals(
         tokio::select! {
             request = receiver.recv(), if !closed && running.len() < FORCED_RENEWAL_CONCURRENCY => {
                 match request {
-                    Some(request) => running.push(Box::pin(async move {
-                        // Keep deduplication until the callback future is dropped,
-                        // including cancellation and unwinding.
-                        let _tracked = request._tracked;
-                        let Some(current) = cache.get_by_hash(&request.hash).await else { return };
-                        if !current.managed
-                            || current.ocsp_status != Some(ocsp::OcspStatus::Revoked)
-                            || current.names.first() != Some(&request.domain)
-                            || crate::storage::certificate_leaf_hash(&current).unwrap_or_default() != request.leaf_hash
-                        {
-                            return;
-                        }
-                        let result = match observed {
-                            Some(observed) => observed(request.domain.clone(), request.leaf_hash).await,
-                            None => renew(request.domain.clone(), RenewalReason::Revoked).await,
+                    Some(request) => {
+                        let attempt = if let Some((arc_cache, backoff)) = backoff {
+                            let Some(current) = cache.get_by_hash(&request.hash).await else {
+                                continue;
+                            };
+                            let identity = RenewalIdentity::with_leaf(&current, Some(request.leaf_hash.clone()));
+                            let Some(attempt) = backoff.reserve(arc_cache, identity) else {
+                                continue;
+                            };
+                            Some(attempt)
+                        } else {
+                            None
                         };
-                        match result {
-                            Ok(()) => info!(name = %request.domain, "maintenance: revoked certificate force-renewal finished"),
-                            Err(error) => error!(name = %request.domain, %error, "maintenance: revoked certificate force-renewal failed"),
-                        }
-                    })),
+                        running.push(Box::pin(async move {
+                            // Keep deduplication until the callback future is dropped,
+                            // including cancellation and unwinding.
+                            let _tracked = request._tracked;
+                            let mut attempt = attempt;
+                            if let Some(attempt) = attempt.as_mut()
+                                && !attempt.begin()
+                            {
+                                return;
+                            }
+                            let Some(current) = cache.get_by_hash(&request.hash).await else {
+                                if let Some(attempt) = attempt.as_mut() {
+                                    attempt.success = true;
+                                }
+                                return;
+                            };
+                            if !current.managed
+                                || current.ocsp_status != Some(ocsp::OcspStatus::Revoked)
+                                || current.names.first() != Some(&request.domain)
+                                || crate::storage::certificate_leaf_hash(&current).unwrap_or_default() != request.leaf_hash
+                            {
+                                if let Some(attempt) = attempt.as_mut() {
+                                    attempt.success = true;
+                                }
+                                return;
+                            }
+                            let result = match observed {
+                                Some(observed) => observed(request.domain.clone(), request.leaf_hash).await,
+                                None => renew(request.domain.clone(), RenewalReason::Revoked).await,
+                            };
+                            match result {
+                                Ok(()) => {
+                                    if let Some(attempt) = attempt.as_mut() {
+                                        attempt.success = true;
+                                    }
+                                    info!(name = %request.domain, "maintenance: revoked certificate force-renewal finished");
+                                }
+                                Err(error) => {
+                                    if let Some(attempt) = attempt.as_mut()
+                                        && !crate::async_jobs::should_retry(&error)
+                                    {
+                                        attempt.permanent = true;
+                                    }
+                                    error!(name = %request.domain, %error, "maintenance: revoked certificate force-renewal failed");
+                                }
+                            }
+                        }));
+                    }
                     None => closed = true,
                 }
             }
@@ -790,16 +831,25 @@ async fn maintenance_loop_with_recovery(
     policy: RenewalPolicy,
     intervals: IntervalSource,
 ) {
+    let backoff = Arc::new(RenewalBackoff::with_intervals(intervals.clone()));
     loop {
         let cache_clone = Arc::clone(&cache);
         let config_clone = config.clone();
         let policy_clone = policy.clone();
         let intervals = intervals.clone();
+        let backoff_clone = Arc::clone(&backoff);
 
         let inner_maintenance = cache_clone.maintenance_guard();
         let task = tokio::task::spawn(async move {
             let _maintenance = inner_maintenance;
-            maintenance_loop(cache_clone, config_clone, policy_clone, intervals).await;
+            maintenance_loop(
+                cache_clone,
+                config_clone,
+                policy_clone,
+                intervals,
+                backoff_clone,
+            )
+            .await;
         });
         // Aborting this outer task must not detach the inner maintenance loop.
         struct AbortOnDrop(tokio::task::AbortHandle);
@@ -848,6 +898,7 @@ async fn maintenance_loop(
     config: MaintenanceConfig,
     policy: RenewalPolicy,
     intervals: IntervalSource,
+    backoff: Arc<RenewalBackoff>,
 ) {
     let mut stop_rx = cache.subscribe_stop();
     if *stop_rx.borrow() {
@@ -861,6 +912,7 @@ async fn maintenance_loop(
         &cache,
         policy.renew.as_ref(),
         policy.observed_renew.as_deref(),
+        Some((&cache, &backoff)),
         force_receiver,
     );
 
@@ -873,7 +925,6 @@ async fn maintenance_loop(
     // for admission for a long time without starving the OCSP ticker.
     let renewals = async {
         let mut ari_changed = cache.subscribe_ari();
-        let backoff = Arc::new(RenewalBackoff::with_intervals(intervals));
         loop {
             // Subscribe before inspecting deadlines. Completion only asks us
             // to recalculate this timer; it does not rescan every certificate.
@@ -1397,7 +1448,7 @@ async fn update_ocsp_staples(
     };
     tokio::join!(
         refresh,
-        run_forced_renewals(cache, renew_func, None, receiver)
+        run_forced_renewals(cache, renew_func, None, None, receiver)
     );
 }
 
@@ -1464,6 +1515,23 @@ async fn refresh_ocsp_certificate(
 ) {
     let first_name = cert.names.first().cloned().unwrap_or_default();
     let old_hash = cert.hash.clone();
+
+    if cert.ocsp_status == Some(ocsp::OcspStatus::Revoked) {
+        debug!(
+            name = %first_name,
+            hash = %old_hash,
+            "maintenance: skipping OCSP network poll for sticky revoked leaf",
+        );
+        if let Some(current) = cache
+            .update_ocsp_after_refresh(&old_hash, Some(ocsp::OcspStatus::Revoked), None, None)
+            .await
+            && config.replace_revoked
+            && current.managed
+        {
+            forced.try_submit(&cert, current.first_name);
+        }
+        return;
+    }
 
     debug!(
         name = %first_name,
@@ -2025,11 +2093,11 @@ mod tests {
         async fn stat(&self, key: &str) -> Result<crate::storage::KeyInfo> {
             self.files.stat(key).await
         }
-        async fn lock(&self, name: &str) -> Result<()> {
+        async fn lock(&self, name: &str) -> Result<crate::LockToken> {
             self.files.lock(name).await
         }
-        async fn unlock(&self, name: &str) -> Result<()> {
-            self.files.unlock(name).await
+        async fn unlock(&self, name: &str, token: &crate::LockToken) -> Result<()> {
+            self.files.unlock(name, token).await
         }
     }
 
@@ -2515,7 +2583,7 @@ mod tests {
             )
             .await;
             drop(forced);
-            run_forced_renewals(&cache, renew.as_ref(), None, receiver).await;
+            run_forced_renewals(&cache, renew.as_ref(), None, None, receiver).await;
             let actual = cache.get_by_hash(&hash).await.unwrap();
             assert_eq!(actual.ocsp_status, Some(ocsp::OcspStatus::Revoked));
             assert!(actual.ocsp_response.is_none());
@@ -2971,11 +3039,11 @@ mod tests {
         async fn stat(&self, key: &str) -> Result<crate::storage::KeyInfo> {
             self.files.stat(key).await
         }
-        async fn lock(&self, name: &str) -> Result<()> {
+        async fn lock(&self, name: &str) -> Result<crate::LockToken> {
             self.files.lock(name).await
         }
-        async fn unlock(&self, name: &str) -> Result<()> {
-            self.files.unlock(name).await
+        async fn unlock(&self, name: &str, token: &crate::LockToken) -> Result<()> {
+            self.files.unlock(name, token).await
         }
     }
 
@@ -3100,10 +3168,10 @@ mod tests {
         async fn stat(&self, _key: &str) -> Result<crate::storage::KeyInfo> {
             Err(crate::error::StorageError::NotFound("not found".into()).into())
         }
-        async fn lock(&self, _name: &str) -> Result<()> {
-            Ok(())
+        async fn lock(&self, _name: &str) -> Result<crate::LockToken> {
+            Ok(crate::LockToken::new())
         }
-        async fn unlock(&self, _name: &str) -> Result<()> {
+        async fn unlock(&self, _name: &str, _: &crate::LockToken) -> Result<()> {
             Ok(())
         }
     }
