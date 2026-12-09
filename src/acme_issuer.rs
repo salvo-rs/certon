@@ -195,6 +195,13 @@ pub trait CertIssuer: Send + Sync {
         Ok(None)
     }
 
+    /// Return the optional check to run before issuing or renewing a certificate.
+    ///
+    /// Implementors of [`PreChecker`] can return `Some(self)` to opt in.
+    fn as_pre_checker(&self) -> Option<&dyn PreChecker> {
+        None
+    }
+
     /// Return this issuer as a [`Revoker`], if it supports certificate
     /// revocation.
     ///
