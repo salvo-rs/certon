@@ -630,9 +630,10 @@ impl AcmeIssuerBuilder {
 
         let http01_solver = self.http01_solver.or_else(|| {
             if !self.disable_http_challenge
-                && let Some(port) = self.alt_http_port
+                && (self.alt_http_port.is_some() || self.listen_host.is_some())
             {
-                let mut solver = crate::solvers::Http01Solver::new(port);
+                let mut solver =
+                    crate::solvers::Http01Solver::new(self.alt_http_port.unwrap_or(80));
                 if let Some(ref host) = self.listen_host {
                     solver = solver.with_listen_host(host);
                 }
@@ -644,9 +645,10 @@ impl AcmeIssuerBuilder {
 
         let tlsalpn01_solver = self.tlsalpn01_solver.or_else(|| {
             if !self.disable_tlsalpn_challenge
-                && let Some(port) = self.alt_tlsalpn_port
+                && (self.alt_tlsalpn_port.is_some() || self.listen_host.is_some())
             {
-                let mut solver = crate::solvers::TlsAlpn01Solver::new(port);
+                let mut solver =
+                    crate::solvers::TlsAlpn01Solver::new(self.alt_tlsalpn_port.unwrap_or(443));
                 if let Some(ref host) = self.listen_host {
                     solver = solver.with_listen_host(host);
                 }

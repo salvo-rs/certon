@@ -260,7 +260,7 @@ async fn redirect_exchange<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(n) => request.extend_from_slice(&chunk[..n]),
         }
     };
-    let response = match parse_redirect_action(&request[..header_end], handler) {
+    let response = match redirect_action(&request[..header_end], handler).await {
         Ok(RedirectAction::Challenge(key_auth)) => format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{key_auth}",
             key_auth.len()
@@ -284,13 +284,23 @@ enum RedirectAction {
 
 #[cfg(test)]
 fn parse_redirect_request(request: &[u8], handler: &HttpsRedirectHandler) -> Result<String> {
-    match parse_redirect_action(request, handler)? {
-        RedirectAction::Redirect(location) => Ok(location),
-        RedirectAction::Challenge(key_auth) => Ok(key_auth),
-    }
+    let (host, path, _) = parse_request(request)?;
+    handler.try_redirect_url(host, path)
 }
 
-fn parse_redirect_action(request: &[u8], handler: &HttpsRedirectHandler) -> Result<RedirectAction> {
+async fn redirect_action(request: &[u8], handler: &HttpsRedirectHandler) -> Result<RedirectAction> {
+    let (host, path, challenge_token) = parse_request(request)?;
+    if let Some(token) = challenge_token
+        && let Some(key_auth) = crate::solvers::wait_for_active_challenge(token).await
+    {
+        return Ok(RedirectAction::Challenge(key_auth));
+    }
+    handler
+        .try_redirect_url(host, path)
+        .map(RedirectAction::Redirect)
+}
+
+fn parse_request(request: &[u8]) -> Result<(&str, &str, Option<&str>)> {
     let bad_request = || Error::Config("invalid HTTP redirect request".into());
     let header_end = request
         .windows(4)
@@ -366,15 +376,12 @@ fn parse_redirect_action(request: &[u8], handler: &HttpsRedirectHandler) -> Resu
     if version == b"HTTP/1.1" && host.is_none() {
         return Err(bad_request());
     }
-    if method == b"GET"
-        && let Some(token) = crate::http_handler::extract_challenge_token(path)
-        && let Some(key_auth) = crate::solvers::get_active_challenge(token)
-    {
-        return Ok(RedirectAction::Challenge(key_auth));
-    }
-    handler
-        .try_redirect_url(host.unwrap_or(""), path)
-        .map(RedirectAction::Redirect)
+    let token = if method == b"GET" {
+        crate::http_handler::extract_challenge_token(path)
+    } else {
+        None
+    };
+    Ok((host.unwrap_or(""), path, token))
 }
 
 /// Convenience function: start an HTTP→HTTPS redirect server on `bind_addr`.

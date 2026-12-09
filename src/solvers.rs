@@ -289,6 +289,14 @@ pub fn get_active_challenge(identifier: &str) -> Option<String> {
     }
 }
 
+pub(crate) async fn wait_for_active_challenge(identifier: &str) -> Option<String> {
+    active_challenges()
+        .read()
+        .await
+        .get(identifier)
+        .map(|owner| owner.key_auth.clone())
+}
+
 /// The caller holds the registry write guard while updating the local map,
 /// so cancellation cannot split cleanup/publication between the two records.
 fn unregister_active_challenge_if_matching(
@@ -392,20 +400,12 @@ async fn bind_challenge_listeners(
             let bound_port = v4.local_addr().map(|a| a.port()).unwrap_or(port);
             let v4_bound = format!("0.0.0.0:{bound_port}");
             let v6_addr = format!("[::]:{bound_port}");
-            match TcpListener::bind(&v6_addr).await {
+            match bind_ipv6_only(bound_port) {
                 Ok(v6) => Ok((vec![v4, v6], format!("{v6_addr} + {v4_bound}"))),
-                Err(v6_err) if v6_err.kind() == std::io::ErrorKind::AddrInUse => {
-                    // On dual-stack systems (e.g. Linux with IPV6_V6ONLY=0), binding
-                    // `[::]:port` covers both IPv6 and IPv4 and collides with an existing
-                    // IPv4 listener on the same port. Drop `v4` and retry `[::]:port` so
-                    // dual-stack succeeds while true `[::]:port` conflicts still fail.
-                    drop(v4);
-                    match TcpListener::bind(&v6_addr).await {
-                        Ok(v6) => Ok((vec![v6], v6_addr)),
-                        Err(err) => Err(err),
-                    }
+                Err(error) => {
+                    debug!(%error, "could not bind IPv6 challenge listener; keeping IPv4");
+                    Ok((vec![v4], v4_bound))
                 }
-                Err(_) => Ok((vec![v4], v4_bound)),
             }
         }
         Err(v4_err) if v4_err.kind() == std::io::ErrorKind::AddrInUse => Err(v4_err),
@@ -417,6 +417,19 @@ async fn bind_challenge_listeners(
             }
         }
     }
+}
+
+// Binding a separate IPv6-only socket avoids competing with the IPv4 socket
+// on systems whose IPv6 wildcard listeners accept IPv4 by default.
+fn bind_ipv6_only(port: u16) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::from(([0; 8], port)).into())?;
+    socket.listen(128)?;
+    TcpListener::from_std(socket.into())
 }
 
 /// **Important**: Port 80 must be reachable from the internet for the ACME
@@ -2051,6 +2064,28 @@ mod tests {
             );
             solver.cleanup(&new, "new", "new.thumb").await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ipv6_port_conflict_keeps_ipv4_challenge_listener() {
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        let Ok(occupied) = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)) else {
+            return;
+        };
+        occupied.set_only_v6(true).unwrap();
+        if let Err(error) = occupied.bind(&SocketAddr::from(([0; 8], 0)).into()) {
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
+            return;
+        }
+        occupied.listen(1).unwrap();
+        let port = occupied.local_addr().unwrap().as_socket().unwrap().port();
+        let (listeners, _) = bind_challenge_listeners(None, port).await.unwrap();
+        assert_eq!(listeners.len(), 1);
+        assert!(listeners[0].local_addr().unwrap().is_ipv4());
+        TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
