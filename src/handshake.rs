@@ -181,7 +181,7 @@ pub struct CertResolver {
     fallback_server_name: Option<String>,
 
     /// Challenge certificates for TLS-ALPN-01 validation, keyed by domain name.
-    acme_challenges: Arc<RwLock<HashMap<String, Arc<CertifiedKey>>>>,
+    acme_challenges: Arc<RwLock<HashMap<String, ChallengeCertEntry>>>,
 
     /// Bounded, single-flight background work with retry cooldowns.
     pending_obtains: Arc<Mutex<BackgroundTasks>>,
@@ -320,7 +320,7 @@ impl CertResolver {
             .unwrap_or_else(|e| e.into_inner());
         challenges.insert(
             crate::challenge::tls_alpn_server_name(&domain).to_lowercase(),
-            cert,
+            ChallengeCertEntry { cert, owner: None },
         );
     }
 
@@ -331,6 +331,49 @@ impl CertResolver {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         challenges.remove(&crate::challenge::tls_alpn_server_name(domain).to_lowercase());
+    }
+
+    pub(crate) fn set_owned_challenge_cert(
+        &self,
+        domain: &str,
+        cert: Arc<CertifiedKey>,
+        token: &str,
+        key_auth: &str,
+    ) {
+        let mut challenges = self
+            .acme_challenges
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        challenges.insert(
+            crate::challenge::tls_alpn_server_name(domain).to_lowercase(),
+            ChallengeCertEntry {
+                cert,
+                owner: Some((token.to_owned(), key_auth.to_owned())),
+            },
+        );
+    }
+
+    /// Atomically remove the challenge certificate only when its resolver-wide
+    /// owner matches `(token, key_auth)`.
+    pub(crate) fn remove_owned_challenge_cert(
+        &self,
+        domain: &str,
+        token: &str,
+        key_auth: &str,
+    ) -> bool {
+        let key = crate::challenge::tls_alpn_server_name(domain).to_lowercase();
+        let mut challenges = self
+            .acme_challenges
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let matches = challenges
+            .get(&key)
+            .and_then(|entry| entry.owner.as_ref())
+            .is_some_and(|(t, ka)| t == token && ka == key_auth);
+        if matches {
+            challenges.remove(&key);
+        }
+        matches
     }
 
     /// Set the default (fallback) certificate.
@@ -607,8 +650,13 @@ impl CertResolver {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&name.to_lowercase())
-            .cloned()
+            .map(|entry| Arc::clone(&entry.cert))
     }
+}
+
+struct ChallengeCertEntry {
+    cert: Arc<CertifiedKey>,
+    owner: Option<(String, String)>,
 }
 
 // A handshake never queues unlimited work. The per-key cooldown also covers

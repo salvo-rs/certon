@@ -1044,16 +1044,12 @@ impl rustls::server::ResolvesServerCert for ChallengeCertResolver {
 #[derive(Debug, Clone)]
 pub struct EmbeddedTlsAlpn01Solver {
     resolver: Arc<crate::handshake::CertResolver>,
-    owners: Arc<SyncRwLock<HashMap<String, ChallengeOwner>>>,
 }
 
 impl EmbeddedTlsAlpn01Solver {
     /// Create a new embedded TLS-ALPN-01 solver backed by `resolver`.
     pub fn new(resolver: Arc<crate::handshake::CertResolver>) -> Self {
-        Self {
-            resolver,
-            owners: Arc::new(SyncRwLock::new(HashMap::new())),
-        }
+        Self { resolver }
     }
 }
 
@@ -1071,13 +1067,7 @@ impl Solver for EmbeddedTlsAlpn01Solver {
 
         let mut registry = active_challenges().write().await;
         self.resolver
-            .set_challenge_cert(domain.to_owned(), cert)
-            .await;
-        let server_name = crate::challenge::tls_alpn_server_name(domain).to_lowercase();
-        self.owners
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(server_name, ChallengeOwner::new(token, key_auth));
+            .set_owned_challenge_cert(domain, cert, token, key_auth);
         registry.insert(domain.to_owned(), ChallengeOwner::new(token, key_auth));
         debug!(domain, "embedded TLS-ALPN-01 challenge presented");
         Ok(())
@@ -1088,24 +1078,11 @@ impl Solver for EmbeddedTlsAlpn01Solver {
             .parse::<std::net::IpAddr>()
             .map_or_else(|_| domain.to_owned(), |address| address.to_string());
         let domain = identifier.as_str();
-        let server_name = crate::challenge::tls_alpn_server_name(domain).to_lowercase();
 
-        let should_remove = {
-            let mut registry = active_challenges().write().await;
-            let mut owners = self.owners.write().unwrap_or_else(|e| e.into_inner());
-            let matched = owners
-                .get(&server_name)
-                .is_some_and(|owner| owner.matches(token, key_auth));
-            if matched {
-                owners.remove(&server_name);
-            }
-            unregister_active_challenge_if_matching(&mut registry, domain, token, key_auth);
-            matched
-        };
-
-        if should_remove {
-            self.resolver.remove_challenge_cert(domain).await;
-        }
+        let mut registry = active_challenges().write().await;
+        self.resolver
+            .remove_owned_challenge_cert(domain, token, key_auth);
+        unregister_active_challenge_if_matching(&mut registry, domain, token, key_auth);
         Ok(())
     }
 }
@@ -1263,25 +1240,24 @@ impl Solver for Dns01Solver {
         let dns_name = self.dns_name(domain);
         let txt_value = challenge_record_value(key_auth);
 
-        // Determine the zone for this domain.
-        let zone = find_zone_by_fqdn_with_resolvers(&dns_name, self.resolvers.as_deref())
+        // Determine the zone and resolved target FQDN (following CNAME delegation).
+        let resolved = find_zone_by_fqdn_with_resolvers(&dns_name, self.resolvers.as_deref())
             .await?
             .ok_or_else(|| Error::Other(format!("could not determine DNS zone for {dns_name}")))?;
+        let zone = resolved.zone;
 
-        // Compute the relative record name within the zone.
-        let dns_name_fqdn = if dns_name.ends_with('.') {
-            dns_name.clone()
-        } else {
-            format!("{dns_name}.")
-        };
-        let relative_name = dns_name_fqdn
+        // Compute the relative record name within the resolved zone from the
+        // resolved challenge target FQDN.
+        let relative_name = resolved
+            .fqdn
             .strip_suffix(&zone)
-            .unwrap_or(&dns_name)
+            .unwrap_or(&resolved.fqdn)
             .trim_end_matches('.')
             .to_string();
 
         debug!(
             dns_name = %dns_name,
+            resolved_fqdn = %resolved.fqdn,
             zone = %zone,
             relative_name = %relative_name,
             "creating DNS TXT record for ACME challenge"
@@ -2259,6 +2235,69 @@ mod tests {
             .unwrap();
         let (client_io2, server_io2) = tokio::io::duplex(64 * 1024);
         let server_name2 = rustls::pki_types::ServerName::try_from("embedded.example.com").unwrap();
+        let (server_res2, _client_res2) = tokio::join!(
+            acceptor.accept(server_io2),
+            connector.connect(server_name2, client_io2)
+        );
+        assert!(server_res2.is_err());
+    }
+
+    #[tokio::test]
+    async fn embedded_tls_alpn01_stale_cleanup_across_solvers_keeps_replacement_cert() {
+        crate::install_default_crypto_provider();
+        let cache = crate::CertCache::new(crate::CacheOptions::default());
+        let resolver = Arc::new(crate::CertResolver::new(cache));
+        let solver_a = EmbeddedTlsAlpn01Solver::new(Arc::clone(&resolver));
+        let solver_b = EmbeddedTlsAlpn01Solver::new(Arc::clone(&resolver));
+
+        solver_a
+            .present("shared-embedded.example.com", "old-tok", "old-tok.thumb")
+            .await
+            .unwrap();
+        solver_b
+            .present("shared-embedded.example.com", "new-tok", "new-tok.thumb")
+            .await
+            .unwrap();
+
+        // Solver A cleaning up its older authorization must not delete solver B's cert.
+        solver_a
+            .cleanup("shared-embedded.example.com", "old-tok", "old-tok.thumb")
+            .await
+            .unwrap();
+
+        let mut server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(
+                Arc::clone(&resolver) as Arc<dyn rustls::server::ResolvesServerCert>
+            );
+        server_config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        let mut client_config = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        client_config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_name =
+            rustls::pki_types::ServerName::try_from("shared-embedded.example.com").unwrap();
+        let (server_res, client_res) = tokio::join!(
+            acceptor.accept(server_io),
+            connector.connect(server_name, client_io)
+        );
+        server_res.unwrap();
+        client_res.unwrap();
+
+        // Only solver B's matching cleanup removes the replacement certificate.
+        solver_b
+            .cleanup("shared-embedded.example.com", "new-tok", "new-tok.thumb")
+            .await
+            .unwrap();
+        let (client_io2, server_io2) = tokio::io::duplex(64 * 1024);
+        let server_name2 =
+            rustls::pki_types::ServerName::try_from("shared-embedded.example.com").unwrap();
         let (server_res2, _client_res2) = tokio::join!(
             acceptor.accept(server_io2),
             connector.connect(server_name2, client_io2)
