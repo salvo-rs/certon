@@ -35,7 +35,6 @@ use rcgen::{CertificateParams, CustomExtension, KeyPair as RcgenKeyPair, PKCS_EC
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring as crypto_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, oneshot};
@@ -680,7 +679,7 @@ impl TlsAlpn01Solver {
             .map_err(|e| Error::Other(format!("failed to create certificate params: {e}")))?;
 
         // Compute SHA-256(key_auth) for the acmeIdentifier extension value.
-        let digest = Sha256::digest(key_auth.as_bytes());
+        let digest = crate::crypto::sha256(key_auth.as_bytes());
 
         // The extension value is a DER-encoded ASN.1 OCTET STRING wrapping the
         // 32-byte SHA-256 digest:

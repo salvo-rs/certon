@@ -28,7 +28,10 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs as crypto_provider;
+use crypto_provider::digest::{SHA256, digest};
 use crypto_provider::rand::SystemRandom;
+#[cfg(feature = "aws-lc-rs")]
+use crypto_provider::signature::ECDSA_P521_SHA512_ASN1_SIGNING;
 use crypto_provider::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair,
 };
@@ -42,8 +45,8 @@ use rcgen::{
 use ring as crypto_provider;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // ---------------------------------------------------------------------------
 // Crypto-provider compatibility wrappers
@@ -125,9 +128,10 @@ impl fmt::Display for KeyType {
 ///
 /// The key material is stored as a PKCS#8 DER-encoded byte vector so that
 /// every key type has a single canonical representation.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct PrivateKey {
     /// The algorithm that generated this key.
+    #[zeroize(skip)]
     key_type: KeyType,
     /// PKCS#8 v1/v2 DER-encoded private key bytes.
     #[serde(with = "base64_serde")]
@@ -314,36 +318,87 @@ where
         })?
 }
 
+/// Helper: map RSA modulus bit length to [`KeyType`].
+#[cfg(feature = "rsa-keys")]
+fn rsa_key_type_for_bits(bits: usize) -> KeyType {
+    if bits <= 2048 {
+        KeyType::Rsa2048
+    } else if bits <= 4096 {
+        KeyType::Rsa4096
+    } else {
+        KeyType::Rsa8192
+    }
+}
+
 /// Helper: generate an RSA private key as PKCS#8 DER.
-///
-/// Neither `ring` nor `aws-lc-rs` expose RSA key generation, so we
-/// delegate to the `rsa` crate and then serialise via `pkcs8`.
 #[cfg(feature = "rsa-keys")]
 fn generate_rsa_pkcs8(bits: usize) -> Result<Vec<u8>> {
-    use rsa::PrivateKey;
-    use rsa::pkcs8::EncodePrivateKey;
+    #[cfg(feature = "aws-lc-rs")]
+    {
+        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+        use aws_lc_rs::rsa::{KeyPair, KeySize};
 
-    let key = PrivateKey::new(&mut rand::rng(), bits)
-        .map_err(|e| CryptoError::KeyGeneration(format!("RSA-{bits}: {e}")))?;
-    let doc = key
-        .to_pkcs8_der()
-        .map_err(|e| CryptoError::KeyGeneration(format!("RSA-{bits} PKCS#8 encode: {e}")))?;
-    Ok(doc.as_bytes().to_vec())
+        let key_size = match bits {
+            2048 => KeySize::Rsa2048,
+            4096 => KeySize::Rsa4096,
+            8192 => KeySize::Rsa8192,
+            _ => {
+                return Err(CryptoError::KeyGeneration(format!(
+                    "unsupported RSA key size: {bits}"
+                ))
+                .into());
+            }
+        };
+        let kp = KeyPair::generate(key_size)
+            .map_err(|e| CryptoError::KeyGeneration(format!("RSA-{bits}: {e}")))?;
+        let doc: Pkcs8V1Der<'_> = kp
+            .as_der()
+            .map_err(|e| CryptoError::KeyGeneration(format!("RSA-{bits} PKCS#8 encode: {e}")))?;
+        Ok(doc.as_ref().to_vec())
+    }
+    #[cfg(all(not(feature = "aws-lc-rs"), feature = "rsa"))]
+    {
+        use rsa::PrivateKey;
+        use rsa::pkcs8::EncodePrivateKey;
+
+        let key = PrivateKey::new(&mut rand::rng(), bits)
+            .map_err(|e| CryptoError::KeyGeneration(format!("RSA-{bits}: {e}")))?;
+        let doc = key
+            .to_pkcs8_der()
+            .map_err(|e| CryptoError::KeyGeneration(format!("RSA-{bits} PKCS#8 encode: {e}")))?;
+        Ok(doc.as_bytes().to_vec())
+    }
+    #[cfg(all(not(feature = "aws-lc-rs"), not(feature = "rsa")))]
+    {
+        let _ = bits;
+        Err(CryptoError::KeyGeneration(
+            "RSA key generation with the `ring` backend requires the `rsa` feature (or enable `aws-lc-rs`)"
+                .into(),
+        )
+        .into())
+    }
 }
 
 /// Helper: generate an ECDSA P-521 private key as PKCS#8 DER.
-///
-/// The `ring` crate does not support P-521, so we use the `p521` crate
-/// from RustCrypto and encode via the `elliptic-curve` PKCS#8 support.
 fn generate_p521_pkcs8() -> Result<Vec<u8>> {
-    use p521::elliptic_curve::Generate;
-    use p521::elliptic_curve::pkcs8::EncodePrivateKey;
+    #[cfg(feature = "aws-lc-rs")]
+    {
+        let rng = SystemRandom::new();
+        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, &rng)
+            .map_err(|e| CryptoError::KeyGeneration(format!("ECDSA P-521: {e}")))?;
+        Ok(doc.as_ref().to_vec())
+    }
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+    {
+        use p521::elliptic_curve::Generate;
+        use p521::elliptic_curve::pkcs8::EncodePrivateKey;
 
-    let sk = p521::SecretKey::generate_from_rng(&mut rand::rng());
-    let doc = sk
-        .to_pkcs8_der()
-        .map_err(|e| CryptoError::KeyGeneration(format!("ECDSA P-521 PKCS#8 encode: {e}")))?;
-    Ok(doc.as_bytes().to_vec())
+        let sk = p521::SecretKey::generate_from_rng(&mut rand::rng());
+        let doc = sk
+            .to_pkcs8_der()
+            .map_err(|e| CryptoError::KeyGeneration(format!("ECDSA P-521 PKCS#8 encode: {e}")))?;
+        Ok(doc.as_bytes().to_vec())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -507,15 +562,32 @@ fn decode_ec_private_key(sec1_der: &[u8]) -> Result<PrivateKey> {
     })
 }
 
-/// Detect the EC curve from SEC 1 DER bytes by examining key length and
-/// optional parameters.
+/// Detect the EC curve from SEC 1 DER bytes by checking optional `[0]`
+/// parameters OID first, then falling back to private key scalar length.
 fn detect_ec_curve_from_sec1(sec1_der: &[u8]) -> KeyType {
     // Try parsing the SEC 1 structure to look for the parameters OID.
     if let Ok((_, parsed)) = x509_parser::der_parser::parse_der(sec1_der)
         && let Ok(seq) = parsed.as_sequence()
     {
         // seq[0] = version, seq[1] = private key octet string,
-        // seq[2..] = optional parameters/public key
+        // seq[2..] = optional [0] parameters / [1] publicKey.
+        for elem in seq.iter().skip(2) {
+            if elem.header.class() == x509_parser::der_parser::asn1_rs::Class::ContextSpecific
+                && elem.header.tag().0 == 0
+                && let Ok(params_der) = elem.as_slice()
+            {
+                if params_der == OID_P256 {
+                    return KeyType::EcdsaP256;
+                }
+                if params_der == OID_P384 {
+                    return KeyType::EcdsaP384;
+                }
+                if params_der == OID_P521 {
+                    return KeyType::EcdsaP521;
+                }
+            }
+        }
+
         if seq.len() > 1
             && let Ok(privkey_bytes) = seq[1].as_slice()
         {
@@ -615,10 +687,19 @@ fn validate_ec_key(pkcs8_der: &[u8], key_type: KeyType) -> Result<()> {
                 .map_err(|e| CryptoError::InvalidKey(format!("P-384 validation failed: {e}")))?;
         }
         KeyType::EcdsaP521 => {
-            // The `ring` crate does not support P-521; validate using the p521 crate.
-            use p521::elliptic_curve::pkcs8::DecodePrivateKey;
-            p521::SecretKey::from_pkcs8_der(pkcs8_der)
-                .map_err(|e| CryptoError::InvalidKey(format!("P-521 validation failed: {e}")))?;
+            #[cfg(feature = "aws-lc-rs")]
+            {
+                ecdsa_from_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, pkcs8_der).map_err(|e| {
+                    CryptoError::InvalidKey(format!("P-521 validation failed: {e}"))
+                })?;
+            }
+            #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+            {
+                use p521::elliptic_curve::pkcs8::DecodePrivateKey;
+                p521::SecretKey::from_pkcs8_der(pkcs8_der).map_err(|e| {
+                    CryptoError::InvalidKey(format!("P-521 validation failed: {e}"))
+                })?;
+            }
         }
         _ => {}
     }
@@ -628,31 +709,51 @@ fn validate_ec_key(pkcs8_der: &[u8], key_type: KeyType) -> Result<()> {
 /// Decode a PKCS#1 RSA private key and convert to PKCS#8 for internal storage.
 #[cfg(feature = "rsa-keys")]
 fn decode_rsa_private_key(pkcs1_der: &[u8]) -> Result<PrivateKey> {
-    use rsa::PrivateKey as RsaPrivateKey;
-    use rsa::pkcs1::DecodeRsaPrivateKey;
-    use rsa::pkcs8::EncodePrivateKey;
-    use rsa::traits::PublicKeyParts;
+    #[cfg(feature = "aws-lc-rs")]
+    {
+        use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+        use aws_lc_rs::rsa::KeyPair;
 
-    let rsa_key = RsaPrivateKey::from_pkcs1_der(pkcs1_der)
-        .map_err(|e| CryptoError::PemDecode(format!("invalid PKCS#1 RSA key: {e}")))?;
+        let rsa_key = KeyPair::from_der(pkcs1_der)
+            .map_err(|e| CryptoError::PemDecode(format!("invalid PKCS#1 RSA key: {e}")))?;
+        let key_type = rsa_key_type_for_bits(rsa_key.public_modulus_len() * 8);
+        let pkcs8_doc: Pkcs8V1Der<'_> = rsa_key
+            .as_der()
+            .map_err(|e| CryptoError::PemDecode(format!("RSA to PKCS#8 conversion: {e}")))?;
 
-    let bits = rsa_key.n().bit_width();
-    let key_type = if bits <= 2048 {
-        KeyType::Rsa2048
-    } else if bits <= 4096 {
-        KeyType::Rsa4096
-    } else {
-        KeyType::Rsa8192
-    };
+        Ok(PrivateKey {
+            key_type,
+            pkcs8_der: pkcs8_doc.as_ref().to_vec(),
+        })
+    }
+    #[cfg(all(not(feature = "aws-lc-rs"), feature = "rsa"))]
+    {
+        use rsa::PrivateKey as RsaPrivateKey;
+        use rsa::pkcs1::DecodeRsaPrivateKey;
+        use rsa::pkcs8::EncodePrivateKey;
+        use rsa::traits::PublicKeyParts;
 
-    let pkcs8_doc = rsa_key
-        .to_pkcs8_der()
-        .map_err(|e| CryptoError::PemDecode(format!("RSA to PKCS#8 conversion: {e}")))?;
+        let rsa_key = RsaPrivateKey::from_pkcs1_der(pkcs1_der)
+            .map_err(|e| CryptoError::PemDecode(format!("invalid PKCS#1 RSA key: {e}")))?;
+        let key_type = rsa_key_type_for_bits(rsa_key.n().bit_width());
+        let pkcs8_doc = rsa_key
+            .to_pkcs8_der()
+            .map_err(|e| CryptoError::PemDecode(format!("RSA to PKCS#8 conversion: {e}")))?;
 
-    Ok(PrivateKey {
-        key_type,
-        pkcs8_der: pkcs8_doc.as_bytes().to_vec(),
-    })
+        Ok(PrivateKey {
+            key_type,
+            pkcs8_der: pkcs8_doc.as_bytes().to_vec(),
+        })
+    }
+    #[cfg(all(not(feature = "aws-lc-rs"), not(feature = "rsa")))]
+    {
+        let _ = pkcs1_der;
+        Err(CryptoError::PemDecode(
+            "RSA key decoding with the `ring` backend requires the `rsa` feature (or enable `aws-lc-rs`)"
+                .into(),
+        )
+        .into())
+    }
 }
 
 /// Decode a PKCS#8 private key, auto-detecting the algorithm.
@@ -673,7 +774,15 @@ fn decode_pkcs8_private_key(pkcs8_der: &[u8]) -> Result<PrivateKey> {
         });
     }
 
-    // Try ECDSA P-521 (not supported by the `ring` crate, use p521 crate).
+    // Try ECDSA P-521.
+    #[cfg(feature = "aws-lc-rs")]
+    if ecdsa_from_pkcs8(&ECDSA_P521_SHA512_ASN1_SIGNING, pkcs8_der).is_ok() {
+        return Ok(PrivateKey {
+            key_type: KeyType::EcdsaP521,
+            pkcs8_der: pkcs8_der.to_vec(),
+        });
+    }
+    #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
     {
         use p521::elliptic_curve::pkcs8::DecodePrivateKey;
         if p521::SecretKey::from_pkcs8_der(pkcs8_der).is_ok() {
@@ -693,23 +802,22 @@ fn decode_pkcs8_private_key(pkcs8_der: &[u8]) -> Result<PrivateKey> {
     }
 
     // Try RSA.
-    #[cfg(feature = "rsa-keys")]
+    #[cfg(all(feature = "rsa-keys", feature = "aws-lc-rs"))]
+    if let Ok(rsa_key) = aws_lc_rs::rsa::KeyPair::from_pkcs8(pkcs8_der) {
+        return Ok(PrivateKey {
+            key_type: rsa_key_type_for_bits(rsa_key.public_modulus_len() * 8),
+            pkcs8_der: pkcs8_der.to_vec(),
+        });
+    }
+    #[cfg(all(feature = "rsa-keys", not(feature = "aws-lc-rs"), feature = "rsa"))]
     {
         use rsa::PrivateKey as RsaPrivateKey;
         use rsa::pkcs8::DecodePrivateKey;
         use rsa::traits::PublicKeyParts;
 
         if let Ok(rsa_key) = RsaPrivateKey::from_pkcs8_der(pkcs8_der) {
-            let bits = rsa_key.n().bit_width();
-            let key_type = if bits <= 2048 {
-                KeyType::Rsa2048
-            } else if bits <= 4096 {
-                KeyType::Rsa4096
-            } else {
-                KeyType::Rsa8192
-            };
             return Ok(PrivateKey {
-                key_type,
+                key_type: rsa_key_type_for_bits(rsa_key.n().bit_width()),
                 pkcs8_der: pkcs8_der.to_vec(),
             });
         }
@@ -761,23 +869,42 @@ pub fn parse_certs_from_pem_bundle(pem_data: &str) -> Result<Vec<Vec<u8>>> {
 // Key hashing
 // ---------------------------------------------------------------------------
 
+/// Computes a SHA-256 digest using the active crypto provider.
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    digest(&SHA256, data)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest is 32 bytes")
+}
+
+/// Computes a streaming SHA-256 digest over multiple byte slices.
+pub(crate) fn sha256_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
+    let mut ctx = crypto_provider::digest::Context::new(&SHA256);
+    for chunk in chunks {
+        ctx.update(chunk);
+    }
+    ctx.finish()
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest is 32 bytes")
+}
+
 /// Computes a SHA-256 hash of the private key's PKCS#8 DER encoding and
 /// returns it as a lowercase hexadecimal string.
 ///
 /// This can be used as a stable, unique identifier for a key (e.g. for
 /// storage or cache lookups).
 pub fn hash_key(key: &PrivateKey) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(&key.pkcs8_der);
-    let digest = hasher.finalize();
-    hex_encode(&digest)
+    hex_encode(&sha256(&key.pkcs8_der))
 }
 
-/// Lowercase hex encoding of a byte slice.
-fn hex_encode(bytes: &[u8]) -> String {
+/// Lowercase hex encoding of a byte slice using a static lookup table.
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
     }
     s
 }
@@ -1415,25 +1542,79 @@ mod async_key_generation_tests {
             let (_, parsed) =
                 x509_parser::certification_request::X509CertificationRequest::from_der(&csr)
                     .unwrap();
+            #[cfg(feature = "aws-lc-rs")]
             if key_type == KeyType::EcdsaP521 {
                 // x509-parser's verification helper does not support P-521.
-                use signature::Verifier;
-                let public = p521::ecdsa::VerifyingKey::from_sec1_bytes(
+                let public = aws_lc_rs::signature::UnparsedPublicKey::new(
+                    &aws_lc_rs::signature::ECDSA_P521_SHA512_ASN1,
                     &parsed
                         .certification_request_info
                         .subject_pki
                         .subject_public_key
                         .data,
-                )
-                .unwrap();
-                let signature =
-                    p521::ecdsa::Signature::from_der(&parsed.signature_value.data).unwrap();
+                );
                 public
-                    .verify(parsed.certification_request_info.raw, &signature)
+                    .verify(
+                        parsed.certification_request_info.raw,
+                        &parsed.signature_value.data,
+                    )
                     .unwrap();
             } else {
                 parsed.verify_signature().unwrap();
             }
+            #[cfg(not(feature = "aws-lc-rs"))]
+            parsed.verify_signature().unwrap();
         }
+    }
+
+    #[test]
+    fn test_hex_encode_lookup_table() {
+        assert_eq!(hex_encode(&[]), "");
+        assert_eq!(hex_encode(&[0x00, 0x0f, 0x10, 0xa5, 0xff]), "000f10a5ff");
+    }
+
+    #[test]
+    fn test_detect_ec_curve_from_sec1_prefers_parameters_oid() {
+        // Construct a SEC 1 ECPrivateKey with an atypical 31-byte scalar
+        // (e.g. stripped leading zero) and explicit [0] parameters OID.
+        let version = der_wrap(0x02, &[0x01]);
+        let short_scalar = der_wrap(0x04, &[0x42; 31]);
+
+        for (oid, expected) in [
+            (OID_P256, KeyType::EcdsaP256),
+            (OID_P384, KeyType::EcdsaP384),
+            (OID_P521, KeyType::EcdsaP521),
+        ] {
+            let params = der_wrap(0xA0, oid);
+            let mut body = Vec::new();
+            body.extend_from_slice(&version);
+            body.extend_from_slice(&short_scalar);
+            body.extend_from_slice(&params);
+            let sec1 = der_wrap(0x30, &body);
+            assert_eq!(detect_ec_curve_from_sec1(&sec1), expected);
+        }
+
+        // Without [0] parameters, fall back to scalar length.
+        for (len, expected) in [
+            (32, KeyType::EcdsaP256),
+            (48, KeyType::EcdsaP384),
+            (66, KeyType::EcdsaP521),
+        ] {
+            let scalar = der_wrap(0x04, &vec![0x11; len]);
+            let mut body = Vec::new();
+            body.extend_from_slice(&version);
+            body.extend_from_slice(&scalar);
+            let sec1 = der_wrap(0x30, &body);
+            assert_eq!(detect_ec_curve_from_sec1(&sec1), expected);
+        }
+    }
+
+    #[test]
+    fn test_private_key_zeroize() {
+        let mut key = generate_private_key(KeyType::EcdsaP256).unwrap();
+        assert!(!key.pkcs8_der().is_empty());
+        assert!(key.pkcs8_der().iter().any(|&b| b != 0));
+        key.zeroize();
+        assert!(key.pkcs8_der().is_empty());
     }
 }

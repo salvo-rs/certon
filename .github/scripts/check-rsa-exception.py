@@ -13,7 +13,7 @@ def check(metadata):
     root = roots[0]
     if root["version"] != "0.4.0":
         raise ValueError("review the RSA exception for the new certon release")
-    if root["features"].get("rsa-keys") != ["dep:rsa"]:
+    if root["features"].get("rsa-keys") != []:
         raise ValueError("review the changed rsa-keys feature")
     rsa = [package for package in packages.values() if package["name"] == "rsa"]
     if len(rsa) != 1 or not rsa[0]["version"].startswith("0.10."):

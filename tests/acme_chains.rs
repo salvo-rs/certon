@@ -296,7 +296,8 @@ async fn issue_with_timeout(
             .issue(b"csr", &["review.example.com".into()])
             .await
             .unwrap()
-            .certificate_pem,
+            .certificate_pem
+            .clone(),
     )
     .unwrap()
 }
