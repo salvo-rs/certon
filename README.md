@@ -349,14 +349,12 @@ impl Storage for MyDatabaseStorage {
         todo!()
     }
 
-    async fn lock(&self, name: &str) -> Result<()> {
-        // Acquire a distributed lock
-        Ok(())
+    async fn lock(&self, name: &str) -> Result<certon::LockToken> {
+        todo!("acquire the lock and return its ownership token")
     }
 
-    async fn unlock(&self, name: &str) -> Result<()> {
-        // Release the distributed lock
-        Ok(())
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> Result<()> {
+        todo!("release only if the active lock still has this token")
     }
 }
 ```

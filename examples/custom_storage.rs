@@ -29,7 +29,7 @@ use tokio::sync::RwLock;
 /// distributed key-value store (Redis, PostgreSQL, DynamoDB, etc.).
 struct MemoryStorage {
     data: RwLock<HashMap<String, Vec<u8>>>,
-    locks: RwLock<HashMap<String, bool>>,
+    locks: RwLock<HashMap<String, LockToken>>,
 }
 
 impl MemoryStorage {
@@ -129,17 +129,20 @@ impl Storage for MemoryStorage {
             {
                 let mut locks = self.locks.write().await;
                 if !locks.contains_key(name) {
-                    locks.insert(name.to_string(), true);
-                    return Ok(LockToken::new());
+                    let token = LockToken::new();
+                    locks.insert(name.to_string(), token.clone());
+                    return Ok(token);
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 
-    async fn unlock(&self, name: &str, _token: &LockToken) -> Result<()> {
+    async fn unlock(&self, name: &str, token: &LockToken) -> Result<()> {
         let mut locks = self.locks.write().await;
-        locks.remove(name);
+        if locks.get(name) == Some(token) {
+            locks.remove(name);
+        }
         Ok(())
     }
 }

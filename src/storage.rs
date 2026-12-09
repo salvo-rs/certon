@@ -121,14 +121,18 @@ pub trait Storage: Send + Sync {
     }
 }
 
-/// Opaque fencing token returned by [`Storage::lock`] and [`Storage::try_lock`],
-/// and passed to [`Storage::unlock`] so a caller only releases the lock
-/// instance it actually acquired.
+/// Ownership token for a single acquisition of a named lock.
+///
+/// Distributed backends must compare the token and release the current lease
+/// atomically. This token only protects unlock operations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LockToken(u64);
 
 impl LockToken {
-    /// Create a new unique lock token.
+    /// Create a token for a lock owned and verified within this process.
+    ///
+    /// Distributed backends should use [`Self::from_raw`] with an identifier
+    /// allocated by the backend that is unique across owners of the lock.
     pub fn new() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
