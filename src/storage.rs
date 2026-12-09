@@ -33,9 +33,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tracing::warn;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{Error, Result, StorageError};
 
@@ -417,10 +417,7 @@ pub(crate) fn certificate_site_prefix_from_safe_name(issuer: &str, name: &str) -
 }
 
 pub(crate) fn storage_identity_hash(identity: &str) -> String {
-    Sha256::digest(identity.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::crypto::hex_encode(&crate::crypto::sha256(identity.as_bytes()))
 }
 
 pub(crate) fn certificate_sites(issuer: &str, domain: &str) -> Vec<String> {
@@ -663,14 +660,16 @@ impl StorageKeys {
 /// Standalone serialization omits `certificate_pem` and `private_key_pem` to
 /// preserve the legacy metadata format. Persistence stores these fields beside
 /// the metadata inside one complete private snapshot.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CertificateResource {
     /// The Subject Alternative Names on the certificate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[zeroize(skip)]
     pub sans: Vec<String>,
 
     /// PEM-encoded certificate (or chain).
     #[serde(skip)]
+    #[zeroize(skip)]
     pub certificate_pem: Vec<u8>,
 
     /// PEM-encoded private key.
@@ -679,10 +678,12 @@ pub struct CertificateResource {
 
     /// Arbitrary issuer-specific metadata (e.g. ACME certificate object).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
     pub issuer_data: Option<serde_json::Value>,
 
     /// The unique key identifying the issuer of this certificate.
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[zeroize(skip)]
     pub issuer_key: String,
 }
 

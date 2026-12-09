@@ -14,7 +14,6 @@ use std::time::{Duration, Instant as StdInstant};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hickory_resolver::TokioResolver;
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
@@ -122,7 +121,7 @@ pub fn challenge_record_name(domain: &str) -> String {
 /// assert!(!value.contains('=')); // URL-safe, no padding
 /// ```
 pub fn challenge_record_value(key_auth: &str) -> String {
-    let digest = Sha256::digest(key_auth.as_bytes());
+    let digest = crate::crypto::sha256(key_auth.as_bytes());
     URL_SAFE_NO_PAD.encode(digest)
 }
 

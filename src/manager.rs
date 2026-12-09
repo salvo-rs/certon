@@ -1300,13 +1300,13 @@ impl CertManager {
             );
 
             match issuer.issue(&csr_der, &domains).await {
-                Ok(issued) => {
+                Ok(mut issued) => {
                     // Success -- store the certificate resource.
                     let cert_res = CertificateResource {
                         sans: domains.clone(),
-                        certificate_pem: issued.certificate_pem,
+                        certificate_pem: std::mem::take(&mut issued.certificate_pem),
                         private_key_pem: private_key_pem.as_bytes().to_vec(),
-                        issuer_data: Some(issued.metadata),
+                        issuer_data: Some(std::mem::take(&mut issued.metadata)),
                         issuer_key: ik.clone(),
                     };
 
@@ -1381,8 +1381,8 @@ impl CertManager {
         domain: &str,
     ) -> Result<(crate::crypto::PrivateKey, String)> {
         for issuer in &self.issuers {
-            if let Some(resource) = self.load_issuer_resource(issuer.as_ref(), domain).await? {
-                let pem = String::from_utf8(resource.private_key_pem)
+            if let Some(mut resource) = self.load_issuer_resource(issuer.as_ref(), domain).await? {
+                let pem = String::from_utf8(std::mem::take(&mut resource.private_key_pem))
                     .map_err(|e| Error::Config(format!("invalid private key PEM: {e}")))?;
                 let key = decode_private_key_pem(&pem)?;
                 return Ok((key, pem));
@@ -1689,14 +1689,14 @@ impl CertManager {
             issuer_keys.push(ik.clone());
 
             match issuer.issue(&csr_der, &domains).await {
-                Ok(issued) => {
+                Ok(mut issued) => {
                     let new_cert_res = CertificateResource {
                         // Preserve the existing names_key / lookup alias. The
                         // renewed certificate may carry more SANs than this key.
                         sans: cert_res.sans.clone(),
-                        certificate_pem: issued.certificate_pem,
+                        certificate_pem: std::mem::take(&mut issued.certificate_pem),
                         private_key_pem: private_key_pem.as_bytes().to_vec(),
-                        issuer_data: Some(issued.metadata),
+                        issuer_data: Some(std::mem::take(&mut issued.metadata)),
                         issuer_key: ik.clone(),
                     };
 
@@ -2675,19 +2675,17 @@ mod tests {
             let cross_signed = cross_params
                 .signed_by(fixture.issuer.ca.key(), &other_issuer)
                 .unwrap();
-            let resource = CertificateResource {
-                certificate_pem: format!(
-                    "{}{}{}",
-                    ::pem::encode(&::pem::Pem::new(
-                        "CERTIFICATE",
-                        fixture.old.cert_chain[0].as_ref()
-                    )),
-                    cross_signed.pem(),
-                    other_root.pem()
-                )
-                .into_bytes(),
-                ..fixture.resource.clone()
-            };
+            let mut resource = fixture.resource.clone();
+            resource.certificate_pem = format!(
+                "{}{}{}",
+                ::pem::encode(&::pem::Pem::new(
+                    "CERTIFICATE",
+                    fixture.old.cert_chain[0].as_ref()
+                )),
+                cross_signed.pem(),
+                other_root.pem()
+            )
+            .into_bytes();
             let alternate =
                 Certificate::from_pem(&resource.certificate_pem, &resource.private_key_pem)
                     .unwrap();
@@ -2747,19 +2745,17 @@ mod tests {
             let leaf = params(-60, 90 * 86400, true)
                 .signed_by(&key, &fixture.issuer.ca)
                 .unwrap();
-            let resource = CertificateResource {
-                certificate_pem: format!(
-                    "{}{}",
-                    leaf.pem(),
-                    ::pem::encode(&::pem::Pem::new(
-                        "CERTIFICATE",
-                        fixture.issuer.root.as_ref()
-                    ))
-                )
-                .into_bytes(),
-                private_key_pem: key.serialize_pem().into_bytes(),
-                ..fixture.resource.clone()
-            };
+            let mut resource = fixture.resource.clone();
+            resource.certificate_pem = format!(
+                "{}{}",
+                leaf.pem(),
+                ::pem::encode(&::pem::Pem::new(
+                    "CERTIFICATE",
+                    fixture.issuer.root.as_ref()
+                ))
+            )
+            .into_bytes();
+            resource.private_key_pem = key.serialize_pem().into_bytes();
             let replacement =
                 Certificate::from_pem(&resource.certificate_pem, &resource.private_key_pem)
                     .unwrap();

@@ -310,7 +310,7 @@ async fn resource_with_names(
     let issued = issuer.issue(&csr, &domains).await.unwrap();
     CertificateResource {
         sans: vec![lookup.to_owned()],
-        certificate_pem: issued.certificate_pem,
+        certificate_pem: issued.certificate_pem.clone(),
         private_key_pem: certon::crypto::encode_private_key_pem(&key)
             .unwrap()
             .into_bytes(),
@@ -360,7 +360,7 @@ async fn invalid_issuer_results_fall_back_for_obtain_and_renew() {
                     .await
                     .unwrap();
                 manager.cache_certificate("example.com").await.unwrap();
-                Some(resource.certificate_pem)
+                Some(resource.certificate_pem.clone())
             } else {
                 None
             };
@@ -381,7 +381,7 @@ async fn invalid_issuer_results_fall_back_for_obtain_and_renew() {
                 .load(&primary.issuer_key(), "example.com")
                 .await
                 .unwrap()
-                .map(|resource| resource.certificate_pem);
+                .map(|resource| resource.certificate_pem.clone());
             assert_eq!(
                 primary_stored, old,
                 "unusable primary response was persisted"
