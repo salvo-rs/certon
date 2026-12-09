@@ -275,16 +275,15 @@ pub trait PreChecker: Send + Sync {
 /// This is useful for integrating with existing certificate infrastructure,
 /// hardware security modules, or other certificate management systems.
 ///
-/// Managers are consulted during TLS handshakes (via [`CertResolver`])
-/// when no matching certificate is found in the cache and on-demand TLS
-/// is not configured.
-///
-/// [`CertResolver`]: crate::handshake::CertResolver
+/// Register managers with [`crate::CertManagerBuilder::certificate_managers`].
+/// The asynchronous listener looks them up in order after a cache miss and
+/// before on-demand issuance. A lookup can be cancelled when its time budget
+/// expires. Certificates remain owned and maintained by the source.
 #[async_trait]
 pub trait Manager: Send + Sync {
     /// Attempt to provide a TLS certificate for the given server name.
     ///
-    /// `server_name` is the SNI value from the TLS ClientHello.
+    /// `server_name` is the normalized SNI or the configured default name.
     ///
     /// Returns `Ok(Some(cert))` if the manager can provide a certificate,
     /// `Ok(None)` if this manager does not handle the given name, or

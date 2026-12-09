@@ -168,6 +168,7 @@ pub struct CertResolver {
     /// trigger background certificate acquisition for uncached names.
     on_demand: Option<Arc<OnDemandConfig>>,
     background_on_demand: bool,
+    external: Option<ExternalCertificates>,
 
     cert_selection: Option<Arc<dyn CertificateSelector>>,
 
@@ -200,6 +201,73 @@ pub struct CertResolver {
     /// Optional RAII guard keeping background maintenance alive for the
     /// lifetime of this resolver (used by `certon::manage` / `certon::listen`).
     maintenance_guard: Option<Arc<MaintenanceHandle>>,
+}
+
+struct ExternalCertificates {
+    managers: Vec<Arc<dyn crate::Manager>>,
+    storage: Arc<dyn crate::Storage>,
+    slots: tokio::sync::Semaphore,
+}
+
+impl ExternalCertificates {
+    async fn lookup(
+        &self,
+        cache: &CertCache,
+        name: &str,
+        schemes: &[SignatureScheme],
+        budget: Duration,
+    ) -> Option<Arc<CertifiedKey>> {
+        let _permit = self.slots.try_acquire().ok()?;
+        let deadline = tokio::time::Instant::now() + budget;
+        for (index, manager) in self.managers.iter().enumerate() {
+            // Share the remaining budget so one stalled source cannot prevent the
+            // next from being queried. The listener keeps time for TLS and ACME.
+            let time_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = u32::try_from(self.managers.len() - index).unwrap_or(u32::MAX);
+            if time_left.is_zero() {
+                break;
+            }
+            let result = tokio::time::timeout(time_left / remaining, async {
+                let Some(mut supplied) = manager.get_certificate(name).await? else {
+                    return Ok::<_, crate::error::Error>(None);
+                };
+                let mut cert =
+                    Certificate::from_der(std::mem::take(&mut supplied.cert_chain), None)?;
+                cert.private_key_der = supplied.private_key_der.take();
+                cert.private_key_kind = supplied.private_key_kind;
+                if cert.expired() || cert.not_before > time::OffsetDateTime::now_utc() {
+                    return Ok(None);
+                }
+                crate::CertManager::validate_certificate_name(&cert, name)?;
+                let Some(leaf) = crate::storage::certificate_leaf_hash(&cert) else {
+                    return Ok(None);
+                };
+                if crate::storage::load_revocation(self.storage.as_ref(), &leaf)
+                    .await?
+                    .is_some()
+                {
+                    cache.deny_revoked_certificate(&leaf).await;
+                    return Ok(None);
+                }
+                cert.ocsp_response = supplied.ocsp_response.take();
+                let key = crate::cache::prepare_external_key(&cert).await;
+                Ok(key.filter(|key| {
+                    !cache.client_leaf_is_revoked(name, &leaf)
+                        && key.key.choose_scheme(schemes).is_some()
+                }))
+            })
+            .await;
+            match result {
+                Ok(Ok(Some(key))) => return Some(key),
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(%name, index, %error, "external certificate lookup failed")
+                }
+                Err(_) => tracing::debug!(%name, index, "external certificate lookup timed out"),
+            }
+        }
+        None
+    }
 }
 
 struct MaintenanceHandle {
@@ -238,6 +306,7 @@ impl CertResolver {
             cache,
             on_demand: None,
             background_on_demand: true,
+            external: None,
             cert_selection: None,
             default_cert: RwLock::new(None),
             default_server_name: None,
@@ -271,6 +340,7 @@ impl CertResolver {
             cache,
             on_demand: Some(on_demand),
             background_on_demand: true,
+            external: None,
             cert_selection: None,
             default_cert: RwLock::new(None),
             default_server_name: None,
@@ -563,19 +633,52 @@ impl CertResolver {
         self.background_on_demand = false;
     }
 
-    pub(crate) async fn prepare_handshake(&self, hello: ClientHello<'_>, job_timeout: Duration) {
-        if is_acme_alpn(&hello) {
-            return;
+    pub(crate) fn set_certificate_managers(
+        &mut self,
+        managers: Vec<Arc<dyn crate::Manager>>,
+        storage: Arc<dyn crate::Storage>,
+    ) {
+        if !managers.is_empty() {
+            self.external = Some(ExternalCertificates {
+                managers,
+                storage,
+                slots: tokio::sync::Semaphore::new(32),
+            });
         }
-        let Some(on_demand) = self.on_demand.as_ref() else {
-            return;
-        };
-        let Some(name) = hello.server_name().or(self.default_server_name.as_deref()) else {
-            return;
-        };
-        let name = ascii_lower(name);
-        if self.cache.resolve_with_filter(&name, |_| true).matched || !on_demand.is_allowed(&name) {
-            return;
+    }
+
+    pub(crate) async fn prepare_handshake(
+        &self,
+        hello: ClientHello<'_>,
+        job_timeout: Duration,
+        remaining: Duration,
+    ) -> Option<Arc<CertifiedKey>> {
+        if is_acme_alpn(&hello) {
+            return None;
+        }
+        let name = ascii_lower(
+            hello
+                .server_name()
+                .or(self.default_server_name.as_deref())?,
+        );
+        if self.cache.resolve_with_filter(&name, |_| true).matched {
+            return None;
+        }
+        if let Some(external) = &self.external {
+            let key = external
+                .lookup(&self.cache, &name, hello.signature_schemes(), remaining / 2)
+                .await;
+            // A managed certificate may have arrived during the external lookup.
+            if self.cache.resolve_with_filter(&name, |_| true).matched {
+                return None;
+            }
+            if key.is_some() {
+                return key;
+            }
+        }
+        let on_demand = self.on_demand.as_ref()?;
+        if !on_demand.is_allowed(&name) {
+            return None;
         }
 
         self.start_on_demand_obtain(on_demand, &name, Some(job_timeout));
@@ -587,6 +690,7 @@ impl CertResolver {
         if let Some(mut done) = done {
             let _ = done.changed().await;
         }
+        None
     }
 
     fn trigger_on_demand_obtain(&self, on_demand: &Arc<OnDemandConfig>, name: &str) {
