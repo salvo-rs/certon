@@ -16,7 +16,7 @@ def check(metadata):
     if root["features"].get("rsa-keys") != ["dep:rsa"]:
         raise ValueError("review the changed rsa-keys feature")
     rsa = [package for package in packages.values() if package["name"] == "rsa"]
-    if len(rsa) != 1 or not rsa[0]["version"].startswith("0.9."):
+    if len(rsa) != 1 or not rsa[0]["version"].startswith("0.10."):
         raise ValueError("review the changed rsa dependency version")
     parents = {
         node["id"]
@@ -32,4 +32,4 @@ if __name__ == "__main__":
         check(json.load(sys.stdin))
     except (KeyError, TypeError, ValueError) as error:
         sys.exit(f"RSA exception boundary failed: {error}")
-    print("RSA exception boundary: certon 0.4.0 -> rsa 0.9 via rsa-keys")
+    print("RSA exception boundary: certon 0.4.0 -> rsa 0.10 via rsa-keys")

@@ -320,11 +320,10 @@ where
 /// delegate to the `rsa` crate and then serialise via `pkcs8`.
 #[cfg(feature = "rsa-keys")]
 fn generate_rsa_pkcs8(bits: usize) -> Result<Vec<u8>> {
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use rsa::pkcs8::EncodePrivateKey;
 
-    let mut rng = rsa::rand_core::OsRng;
-    let key = RsaPrivateKey::new(&mut rng, bits)
+    let key = PrivateKey::new(&mut rand::rng(), bits)
         .map_err(|e| CryptoError::KeyGeneration(format!("RSA-{bits}: {e}")))?;
     let doc = key
         .to_pkcs8_der()
@@ -629,7 +628,7 @@ fn validate_ec_key(pkcs8_der: &[u8], key_type: KeyType) -> Result<()> {
 /// Decode a PKCS#1 RSA private key and convert to PKCS#8 for internal storage.
 #[cfg(feature = "rsa-keys")]
 fn decode_rsa_private_key(pkcs1_der: &[u8]) -> Result<PrivateKey> {
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey as RsaPrivateKey;
     use rsa::pkcs1::DecodeRsaPrivateKey;
     use rsa::pkcs8::EncodePrivateKey;
     use rsa::traits::PublicKeyParts;
@@ -637,7 +636,7 @@ fn decode_rsa_private_key(pkcs1_der: &[u8]) -> Result<PrivateKey> {
     let rsa_key = RsaPrivateKey::from_pkcs1_der(pkcs1_der)
         .map_err(|e| CryptoError::PemDecode(format!("invalid PKCS#1 RSA key: {e}")))?;
 
-    let bits = rsa_key.n().bits();
+    let bits = rsa_key.n().bit_width();
     let key_type = if bits <= 2048 {
         KeyType::Rsa2048
     } else if bits <= 4096 {
@@ -696,12 +695,12 @@ fn decode_pkcs8_private_key(pkcs8_der: &[u8]) -> Result<PrivateKey> {
     // Try RSA.
     #[cfg(feature = "rsa-keys")]
     {
-        use rsa::RsaPrivateKey;
+        use rsa::PrivateKey as RsaPrivateKey;
         use rsa::pkcs8::DecodePrivateKey;
         use rsa::traits::PublicKeyParts;
 
         if let Ok(rsa_key) = RsaPrivateKey::from_pkcs8_der(pkcs8_der) {
-            let bits = rsa_key.n().bits();
+            let bits = rsa_key.n().bit_width();
             let key_type = if bits <= 2048 {
                 KeyType::Rsa2048
             } else if bits <= 4096 {
