@@ -160,7 +160,7 @@ impl Fixture {
             },
             renew,
             self.store.clone(),
-            self.manager.policy.renewal_window_ratio,
+            self.manager.policy().renewal_window_ratio,
         )
     }
     async fn handshake(&self) -> Vec<u8> {
@@ -407,10 +407,18 @@ async fn unmanaged_import_is_taken_over_and_renewed_by_real_maintenance() {
     );
     // Enter a wider renewal window after takeover. Both the scan and its real
     // manager callback use that policy, exercising the managed sampling pool.
-    Arc::get_mut(&mut fixture.manager)
-        .unwrap()
-        .policy
-        .renewal_window_ratio = 0.95;
+    let mut policy = fixture.manager.policy().clone();
+    policy.renewal_window_ratio = 0.95;
+    fixture.manager = Arc::new(
+        CertManager::builder()
+            .storage(fixture.manager.storage().clone())
+            .certificates(fixture.manager.certificates().clone())
+            .cache(fixture.manager.cache.clone())
+            .issuers(vec![fixture.issuer.clone()])
+            .policy(policy)
+            .try_build()
+            .unwrap(),
+    );
     fixture.issuer.fail.store(false, Ordering::SeqCst);
     let outcomes = Arc::new(std::sync::Mutex::new(Vec::new()));
     let maintenance = fixture.maintain(outcomes.clone());
@@ -427,7 +435,7 @@ async fn unmanaged_import_is_taken_over_and_renewed_by_real_maintenance() {
         .await
         .unwrap();
     assert!(current.managed);
-    assert!(!current.needs_renewal(fixture.manager.policy.renewal_window_ratio));
+    assert!(!current.needs_renewal(fixture.manager.policy().renewal_window_ratio));
     assert_eq!(renewed, current.cert_chain[0].as_ref());
     assert!(
         fixture

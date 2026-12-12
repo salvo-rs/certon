@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if certificate.names.iter().any(|name| name == TENANT_HOST) {
                     println!(
                         "Selected maintenance for {TENANT_HOST} (renewal ratio: {})",
-                        tenant_manager.policy.renewal_window_ratio,
+                        tenant_manager.policy().renewal_window_ratio,
                     );
                     selected.notify_one();
                     Some(tenant_manager.clone())

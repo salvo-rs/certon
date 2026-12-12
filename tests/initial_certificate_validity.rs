@@ -408,7 +408,7 @@ async fn invalid_managed_siblings_remain_tracked_without_hiding_a_valid_cached_l
             assert!(
                 !fixture
                     .old
-                    .needs_renewal(fixture.manager.policy.renewal_window_ratio)
+                    .needs_renewal(fixture.manager.policy().renewal_window_ratio)
             );
             let invalid = fixture.store_invalid(future).await;
             fixture.manager.cache.add(invalid.clone()).await;
@@ -510,10 +510,19 @@ async fn obtain_repairs_invalid_storage_appearing_at_the_locked_recheck() {
             .remove(&fixture.issuer.issuer_key(), "example.com")
             .await
             .unwrap();
-        Arc::get_mut(&mut fixture.manager).unwrap().certificates = Arc::new(AppearingStore {
-            inner: fixture.store.clone(),
-            resource: std::sync::Mutex::new(Some(resource)),
-        });
+        fixture.manager = Arc::new(
+            CertManager::builder()
+                .storage(fixture.storage.clone())
+                .certificates(Arc::new(AppearingStore {
+                    inner: fixture.store.clone(),
+                    resource: std::sync::Mutex::new(Some(resource)),
+                }))
+                .cache(fixture.manager.cache.clone())
+                .policy(fixture.manager.policy().clone())
+                .issuers(vec![fixture.issuer.clone()])
+                .try_build()
+                .unwrap(),
+        );
         fixture.issuer.fail.store(false, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(5), fixture.operation("obtain"))
             .await
@@ -642,11 +651,11 @@ async fn invalid_overlapping_managed_leaf_keeps_its_coverage_for_maintenance() {
                 renew_check_interval: Duration::from_millis(5),
                 ocsp_check_interval: Duration::from_secs(3600),
                 storage: fixture.storage.clone(),
-                ocsp: fixture.manager.policy.ocsp.clone(),
+                ocsp: fixture.manager.policy().ocsp.clone(),
             },
             renew,
             fixture.store.clone(),
-            fixture.manager.policy.renewal_window_ratio,
+            fixture.manager.policy().renewal_window_ratio,
         );
         tokio::time::timeout(Duration::from_secs(5), async {
             while outcomes.lock().unwrap().is_empty() {

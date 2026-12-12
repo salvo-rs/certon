@@ -122,12 +122,22 @@ pub type MaintenanceSelector = dyn Fn(&Certificate) -> Option<Arc<CertManager>> 
 /// and a shared in-memory [`CertCache`].
 ///
 /// Use [`CertManager::builder()`] to construct an instance with sensible defaults.
+///
+/// A manager's validated policy, key-value backend and certificate repository
+/// are fixed together at construction. Use the builder to change their pairing.
+///
+/// ```compile_fail
+/// fn replace_backend(manager: &mut certon::CertManager, backend: std::sync::Arc<dyn certon::Storage>) {
+///     manager.storage = backend;
+/// }
+/// ```
+#[derive(Clone)]
 pub struct CertManager {
     maintenance_selector: Option<Arc<MaintenanceSelector>>,
 
     /// What should happen. Plain data, so it can be built, cloned, compared
     /// and printed on its own.
-    pub policy: Policy,
+    pub(crate) policy: Policy,
 
     /// Certificate issuers, tried in order until one succeeds.
     ///
@@ -139,12 +149,12 @@ pub struct CertManager {
     ///
     /// Defaults to a [`KeyValueCertStore`] over `storage`, so a deployment
     /// that has said nothing keeps exactly the layout it already has on disk.
-    pub certificates: Arc<dyn CertStore>,
+    pub(crate) certificates: Arc<dyn CertStore>,
 
     /// Key-value storage for everything that does not go through
     /// [`CertStore`] yet: OCSP staples, ACME account data, challenge state,
     /// and cluster locks.
-    pub storage: Arc<dyn Storage>,
+    pub(crate) storage: Arc<dyn Storage>,
 
     /// Shared in-memory certificate cache.
     pub cache: Arc<CertCache>,
@@ -456,34 +466,21 @@ impl CertManager {
         &self.policy
     }
 
-    /// A copy that can be moved into a background task.
-    ///
-    /// This used to be eighteen fields cloned by hand at the call site, under
-    /// a comment explaining that `CertManager` is not `Clone`. It still is not —
-    /// a job queue is not something to duplicate — but everything else here is
-    /// either a value or an `Arc`, so the copy is one place rather than a list
-    /// somebody has to keep in step with the struct. Detached managers share
-    /// the original queue's admission budget and named-job registry.
-    pub(crate) fn detached(&self, _job_name: &'static str) -> Self {
-        Self {
-            maintenance_selector: self.maintenance_selector.clone(),
-            policy: Policy {
-                interactive: false,
-                ..self.policy.clone()
-            },
-            issuers: self.issuers.clone(),
-            certificates: Arc::clone(&self.certificates),
-            storage: Arc::clone(&self.storage),
-            cache: Arc::clone(&self.cache),
-            on_demand: self.on_demand.clone(),
-            on_event: self.on_event.clone(),
-            subject_transformer: self.subject_transformer.clone(),
-            cert_selection: self.cert_selection.clone(),
-            key_source: self.key_source.clone(),
-            certificate_managers: self.certificate_managers.clone(),
-            job_queue: Arc::clone(&self.job_queue),
-            background_retry: self.background_retry.clone(),
-        }
+    /// Key-value storage selected when the manager was built.
+    pub fn storage(&self) -> &Arc<dyn Storage> {
+        &self.storage
+    }
+
+    /// The configured certificate store, built over [`Self::storage`] by default.
+    pub fn certificates(&self) -> &Arc<dyn CertStore> {
+        &self.certificates
+    }
+
+    /// Background jobs share the queue and storage but never prompt the user.
+    pub(crate) fn detached(&self) -> Self {
+        let mut manager = self.clone();
+        manager.policy.interactive = false;
+        manager
     }
 
     /// Create a new [`CertManagerBuilder`].
@@ -782,7 +779,7 @@ impl CertManager {
             // domain are coalesced.
             let job_name = format!("manage_{domain}");
             // We need to clone the parts of self that the closure needs.
-            let detached = Arc::new(self.detached("bg_manage"));
+            let detached = Arc::new(self.detached());
             let domain_owned = domain.clone();
 
             self.job_queue
@@ -1233,7 +1230,7 @@ impl CertManager {
         self.background_retry.validate()?;
         let canonical = self.canonical_subject(domain)?;
         let job_name = format!("obtain_{canonical}");
-        let detached = Arc::new(self.detached("bg_obtain"));
+        let detached = Arc::new(self.detached());
         let domain_owned = canonical.clone();
 
         self.job_queue
@@ -1570,7 +1567,7 @@ impl CertManager {
         }
         self.background_retry.validate()?;
         let job_name = format!("renew_{domain}");
-        let detached = Arc::new(self.detached("bg_renew"));
+        let detached = Arc::new(self.detached());
         let domain_owned = domain.to_owned();
         let domain_log = domain.to_owned();
 
@@ -2047,7 +2044,7 @@ impl CertManager {
         issuer_key: Option<String>,
         reason: Option<u8>,
     ) -> Result<()> {
-        let worker = self.detached("revocation");
+        let worker = self.detached();
         let domain = domain.to_lowercase();
         // Dropping the caller's future must not interrupt an irreversible CA
         // operation between acknowledgement and local invalidation/cleanup.
@@ -2269,7 +2266,7 @@ impl CertManager {
             let configured = if on_demand.obtain_func.is_some() {
                 Arc::clone(on_demand)
             } else {
-                let manager = Arc::new(self.detached("on_demand"));
+                let manager = Arc::new(self.detached());
                 Arc::new(OnDemandConfig {
                     decision_func: on_demand.decision_func.clone(),
                     host_allowlist: on_demand.host_allowlist.clone(),
@@ -3432,7 +3429,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let detached = manager.detached("another-manager");
+        let detached = manager.detached();
         assert!(Arc::ptr_eq(&manager.job_queue, &detached.job_queue));
         assert!(
             tokio::time::timeout(
@@ -3448,6 +3445,22 @@ mod tests {
         manager.job_queue.shutdown().await;
         assert!(manager.job_queue.is_empty().await);
         assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn background_manager_shares_the_configured_backends_without_prompting() {
+        let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+        let manager = CertManager::builder()
+            .storage(storage.clone())
+            .interactive(true)
+            .try_build()
+            .unwrap();
+        let job = manager.detached();
+        assert!(Arc::ptr_eq(&storage, job.storage()));
+        assert!(Arc::ptr_eq(manager.certificates(), job.certificates()));
+        assert!(Arc::ptr_eq(&manager.job_queue, &job.job_queue));
+        assert!(manager.policy().interactive);
+        assert!(!job.policy().interactive);
     }
 
     #[test]

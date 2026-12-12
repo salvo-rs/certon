@@ -679,7 +679,7 @@ async fn run_forced_renewals(
                                 return;
                             }
                             let result = match selected_manager(manager, &current) {
-                                Ok(Some(manager)) => manager.detached("maintenance-revoked")
+                                Ok(Some(manager)) => manager.detached()
                                     .renew_observed_revocation(&request.domain, &request.leaf_hash).await,
                                 Ok(None) => match observed {
                                     Some(observed) => observed(request.domain.clone(), request.leaf_hash).await,

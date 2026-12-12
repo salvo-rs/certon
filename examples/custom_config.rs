@@ -74,8 +74,8 @@ async fn main() -> Result<()> {
         .with_cert_resolver(Arc::new(resolver));
 
     println!("TLS config ready with custom settings");
-    println!("  Key type: {:?}", manager.policy.key_type);
-    println!("  Renewal ratio: {}", manager.policy.renewal_window_ratio);
+    println!("  Key type: {:?}", manager.policy().key_type);
+    println!("  Renewal ratio: {}", manager.policy().renewal_window_ratio);
     println!("  Issuers: {}", manager.issuers.len());
 
     // -- Start background maintenance ------------------------------------------

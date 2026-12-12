@@ -335,7 +335,7 @@ pub fn obtain_in_background(domains: &[String]) -> tokio::task::JoinHandle<Resul
 pub fn start_maintenance(config: &CertManager) -> tokio::task::JoinHandle<()> {
     let renew_func = maintenance_renewal(config);
 
-    let manager = Arc::new(config.detached("maintenance-ocsp"));
+    let manager = Arc::new(config.detached());
     let observed_manager = Arc::clone(&manager);
     let observed: Arc<maintain::ObservedRenewFn> = Arc::new(move |domain, leaf| {
         let manager = Arc::clone(&observed_manager);
@@ -345,7 +345,7 @@ pub fn start_maintenance(config: &CertManager) -> tokio::task::JoinHandle<()> {
 }
 
 fn maintenance_renewal(config: &CertManager) -> Arc<maintain::ReasonedRenewFn> {
-    let manager = Arc::new(config.detached("maintenance"));
+    let manager = Arc::new(config.detached());
     Arc::new(move |domain: String, reason: maintain::RenewalReason| {
         let manager = Arc::clone(&manager);
         Box::pin(async move {
