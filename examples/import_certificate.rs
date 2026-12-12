@@ -1,7 +1,8 @@
 //! Offline import of a legacy certificate from an existing FileStorage directory.
 //! Stop every writer before running this example. Keep a backup of the store.
 
-use certon::{FileStorage, storage::migrate_certificate_snapshot};
+use certon::FileStorage;
+use certon::storage::migrate_certificate_snapshot;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
