@@ -1068,7 +1068,7 @@ async fn acme_revocation_retries_confirmation_failure_and_cleans_up_already_revo
         issuer_data: None,
     };
     manager
-        .certificates
+        .certificates()
         .save(&issuer.issuer_key(), &resource)
         .await
         .unwrap();
@@ -1102,7 +1102,7 @@ async fn acme_revocation_retries_confirmation_failure_and_cleans_up_already_revo
     );
     assert!(
         manager
-            .certificates
+            .certificates()
             .load(&issuer.issuer_key(), "review.example.com")
             .await
             .unwrap()

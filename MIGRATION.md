@@ -1,5 +1,12 @@
 # Upgrading certon
 
+## Read-only manager configuration
+
+Read `manager.storage()`, `manager.certificates()` and `manager.policy()` through
+their accessors. Use `CertManager::builder()` to configure a different backend
+or policy. An explicit `.certificates(...)` still permits independent storage.
+Clones share the existing job queue, cache and storage handles.
+
 ## From 0.4 to 0.5
 
 Use `certon = "0.5"` in `Cargo.toml` and Rust 1.95 or newer.
@@ -193,7 +200,7 @@ build a custom rustls configuration when you need other verification policies.
 
 Replace `Config` / `ConfigBuilder` with `CertManager` / `CertManagerBuilder`.
 Settings such as `config.key_type` and `config.ocsp` now live under
-`manager.policy`. Builder setters remain available. Use `.policy(policy)`
+`manager.policy()`. Builder setters remain available. Use `.policy(policy)`
 to supply a complete policy. Policy supports cloning, debugging and equality.
 
 | Old method | New method |

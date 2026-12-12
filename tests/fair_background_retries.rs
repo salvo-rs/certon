@@ -370,7 +370,7 @@ async fn full_retry_backlog_is_observable_and_a_shed_domain_can_be_resubmitted()
     // attempt already cached the old leaf as managed, unlike a first issuance.
     let old = issuer.old_resource(&["renew.example.com"]);
     manager
-        .certificates
+        .certificates()
         .save(&issuer.issuer_key(), &old)
         .await
         .unwrap();

@@ -922,12 +922,12 @@ async fn partial_publication_keeps_all_uncovered_overlap_names_serving() {
         let issuer = Arc::new(issuer);
         let manager = manager(storage, issuer.clone());
         manager
-            .certificates
+            .certificates()
             .save(&issuer.issuer_key(), &ab)
             .await
             .unwrap();
         manager
-            .certificates
+            .certificates()
             .save(&issuer.issuer_key(), &ac)
             .await
             .unwrap();
@@ -1013,12 +1013,12 @@ async fn maintenance_repairs_fresh_partial_storage_and_keeps_the_lookup_key_on_r
             .build(),
     );
     manager
-        .certificates
+        .certificates()
         .save(&issuer.issuer_key(), &ab)
         .await
         .unwrap();
     manager
-        .certificates
+        .certificates()
         .save(&issuer.issuer_key(), &ac)
         .await
         .unwrap();
@@ -1031,10 +1031,10 @@ async fn maintenance_repairs_fresh_partial_storage_and_keeps_the_lookup_key_on_r
         .unwrap();
     manager.cache.add(old_ab.clone()).await;
     let old_ac = manager.cache_certificate("c.example.com").await.unwrap();
-    assert!(old_ab.needs_renewal(manager.policy.renewal_window_ratio));
-    assert!(!old_ac.needs_renewal(manager.policy.renewal_window_ratio));
+    assert!(old_ab.needs_renewal(manager.policy().renewal_window_ratio));
+    assert!(!old_ac.needs_renewal(manager.policy().renewal_window_ratio));
     manager
-        .certificates
+        .certificates()
         .save(&issuer.issuer_key(), &fresh_a)
         .await
         .unwrap();
@@ -1043,7 +1043,7 @@ async fn maintenance_repairs_fresh_partial_storage_and_keeps_the_lookup_key_on_r
         .await
         .unwrap()
         .unwrap();
-    assert!(!current.needs_renewal(manager.policy.renewal_window_ratio));
+    assert!(!current.needs_renewal(manager.policy().renewal_window_ratio));
     let worker = manager.clone();
     let renew: Arc<certon::maintain::ReasonedRenewFn> = Arc::new(move |domain, reason| {
         let manager = worker.clone();
@@ -1058,12 +1058,12 @@ async fn maintenance_repairs_fresh_partial_storage_and_keeps_the_lookup_key_on_r
         certon::MaintenanceConfig {
             renew_check_interval: std::time::Duration::from_millis(10),
             ocsp_check_interval: std::time::Duration::from_secs(3600),
-            ocsp: manager.policy.ocsp.clone(),
+            ocsp: manager.policy().ocsp.clone(),
             storage: storage.clone(),
         },
         renew,
-        manager.certificates.clone(),
-        manager.policy.renewal_window_ratio,
+        manager.certificates().clone(),
+        manager.policy().renewal_window_ratio,
     );
     tokio::time::timeout(std::time::Duration::from_secs(3), renewed.notified())
         .await
@@ -1080,7 +1080,7 @@ async fn maintenance_repairs_fresh_partial_storage_and_keeps_the_lookup_key_on_r
         ]]
     );
     let persisted = manager
-        .certificates
+        .certificates()
         .load(&issuer.issuer_key(), "a.example.com")
         .await
         .unwrap()
@@ -1117,7 +1117,7 @@ async fn renewal_rejects_a_ca_that_drops_a_requested_san_before_saving() {
     .await;
     let manager = manager(storage, issuer.clone());
     manager
-        .certificates
+        .certificates()
         .save(&issuer.issuer_key(), &resource)
         .await
         .unwrap();
@@ -1126,7 +1126,7 @@ async fn renewal_rejects_a_ca_that_drops_a_requested_san_before_saving() {
     let error = manager.renew("a.example.com", true).await.unwrap_err();
     assert!(error.to_string().contains("b.example.com"), "{error}");
     let persisted = manager
-        .certificates
+        .certificates()
         .load(&issuer.issuer_key(), "a.example.com")
         .await
         .unwrap()
@@ -1152,7 +1152,7 @@ async fn renewal_preserves_wildcard_sans_and_their_storage_identity() {
         resource_with_names(&issuer, &["*.example.com", "example.net"], "*.example.com").await;
     let manager = manager(storage.clone(), issuer.clone());
     manager
-        .certificates
+        .certificates()
         .save(&issuer.issuer_key(), &resource)
         .await
         .unwrap();
@@ -1171,7 +1171,7 @@ async fn renewal_preserves_wildcard_sans_and_their_storage_identity() {
             .is_none()
     );
     let persisted = manager
-        .certificates
+        .certificates()
         .load(&issuer.issuer_key(), "*.example.com")
         .await
         .unwrap()
@@ -1332,7 +1332,7 @@ async fn custom_key_source_supplies_keys_for_obtain_and_rotation() {
         requests: Default::default(),
         keys: std::sync::Mutex::new(keys.into()),
     });
-    let mut manager = CertManager::builder()
+    let manager = CertManager::builder()
         .storage(Arc::new(FileStorage::new(directory.path())))
         .issuers(vec![issuer.clone()])
         .key_type(certon::KeyType::EcdsaP384)
@@ -1340,7 +1340,7 @@ async fn custom_key_source_supplies_keys_for_obtain_and_rotation() {
         .build();
 
     manager.obtain("example.com").await.unwrap();
-    let store = manager.certificates.clone();
+    let store = manager.certificates().clone();
     let initial = store.load("test-ca", "example.com").await.unwrap().unwrap();
     assert_eq!(initial.private_key_pem, initial_key);
 
@@ -1348,7 +1348,14 @@ async fn custom_key_source_supplies_keys_for_obtain_and_rotation() {
     let rotated = store.load("test-ca", "example.com").await.unwrap().unwrap();
     assert_eq!(rotated.private_key_pem, rotated_key);
 
-    manager.policy.reuse_private_keys = true;
+    let manager = CertManager::builder()
+        .storage(manager.storage().clone())
+        .issuers(vec![issuer.clone()])
+        .policy(manager.policy().clone())
+        .key_source(source.clone())
+        .reuse_private_keys(true)
+        .try_build()
+        .unwrap();
     manager.renew("example.com", true).await.unwrap();
     let reused = store.load("test-ca", "example.com").await.unwrap().unwrap();
     assert_eq!(reused.private_key_pem, rotated_key);
