@@ -1049,7 +1049,10 @@ async fn maintenance_repairs_fresh_partial_storage_and_keeps_the_lookup_key_on_r
         let manager = worker.clone();
         Box::pin(async move {
             manager
-                .renew(&domain, reason == certon::maintain::RenewalReason::Revoked)
+                .renew(
+                    &domain,
+                    matches!(reason, certon::maintain::RenewalReason::Revoked { .. }),
+                )
                 .await
         })
     });

@@ -639,7 +639,10 @@ async fn invalid_overlapping_managed_leaf_keeps_its_coverage_for_maintenance() {
             let recorded = recorded.clone();
             Box::pin(async move {
                 let result = manager
-                    .renew(&domain, reason == certon::maintain::RenewalReason::Revoked)
+                    .renew(
+                        &domain,
+                        matches!(reason, certon::maintain::RenewalReason::Revoked { .. }),
+                    )
                     .await;
                 recorded.lock().unwrap().push(result.is_ok());
                 result

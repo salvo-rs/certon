@@ -559,7 +559,6 @@ async fn queued_retry_rechecks_floor_after_actual_job_admission_and_inflight_fai
                     calls.fetch_add(1, Ordering::SeqCst);
                     Box::pin(async { Err(crate::Error::Config("permanent".into())) })
                 }),
-                observed_renew: None,
                 certificates: Arc::new(crate::cert_store::tests::InMemory::default()),
                 revocations: markers,
                 ratio: DEFAULT_RENEWAL_WINDOW_RATIO,
@@ -628,7 +627,6 @@ async fn a_callback_waiting_during_an_update_uses_the_latest_floor_on_failure() 
                 })
             }
         }),
-        observed_renew: None,
         certificates: Arc::new(crate::cert_store::tests::InMemory::default()),
         revocations: Arc::new(Markers::default()),
         ratio: DEFAULT_RENEWAL_WINDOW_RATIO,
@@ -714,7 +712,6 @@ async fn ari_notifications_and_transient_retry_deadlines_survive_interval_update
                 Box::pin(async { Err(crate::Error::Other("temporary".into())) })
             }
         }),
-        observed_renew: None,
         certificates: Arc::new(crate::cert_store::tests::InMemory::default()),
         revocations: Arc::new(Markers::default()),
         ratio: DEFAULT_RENEWAL_WINDOW_RATIO,

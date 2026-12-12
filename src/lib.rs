@@ -333,25 +333,25 @@ pub fn obtain_in_background(domains: &[String]) -> tokio::task::JoinHandle<Resul
 /// # }
 /// ```
 pub fn start_maintenance(config: &CertManager) -> tokio::task::JoinHandle<()> {
-    let renew_func = maintenance_renewal(config);
-
     let manager = Arc::new(config.detached());
-    let observed_manager = Arc::clone(&manager);
-    let observed: Arc<maintain::ObservedRenewFn> = Arc::new(move |domain, leaf| {
-        let manager = Arc::clone(&observed_manager);
-        Box::pin(async move { manager.renew_observed_revocation(&domain, &leaf).await })
-    });
-    maintain::start_maintenance_following_cache(manager, renew_func, observed)
+    let renew = renewal_callback(manager.clone());
+    maintain::start_maintenance_following_cache(manager, renew)
 }
 
 fn maintenance_renewal(config: &CertManager) -> Arc<maintain::ReasonedRenewFn> {
-    let manager = Arc::new(config.detached());
+    renewal_callback(Arc::new(config.detached()))
+}
+
+fn renewal_callback(manager: Arc<CertManager>) -> Arc<maintain::ReasonedRenewFn> {
     Arc::new(move |domain: String, reason: maintain::RenewalReason| {
         let manager = Arc::clone(&manager);
         Box::pin(async move {
-            manager
-                .renew(&domain, reason == maintain::RenewalReason::Revoked)
-                .await
+            match reason {
+                maintain::RenewalReason::Expiring => manager.renew(&domain, false).await,
+                maintain::RenewalReason::Revoked { leaf_hash } => {
+                    manager.renew_observed_revocation(&domain, &leaf_hash).await
+                }
+            }
         })
     })
 }
@@ -436,10 +436,20 @@ mod maintenance_tests {
                 .await
                 .is_ok()
         );
-        let error =
-            maintenance_renewal(&manager)("example.com".into(), maintain::RenewalReason::Revoked)
-                .await
-                .unwrap_err();
+        let cert = manager.cache_certificate("example.com").await.unwrap();
+        let leaf_hash = crate::storage::certificate_leaf_hash(&cert).unwrap();
+        let reason = maintain::RenewalReason::Revoked { leaf_hash };
+        maintenance_renewal(&manager)("example.com".into(), reason.clone())
+            .await
+            .unwrap();
+        manager
+            .cache
+            .update_ocsp_if_present(&cert.hash, Some(crate::ocsp::OcspStatus::Revoked), None)
+            .await
+            .unwrap();
+        let error = maintenance_renewal(&manager)("example.com".into(), reason)
+            .await
+            .unwrap_err();
         assert!(
             error.to_string().contains("configured issuer reached"),
             "{error}"

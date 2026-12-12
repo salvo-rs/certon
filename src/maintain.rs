@@ -5,7 +5,7 @@
 //!
 //! # Overview
 //!
-//! The [`start_maintenance`] function spawns a tokio task that runs two
+//! The [`crate::start_maintenance`] function spawns a tokio task that runs two
 //! interval-driven loops concurrently:
 //!
 //! 1. **Renewal loop** -- periodically checks all managed certificates in the cache and invokes a
@@ -34,8 +34,12 @@ use tracing::{debug, error, info, warn};
 
 use crate::async_jobs::JobQueue;
 use crate::cache::CertCache;
-use crate::cert_store::{CertStore, KeyValueCertStore};
-use crate::certificates::{Certificate, DEFAULT_RENEWAL_WINDOW_RATIO};
+use crate::cert_store::CertStore;
+#[cfg(test)]
+use crate::cert_store::KeyValueCertStore;
+use crate::certificates::Certificate;
+#[cfg(test)]
+use crate::certificates::DEFAULT_RENEWAL_WINDOW_RATIO;
 use crate::error::Result;
 use crate::ocsp::{self, OcspConfig};
 use crate::storage::Storage;
@@ -503,29 +507,26 @@ impl std::fmt::Debug for MaintenanceConfig {
 // Type alias for the renewal callback
 // ---------------------------------------------------------------------------
 
-/// A boxed, async-compatible renewal function.
-///
-/// Given a domain name, the function should attempt to renew the certificate
-/// for that domain. It returns `Ok(())` on success or an error on failure.
-pub type RenewFn = dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync;
+#[cfg(test)]
+type RenewFn = dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync;
 
 /// Why maintenance requested a certificate renewal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenewalReason {
     Expiring,
-    Revoked,
+    /// OCSP identified this leaf. Recheck that the observation is still
+    /// current before forcing replacement after waiting for any locks.
+    Revoked {
+        leaf_hash: String,
+    },
 }
 
 pub type ReasonedRenewFn =
     dyn Fn(String, RenewalReason) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync;
 
-pub(crate) type ObservedRenewFn =
-    dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync;
-
 #[derive(Clone)]
 struct RenewalPolicy {
     renew: Arc<ReasonedRenewFn>,
-    observed_renew: Option<Arc<ObservedRenewFn>>,
     certificates: Arc<dyn CertStore>,
     revocations: Arc<dyn Storage>,
     ratio: f64,
@@ -539,7 +540,6 @@ impl RenewalPolicy {
         };
         Ok(Self {
             renew: crate::maintenance_renewal(&manager),
-            observed_renew: None,
             certificates: Arc::clone(&manager.certificates),
             revocations: Arc::clone(&manager.storage),
             ratio: manager.policy.renewal_window_ratio,
@@ -624,7 +624,6 @@ impl ForcedRenewals {
 async fn run_forced_renewals(
     cache: &CertCache,
     renew: &ReasonedRenewFn,
-    observed: Option<&ObservedRenewFn>,
     manager: Option<&crate::CertManager>,
     backoff: Option<(&Arc<CertCache>, &Arc<RenewalBackoff>)>,
     mut receiver: tokio::sync::mpsc::Receiver<ForcedRenewal>,
@@ -681,10 +680,7 @@ async fn run_forced_renewals(
                             let result = match selected_manager(manager, &current) {
                                 Ok(Some(manager)) => manager.detached()
                                     .renew_observed_revocation(&request.domain, &request.leaf_hash).await,
-                                Ok(None) => match observed {
-                                    Some(observed) => observed(request.domain.clone(), request.leaf_hash).await,
-                                    None => renew(request.domain.clone(), RenewalReason::Revoked).await,
-                                },
+                                Ok(None) => renew(request.domain.clone(), RenewalReason::Revoked { leaf_hash: request.leaf_hash }).await,
                                 Err(error) => Err(error),
                             };
                             match result {
@@ -725,24 +721,9 @@ async fn run_forced_renewals(
 // start_maintenance
 // ---------------------------------------------------------------------------
 
-/// Spawn a background tokio task that periodically checks for certificate
-/// renewals and refreshes OCSP staples.
-///
-/// The task runs until the [`CertCache`] stop signal is received (via
-/// [`CertCache::stop`]).
-///
-/// # Arguments
-///
-/// * `cache` -- shared certificate cache whose contents are inspected.
-/// * `config` -- maintenance intervals and OCSP configuration.
-/// * `renew_func` -- callback invoked for each domain that needs renewal.
-///
-/// # Returns
-///
-/// A [`JoinHandle`] for the spawned task. Dropping the handle detaches the
-/// task but does **not** cancel it; use [`CertCache::stop`] to request
-/// graceful shutdown.
-pub fn start_maintenance(
+// Test fixtures with key-value storage and callbacks that ignore the reason.
+#[cfg(test)]
+fn start_maintenance(
     cache: Arc<CertCache>,
     config: MaintenanceConfig,
     renew_func: Arc<RenewFn>,
@@ -758,7 +739,8 @@ pub fn start_maintenance(
     )
 }
 
-/// Start maintenance using the manager's certificate store and renewal policy.
+/// Start a custom fixed-interval loop with an explicit store and renewal policy.
+/// Use [`crate::start_maintenance`] to follow a manager's live cache settings.
 /// Each loop has an independent four-execution, 68-admitted expiration-renewal
 /// budget, including each job's own revocation-marker read and storage preflight.
 /// Full-cache marker scans coalesce independently with up to eight concurrent reads.
@@ -777,25 +759,12 @@ pub fn start_maintenance_with_policy(
     certificates: Arc<dyn CertStore>,
     ratio: f64,
 ) -> JoinHandle<()> {
-    start_maintenance_with_observed_renewal(cache, config, renew, certificates, ratio, None, None)
-}
-
-pub(crate) fn start_maintenance_with_observed_renewal(
-    cache: Arc<CertCache>,
-    config: MaintenanceConfig,
-    renew: Arc<ReasonedRenewFn>,
-    certificates: Arc<dyn CertStore>,
-    ratio: f64,
-    observed_renew: Option<Arc<ObservedRenewFn>>,
-    ari_manager: Option<Arc<crate::CertManager>>,
-) -> JoinHandle<()> {
     let policy = RenewalPolicy {
         renew,
-        observed_renew,
         certificates,
         revocations: config.storage.clone(),
         ratio,
-        ari_manager,
+        ari_manager: None,
     };
     let intervals = IntervalSource::Fixed(MaintenanceIntervals::new(
         config.renew_check_interval,
@@ -807,7 +776,6 @@ pub(crate) fn start_maintenance_with_observed_renewal(
 pub(crate) fn start_maintenance_following_cache(
     manager: Arc<crate::CertManager>,
     renew: Arc<ReasonedRenewFn>,
-    observed_renew: Arc<ObservedRenewFn>,
 ) -> JoinHandle<()> {
     // Subscribe before reading. Watch retains the last pair even if options
     // change before this task starts, during a scan, or during panic recovery.
@@ -821,7 +789,6 @@ pub(crate) fn start_maintenance_following_cache(
     };
     let policy = RenewalPolicy {
         renew,
-        observed_renew: Some(observed_renew),
         certificates: manager.certificates.clone(),
         revocations: manager.storage.clone(),
         ratio: manager.policy.renewal_window_ratio,
@@ -940,7 +907,6 @@ async fn maintenance_loop(
     let force_renewals = run_forced_renewals(
         &cache,
         policy.renew.as_ref(),
-        policy.observed_renew.as_deref(),
         policy.ari_manager.as_deref(),
         Some((&cache, &backoff)),
         force_receiver,
@@ -1540,7 +1506,7 @@ async fn update_ocsp_staples(
     };
     tokio::join!(
         refresh,
-        run_forced_renewals(cache, renew_func, None, None, None, receiver)
+        run_forced_renewals(cache, renew_func, None, None, receiver)
     );
 }
 
@@ -2453,7 +2419,7 @@ mod tests {
                 let called = Arc::clone(&attempts);
                 let worker = tokio::spawn(async move {
                     let renew: Arc<ReasonedRenewFn> = Arc::new(move |_, reason| {
-                        assert!(matches!(reason, RenewalReason::Revoked));
+                        assert!(matches!(reason, RenewalReason::Revoked { .. }));
                         called.fetch_add(1, Ordering::SeqCst);
                         Box::pin(async { Ok(()) })
                     });
@@ -2645,7 +2611,7 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let called = Arc::clone(&attempts);
         let renew: Arc<ReasonedRenewFn> = Arc::new(move |_, reason| {
-            assert!(matches!(reason, RenewalReason::Revoked));
+            assert!(matches!(reason, RenewalReason::Revoked { .. }));
             called.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(crate::Error::Other("CA is unavailable".into())) })
         });
@@ -2675,7 +2641,7 @@ mod tests {
             )
             .await;
             drop(forced);
-            run_forced_renewals(&cache, renew.as_ref(), None, None, None, receiver).await;
+            run_forced_renewals(&cache, renew.as_ref(), None, None, receiver).await;
             let actual = cache.get_by_hash(&hash).await.unwrap();
             assert_eq!(actual.ocsp_status, Some(ocsp::OcspStatus::Revoked));
             assert!(actual.ocsp_response.is_none());
@@ -2749,7 +2715,6 @@ mod tests {
         );
         let policy = RenewalPolicy {
             renew: crate::maintenance_renewal(&manager),
-            observed_renew: None,
             certificates: manager.certificates.clone(),
             revocations: manager.storage.clone(),
             ratio: manager.policy.renewal_window_ratio,
@@ -2854,7 +2819,6 @@ mod tests {
         check_renewals_with_policy(
             &cache,
             &RenewalPolicy {
-                observed_renew: None,
                 renew: renew_func,
                 revocations: Arc::new(DummyStorage),
                 certificates: Arc::new(crate::cert_store::tests::InMemory::default()),
@@ -2892,7 +2856,6 @@ mod tests {
         check_renewals_with_policy(
             &cache,
             &RenewalPolicy {
-                observed_renew: None,
                 renew: renew_func,
                 revocations: Arc::new(DummyStorage),
                 certificates: Arc::new(crate::cert_store::tests::InMemory::default()),
@@ -2930,7 +2893,6 @@ mod tests {
         check_renewals_with_policy(
             &cache,
             &RenewalPolicy {
-                observed_renew: None,
                 renew: renew_func,
                 revocations: Arc::new(DummyStorage),
                 certificates: Arc::new(crate::cert_store::tests::InMemory::default()),
@@ -2967,7 +2929,6 @@ mod tests {
         check_renewals_with_policy(
             &cache,
             &RenewalPolicy {
-                observed_renew: None,
                 renew: renew_func,
                 revocations: Arc::new(DummyStorage),
                 certificates: Arc::new(crate::cert_store::tests::InMemory::default()),
@@ -3033,7 +2994,6 @@ mod tests {
         let counter = calls.clone();
         let policy = RenewalPolicy {
             ari_manager: None,
-            observed_renew: None,
             revocations: Arc::new(DummyStorage),
             ratio: 0.5,
             certificates: Arc::new(crate::cert_store::tests::InMemory::default()),
@@ -3071,7 +3031,6 @@ mod tests {
         store.save("ca", &resource).await.unwrap();
         let policy = RenewalPolicy {
             ari_manager: None,
-            observed_renew: None,
             revocations: Arc::new(DummyStorage),
             ratio: DEFAULT_RENEWAL_WINDOW_RATIO,
             certificates: store,

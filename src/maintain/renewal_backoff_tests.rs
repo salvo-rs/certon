@@ -80,7 +80,6 @@ fn certificate(id: u8) -> Certificate {
 fn policy(storage: Arc<Markers>, calls: Arc<AtomicUsize>) -> RenewalPolicy {
     RenewalPolicy {
         ari_manager: None,
-        observed_renew: None,
         ratio: DEFAULT_RENEWAL_WINDOW_RATIO,
         revocations: storage,
         certificates: Arc::new(crate::cert_store::tests::InMemory::default()),
@@ -568,22 +567,23 @@ async fn ari_moving_future_during_marker_wait_does_not_create_a_failure_penalty(
             })
             .build(),
     );
-    let handle = start_maintenance_with_observed_renewal(
+    let intervals = MaintenanceIntervals::new(Duration::from_secs(600), Duration::from_secs(3600));
+    let handle = start_maintenance_impl(
         cache.clone(),
         MaintenanceConfig {
-            renew_check_interval: Duration::from_secs(600),
-            ocsp_check_interval: Duration::from_secs(3600),
+            renew_check_interval: intervals.renew,
+            ocsp_check_interval: intervals.ocsp,
             ocsp: OcspConfig {
                 disable_stapling: true,
                 ..Default::default()
             },
             storage: markers.clone(),
         },
-        policy.renew,
-        policy.certificates,
-        policy.ratio,
-        None,
-        Some(manager),
+        RenewalPolicy {
+            ari_manager: Some(manager),
+            ..policy
+        },
+        IntervalSource::Fixed(intervals),
     );
     for _ in 0..20 {
         tokio::task::yield_now().await;

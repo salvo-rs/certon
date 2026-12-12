@@ -7,6 +7,16 @@ their accessors. Use `CertManager::builder()` to configure a different backend
 or policy. An explicit `.certificates(...)` still permits independent storage.
 Clones share the existing job queue, cache and storage handles.
 
+## After 0.5
+
+Use `certon::start_maintenance(&manager)` for manager-backed renewal. The
+unqualified low-level `maintain::start_maintenance` and its `RenewFn` alias
+were removed. For a custom fixed-interval scheduler, pass the certificate
+store and renewal ratio explicitly to `maintain::start_maintenance_with_policy`.
+The callback receives the domain and `RenewalReason`. Match revocations as
+`RenewalReason::Revoked { leaf_hash }`. Verify the observation against the
+current resource after any asynchronous waits before forcing replacement.
+
 ## From 0.4 to 0.5
 
 Use `certon = "0.5"` in `Cargo.toml` and Rust 1.95 or newer.
@@ -43,8 +53,7 @@ timer. Startup and panic recovery read the latest pair. Zero durations and
 durations outside the monotonic clock's range use the corresponding defaults
 (600 seconds for renewal, 3600 seconds for OCSP).
 
-Lower-level `maintain::start_maintenance` and
-`maintain::start_maintenance_with_policy` continue using their explicit
+Lower-level `maintain::start_maintenance_with_policy` uses its explicit
 `MaintenanceConfig` intervals; cache option updates do not override them.
 These updates change periodic scans, including their shared revocation-marker
 checks. Independent ARI notifications, OCSP due-index deadlines, active jobs,
@@ -247,8 +256,6 @@ Certificate lifecycle corrections:
 - Manager maintenance uses its configured `CertStore` and renewal window.
   Low-level callers can use `maintain::start_maintenance_with_policy` with
   `ReasonedRenewFn` / `RenewalReason` to distinguish expiration from revocation.
-  The legacy low-level callback remains supported; callbacks using that API
-  must implement their own revocation handling.
 - `manage_in_background` now applies backpressure and may wait while its
   manager family's queue is full. A manager and its detached copies share
   four execution slots and capacity for 68 admitted jobs (four running plus
@@ -537,8 +544,8 @@ The built-in manager callback rechecks both the cached observation and shared
 storage after lifecycle lock waits. A healthy replacement is only reloaded;
 a replacement independently verified revoked or due follows its own single
 renewal attempt. Custom
-`maintain::start_maintenance*` callbacks retain their existing signature and
-receive the domain observed at dispatch; they must recheck their own resource
+`maintain::start_maintenance_with_policy` callbacks receive the observed
+domain and leaf hash. They must recheck their own resource
 identity after asynchronous waits before forcing a replacement. Maintenance
 does not wrap a callback in a long retry/backoff loop.
 

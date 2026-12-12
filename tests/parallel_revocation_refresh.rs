@@ -219,7 +219,7 @@ async fn cancelling_refresh_drops_every_in_flight_read() {
 async fn stopping_maintenance_drops_in_flight_marker_reads() {
     let (_directory, storage, manager) = fixture(25).await;
     storage.block_all.store(true, Ordering::SeqCst);
-    let maintenance = certon::maintain::start_maintenance(
+    let maintenance = certon::maintain::start_maintenance_with_policy(
         manager.cache.clone(),
         certon::maintain::MaintenanceConfig {
             renew_check_interval: Duration::from_millis(1),
@@ -230,7 +230,9 @@ async fn stopping_maintenance_drops_in_flight_marker_reads() {
                 ..Default::default()
             },
         },
-        Arc::new(|_| Box::pin(async { panic!("fresh certificates must not request renewal") })),
+        Arc::new(|_, _| Box::pin(async { panic!("fresh certificates must not request renewal") })),
+        Arc::new(certon::KeyValueCertStore::new(storage.clone())),
+        certon::certificates::DEFAULT_RENEWAL_WINDOW_RATIO,
     );
     until(|| async { storage.active.load(Ordering::SeqCst) == 8 }).await;
     tokio::time::timeout(Duration::from_secs(5), manager.cache.stop_and_wait())
