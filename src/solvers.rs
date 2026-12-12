@@ -924,7 +924,7 @@ impl TlsAlpn01Solver {
         let resolver = ChallengeCertResolver {
             challenges: Arc::clone(&self.challenges),
         };
-        let mut config = rustls::ServerConfig::builder()
+        let mut config = crate::crypto::tls_server_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(resolver));
         config.alpn_protocols = vec![ACME_TLS_ALPN_PROTOCOL.to_vec()];
@@ -2254,7 +2254,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut server_config = rustls::ServerConfig::builder()
+        let mut server_config = crate::crypto::tls_server_builder()
             .with_no_client_auth()
             .with_cert_resolver(
                 Arc::clone(&resolver) as Arc<dyn rustls::server::ResolvesServerCert>
@@ -2262,7 +2262,7 @@ mod tests {
         server_config.alpn_protocols = vec![b"h2".to_vec(), b"acme-tls/1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
 
-        let mut client_config = rustls::ClientConfig::builder()
+        let mut client_config = crate::crypto::tls_client_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
             .with_no_client_auth();
@@ -2319,7 +2319,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut server_config = rustls::ServerConfig::builder()
+        let mut server_config = crate::crypto::tls_server_builder()
             .with_no_client_auth()
             .with_cert_resolver(
                 Arc::clone(&resolver) as Arc<dyn rustls::server::ResolvesServerCert>
@@ -2327,7 +2327,7 @@ mod tests {
         server_config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
 
-        let mut client_config = rustls::ClientConfig::builder()
+        let mut client_config = crate::crypto::tls_client_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
             .with_no_client_auth();
@@ -2374,13 +2374,13 @@ mod tests {
             },
         );
         let resolver = ChallengeCertResolver { challenges };
-        let mut server_config = rustls::ServerConfig::builder()
+        let mut server_config = crate::crypto::tls_server_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(resolver));
         server_config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
 
-        let mut client_config = rustls::ClientConfig::builder()
+        let mut client_config = crate::crypto::tls_client_builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
             .with_no_client_auth();

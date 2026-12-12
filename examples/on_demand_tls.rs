@@ -77,7 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     roots.add(external_leaf)?;
     roots.add(on_demand_leaf)?;
     let client = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
+        certon::crypto::tls_client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ));

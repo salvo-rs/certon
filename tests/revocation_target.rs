@@ -155,7 +155,7 @@ fn handshake(
     let mut roots = rustls::RootCertStore::empty();
     roots.add(a.root.clone()).unwrap();
     roots.add(b.root.clone()).unwrap();
-    let client = rustls::ClientConfig::builder()
+    let client = certon::crypto::tls_client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let mut client = rustls::Connection::Client(
