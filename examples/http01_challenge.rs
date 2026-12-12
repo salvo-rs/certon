@@ -65,7 +65,7 @@ async fn main() -> Result<()> {
 
     // -- Build the TLS config --------------------------------------------------
     let resolver = CertResolver::new(manager.cache.clone());
-    let tls_config = rustls::ServerConfig::builder()
+    let tls_config = certon::crypto::tls_server_builder()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(resolver));
 

@@ -249,7 +249,7 @@ async fn handshake(manager: &CertManager, issuer: &Issuer, domain: &str) -> Vec<
     certon::install_default_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(issuer.root.clone()).unwrap();
-    let client = rustls::ClientConfig::builder()
+    let client = certon::crypto::tls_client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let (server_io, client_io) = tokio::io::duplex(16384);

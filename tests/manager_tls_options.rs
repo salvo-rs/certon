@@ -117,7 +117,7 @@ async fn allowlist_admission(
             .build()
             .server_config()
     } else {
-        rustls::ServerConfig::builder()
+        certon::crypto::tls_server_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(certon::handshake::CertResolver::with_on_demand(
                 CertCache::new(CacheOptions::default()),

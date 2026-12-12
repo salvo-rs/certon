@@ -2562,10 +2562,10 @@ pub(crate) mod tests {
         crate::install_default_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(trusted_root).unwrap();
-        let client = rustls::ClientConfig::builder()
+        let client = crate::crypto::tls_client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let server = rustls::ServerConfig::builder()
+        let server = crate::crypto::tls_server_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(crate::handshake::CertResolver::new(cache)));
         let (server_io, client_io) = tokio::io::duplex(16384);
@@ -3403,10 +3403,10 @@ pub(crate) mod tests {
             crate::install_default_crypto_provider();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(root).unwrap();
-            let client = rustls::ClientConfig::builder()
+            let client = crate::crypto::tls_client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            let server_config = rustls::ServerConfig::builder()
+            let server_config = crate::crypto::tls_server_builder()
                 .with_no_client_auth()
                 .with_cert_resolver(Arc::new(crate::handshake::CertResolver::new(cache.clone())));
             let (server_io, client_io) = tokio::io::duplex(16384);

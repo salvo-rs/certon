@@ -778,11 +778,22 @@ pub(crate) fn site_snapshot_key_from_prefix(site: &str) -> String {
 }
 
 #[derive(Serialize, Deserialize)]
-struct CertificateSnapshot {
+struct CertificateSnapshot<M = CertificateResource, B = Vec<u8>> {
     version: u32,
-    metadata: CertificateResource,
-    certificate_pem: Vec<u8>,
-    private_key_pem: Vec<u8>,
+    metadata: M,
+    certificate_pem: B,
+    private_key_pem: B,
+}
+
+impl<'a> From<&'a CertificateResource> for CertificateSnapshot<&'a CertificateResource, &'a [u8]> {
+    fn from(cert: &'a CertificateResource) -> Self {
+        Self {
+            version: 1,
+            metadata: cert,
+            certificate_pem: &cert.certificate_pem,
+            private_key_pem: &cert.private_key_pem,
+        }
+    }
 }
 
 /// Publish a complete, versioned certificate snapshot in one atomic store.
@@ -793,12 +804,7 @@ pub async fn store_certificate(
     issuer_key: &str,
     cert: &CertificateResource,
 ) -> Result<()> {
-    let snapshot = CertificateSnapshot {
-        version: 1,
-        metadata: cert.clone(),
-        certificate_pem: cert.certificate_pem.clone(),
-        private_key_pem: cert.private_key_pem.clone(),
-    };
+    let snapshot = CertificateSnapshot::from(cert);
     let bytes = serde_json::to_vec(&snapshot).map_err(|e| {
         Error::Storage(StorageError::Serialize(format!(
             "encoding certificate metadata: {e}"
@@ -1133,6 +1139,40 @@ mod tests {
     }
 
     // -- CertificateResource -----------------------------------------------
+
+    #[test]
+    fn snapshot_borrows_inputs_and_preserves_v1_encoding() {
+        let cert = CertificateResource {
+            sans: vec!["example.test".into()],
+            certificate_pem: vec![0, 1, 2],
+            private_key_pem: vec![3, 4, 255],
+            issuer_data: Some(serde_json::json!({"key": "value"})),
+            issuer_key: "issuer".into(),
+        };
+        let borrowed = CertificateSnapshot::from(&cert);
+        assert!(std::ptr::eq(borrowed.metadata, &cert));
+        assert!(std::ptr::eq(
+            borrowed.certificate_pem,
+            cert.certificate_pem.as_slice()
+        ));
+        assert!(std::ptr::eq(
+            borrowed.private_key_pem,
+            cert.private_key_pem.as_slice()
+        ));
+
+        let bytes = serde_json::to_vec(&borrowed).unwrap();
+        let previous = CertificateSnapshot {
+            version: 1,
+            metadata: cert.clone(),
+            certificate_pem: cert.certificate_pem.clone(),
+            private_key_pem: cert.private_key_pem.clone(),
+        };
+        assert_eq!(bytes, serde_json::to_vec(&previous).unwrap());
+        let loaded: CertificateSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.private_key_pem, cert.private_key_pem);
+        assert_eq!(loaded.certificate_pem, cert.certificate_pem);
+        assert_eq!(loaded.metadata.issuer_data, cert.issuer_data);
+    }
 
     #[test]
     fn names_key_basic() {
