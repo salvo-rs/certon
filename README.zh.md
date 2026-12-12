@@ -97,7 +97,7 @@ async fn main() -> certon::Result<()> {
 
 ```toml
 [dependencies]
-certon = "0.5"
+certon = "0.6"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -114,7 +114,7 @@ Certon 支持两种加密后端，通过 feature flag 选择：
 
 ```toml
 [dependencies]
-certon = { version = "0.5", default-features = false, features = ["ring", "zerossl", "dns-01", "rsa-keys"] }
+certon = { version = "0.6", default-features = false, features = ["ring", "zerossl", "dns-01", "rsa-keys"] }
 ```
 
 ## 快速开始
@@ -590,7 +590,7 @@ Certon 采用 [Apache 许可证 2.0](LICENSE) 许可。
 仅使用 ACME 和 ECDSA 时，可以禁用默认功能：
 
 ```toml
-certon = { version = "0.5", default-features = false, features = ["ring"] }
+certon = { version = "0.6", default-features = false, features = ["ring"] }
 ```
 
 - `zerossl`：ZeroSSL issuer 和 REST API。

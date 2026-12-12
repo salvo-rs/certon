@@ -1,13 +1,18 @@
 # Upgrading certon
 
-## Read-only manager configuration
+## From 0.5 to 0.6
+
+Use `certon = "0.6"` in `Cargo.toml` and Rust 1.95 or newer. Upgrade
+middleware and application dependencies together when they exchange certon types.
+
+### Read-only manager configuration
 
 Read `manager.storage()`, `manager.certificates()` and `manager.policy()` through
 their accessors. Use `CertManager::builder()` to configure a different backend
 or policy. An explicit `.certificates(...)` still permits independent storage.
 Clones share the existing job queue, cache and storage handles.
 
-## After 0.5
+### Maintenance callbacks
 
 Use `certon::start_maintenance(&manager)` for manager-backed renewal. The
 unqualified low-level `maintain::start_maintenance` and its `RenewFn` alias
@@ -16,6 +21,12 @@ store and renewal ratio explicitly to `maintain::start_maintenance_with_policy`.
 The callback receives the domain and `RenewalReason`. Match revocations as
 `RenewalReason::Revoked { leaf_hash }`. Verify the observation against the
 current resource after any asynchronous waits before forcing replacement.
+`RenewalReason` implements `Clone` but no longer implements `Copy`; clone it
+explicitly when reusing an owned reason.
+
+Persisted certificate snapshots and lock token formats are unchanged. To import
+older certificate triplets, follow the [offline import instructions](#importing-legacy-certificate-triplets-offline).
+The runtime legacy-reading fallback remains available in this release.
 
 ## From 0.4 to 0.5
 
