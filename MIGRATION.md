@@ -1238,3 +1238,17 @@ The existing `RateLimited { retry_after, .. }` variant remains supported.
 This change does not introduce parsing or scheduling of HTTP `Retry-After`
 headers for signed requests: the retry loop continues using its configured
 intervals. ARI's separate `Retry-After` handling is unchanged.
+
+## Importing legacy certificate triplets offline
+
+Back up the storage directory and stop all writers. Run
+`cargo run --example import_certificate -- <directory> <issuer-key> <names-key>`
+once for each resource. Use its original issuer key and the sorted names key,
+not the sanitized path component. The importer validates key ownership and
+certificate names, rejects pending or confirmed revocations, and leaves the
+original files in place. It skips existing snapshots and stops on a snapshot
+that cannot be decoded. Storage must be offline throughout the operation.
+
+This step changes only the certificate representation under the same issuer.
+Account and CA identity migrations are separate. The importer does not change
+OCSP cache entries, delete old assets or issue certificates.
