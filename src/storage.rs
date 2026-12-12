@@ -182,10 +182,8 @@ impl Default for LockToken {
 pub struct LockGuard {
     storage: Arc<dyn Storage>,
     name: String,
-    token: LockToken,
-    /// Set when an owned release task takes responsibility for cleanup, so
-    /// `Drop` does not release the same lock a second time.
-    released: bool,
+    // Hand ownership to one release task, even if its waiter is cancelled.
+    token: Option<LockToken>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -208,30 +206,29 @@ impl LockGuard {
     /// Dropping the guard does the same thing without waiting and without
     /// reporting. Use this where a caller can act on the failure.
     pub async fn release(mut self) -> Result<()> {
-        self.released = true;
-        let storage = Arc::clone(&self.storage);
-        let name = self.name.clone();
-        let token = self.token.clone();
-        self.runtime
-            .spawn(async move { storage.unlock(&name, &token).await })
-            .await
+        let task = self.spawn_release().expect("a live guard owns its token");
+        task.await
             .map_err(|e| crate::error::Error::Other(format!("lock release task failed: {e}")))?
+    }
+
+    fn spawn_release(&mut self) -> Option<tokio::task::JoinHandle<Result<()>>> {
+        let token = self.token.take()?;
+        let storage = Arc::clone(&self.storage);
+        let name = std::mem::take(&mut self.name);
+        Some(self.runtime.spawn(async move {
+            let result = storage.unlock(&name, &token).await;
+            if let Err(error) = &result {
+                // The waiter may have gone away. Never retry an ambiguous unlock.
+                warn!(lock = %name, %error, "failed to release a lock");
+            }
+            result
+        }))
     }
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        if self.released {
-            return;
-        }
-        let storage = Arc::clone(&self.storage);
-        let name = std::mem::take(&mut self.name);
-        let token = self.token.clone();
-        self.runtime.spawn(async move {
-            if let Err(error) = storage.unlock(&name, &token).await {
-                warn!(lock = %name, %error, "failed to release a lock on drop");
-            }
-        });
+        drop(self.spawn_release());
     }
 }
 
@@ -247,8 +244,7 @@ pub async fn acquire(storage: Arc<dyn Storage>, name: &str) -> Result<LockGuard>
         let result = storage.lock(&name).await.map(|token| LockGuard {
             storage,
             name,
-            token,
-            released: false,
+            token: Some(token),
             runtime,
         });
         // If acquisition was cancelled, dropping the undelivered guard releases it.
@@ -276,8 +272,7 @@ pub async fn try_acquire(
             maybe_token.map(|token| LockGuard {
                 storage,
                 name,
-                token,
-                released: false,
+                token: Some(token),
                 runtime,
             })
         });
@@ -1325,7 +1320,10 @@ mod lock_guard_tests {
         assert!(second.is_none(), "it is somebody else's turn");
         held.release().await.unwrap();
     }
+    #[derive(Default)]
     struct PausedStorage {
+        reject_release: bool,
+        unlocks: std::sync::Mutex<Vec<LockToken>>,
         entered: tokio::sync::Notify,
         proceed: tokio::sync::Notify,
         released: tokio::sync::Notify,
@@ -1359,7 +1357,11 @@ mod lock_guard_tests {
             }
             Ok(LockToken::new())
         }
-        async fn unlock(&self, _: &str, _: &LockToken) -> Result<()> {
+        async fn unlock(&self, _: &str, token: &LockToken) -> Result<()> {
+            self.unlocks.lock().unwrap().push(token.clone());
+            if self.reject_release {
+                return Err(crate::Error::Other("injected release failure".into()));
+            }
             if !self.pause_acquire {
                 self.entered.notify_one();
                 self.proceed.notified().await;
@@ -1369,12 +1371,24 @@ mod lock_guard_tests {
         }
     }
 
+    #[tokio::test]
+    async fn failed_release_reports_the_error_without_retrying_the_lease() {
+        let backend = Arc::new(PausedStorage {
+            reject_release: true,
+            ..Default::default()
+        });
+        let guard = acquire(backend.clone(), "once").await.unwrap();
+        let token = guard.token.clone().unwrap();
+        let err = guard.release().await.unwrap_err();
+        assert!(err.to_string().contains("injected release failure"));
+        tokio::task::yield_now().await;
+        assert_eq!(backend.unlocks.lock().unwrap().as_slice(), &[token]);
+    }
+
     async fn cancellation_during_transition(pause_acquire: bool) {
         let backend = Arc::new(PausedStorage {
-            entered: Default::default(),
-            proceed: Default::default(),
-            released: Default::default(),
             pause_acquire,
+            ..Default::default()
         });
         let storage: Arc<dyn Storage> = backend.clone();
         let task = tokio::spawn(async move {
