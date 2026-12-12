@@ -1067,6 +1067,42 @@ pub fn normalize_domain(domain: &str) -> Result<String> {
         .map_err(|_| CryptoError::Signing(format!("IDNA conversion failed for '{domain}'")).into())
 }
 
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::CryptoProvider;
+
+    if let Some(provider) = CryptoProvider::get_default() {
+        return Arc::clone(provider);
+    }
+    crate::install_default_crypto_provider();
+    Arc::clone(CryptoProvider::get_default().expect("certon requires a rustls provider"))
+}
+
+/// Start a server configuration using the host's provider and rustls defaults.
+///
+/// Installs certon's provider if the process has not selected one.
+///
+/// # Panics
+///
+/// Panics if the provider cannot support the default TLS versions.
+pub fn tls_server_builder() -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
+    rustls::ServerConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .expect("provider must support the default TLS versions")
+}
+
+/// Start a client configuration using the host's provider and rustls defaults.
+///
+/// Installs certon's provider if the process has not selected one.
+///
+/// # Panics
+///
+/// Panics if the provider cannot support the default TLS versions.
+pub fn tls_client_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .expect("provider must support the default TLS versions")
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1074,6 +1110,21 @@ pub fn normalize_domain(domain: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_builders_keep_the_process_provider() {
+        crate::install_default_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let client = tls_client_builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let resolver = rustls::server::ResolvesServerCertUsingSni::new();
+        let server = tls_server_builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver));
+        assert!(Arc::ptr_eq(client.crypto_provider(), provider));
+        assert!(Arc::ptr_eq(server.crypto_provider(), provider));
+    }
 
     #[test]
     fn test_generate_and_roundtrip_ecdsa_p256() {
