@@ -75,7 +75,7 @@ impl Server {
                 .self_signed(&key)
                 .unwrap();
             let root = reqwest::Certificate::from_der(cert.der()).unwrap();
-            let config = rustls::ServerConfig::builder()
+            let config = certon::crypto::tls_server_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.der().clone()],

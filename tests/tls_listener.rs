@@ -42,7 +42,7 @@ impl Fixture {
         let cache = CertCache::new(Default::default());
         cache.add(certificate).await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let server = rustls::ServerConfig::builder()
+        let server = certon::crypto::tls_server_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(RecordingResolver {
                 inner: CertResolver::new(cache),
@@ -60,7 +60,7 @@ impl Fixture {
         .unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(leaf.der().clone()).unwrap();
-        let client = rustls::ClientConfig::builder()
+        let client = certon::crypto::tls_client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         Self {
@@ -333,7 +333,7 @@ async fn first_handshakes_share_one_authorized_certificate_obtain() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.der().clone()).unwrap();
     let connector = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
+        certon::crypto::tls_client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ));
@@ -442,7 +442,7 @@ async fn external_sources_run_in_order_and_skip_invalid_credentials() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(good.cert.der().clone()).unwrap();
     let connector = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
+        certon::crypto::tls_client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ));

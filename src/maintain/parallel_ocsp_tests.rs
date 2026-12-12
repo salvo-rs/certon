@@ -128,10 +128,10 @@ async fn tls(cache: Arc<CertCache>, cert: &Certificate) -> Vec<u8> {
     crate::install_default_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert_chain[1].clone()).unwrap();
-    let client = rustls::ClientConfig::builder()
+    let client = crate::crypto::tls_client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let server = rustls::ServerConfig::builder()
+    let server = crate::crypto::tls_server_builder()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(crate::handshake::CertResolver::new(cache)));
     let (server_io, client_io) = tokio::io::duplex(16384);

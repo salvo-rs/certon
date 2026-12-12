@@ -42,7 +42,7 @@ impl rustls::client::danger::ServerCertVerifier for ChallengeVerifier {
 }
 
 pub(crate) async fn peer_certificate(stream: TcpStream, domain: &'static str) -> Vec<u8> {
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = certon::crypto::tls_client_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(ChallengeVerifier))
         .with_no_client_auth();
