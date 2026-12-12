@@ -113,7 +113,6 @@ fn policy(
                 Ok(())
             })
         }),
-        observed_renew: None,
         certificates: store,
         revocations: Arc::new(crate::FileStorage::new(directory.path())),
         ratio: DEFAULT_RENEWAL_WINDOW_RATIO,

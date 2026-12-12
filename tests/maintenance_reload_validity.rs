@@ -141,7 +141,10 @@ impl Fixture {
             let outcomes = outcomes.clone();
             Box::pin(async move {
                 let result = manager
-                    .renew(&domain, reason == certon::maintain::RenewalReason::Revoked)
+                    .renew(
+                        &domain,
+                        matches!(reason, certon::maintain::RenewalReason::Revoked { .. }),
+                    )
                     .await;
                 outcomes.lock().unwrap().push(result.is_ok());
                 result

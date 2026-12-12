@@ -431,22 +431,24 @@ async fn other_live_instances_quarantine_on_explicit_shared_marker_refresh() {
     assert!(handshake(&peer, &issuer).await.is_ok());
     assert_eq!(peer.refresh_revocations().await.unwrap(), 1);
     assert!(handshake(&peer, &issuer).await.is_err());
-    let maintenance = certon::maintain::start_maintenance(
+    let maintenance = certon::maintain::start_maintenance_with_policy(
         maintenance_peer.cache.clone(),
         certon::maintain::MaintenanceConfig {
             renew_check_interval: std::time::Duration::from_millis(5),
             ocsp_check_interval: std::time::Duration::from_millis(5),
-            storage,
+            storage: storage.clone(),
             ocsp: OcspConfig {
                 disable_stapling: true,
                 ..Default::default()
             },
         },
-        Arc::new(|_| {
+        Arc::new(|_, _| {
             Box::pin(async {
                 panic!("fresh revoked leaf must be quarantined, not renewed implicitly")
             })
         }),
+        Arc::new(certon::KeyValueCertStore::new(storage.clone())),
+        certon::certificates::DEFAULT_RENEWAL_WINDOW_RATIO,
     );
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !maintenance_peer.cache.get_all().await.is_empty() {
