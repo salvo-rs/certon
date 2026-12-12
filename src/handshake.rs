@@ -840,6 +840,7 @@ const BACKGROUND_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct BackgroundTasks {
+    active: usize,
     // None means running; Some is the earliest permitted retry time.
     entries: HashMap<String, Option<Instant>>,
     waiters: HashMap<String, tokio::sync::watch::Sender<()>>,
@@ -875,18 +876,20 @@ impl BackgroundWork {
     ) -> Option<Self> {
         let now = Instant::now();
         let mut state = tasks.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .entries
-            .retain(|_, retry| retry.is_none_or(|at| at > now));
-        if state.entries.contains_key(&key)
-            || state.entries.values().filter(|at| at.is_none()).count() >= MAX_BACKGROUND_TASKS
-        {
+        // An expired cooldown can be reused in place. Other expired keys
+        // only need to be reclaimed when admitting a new key at capacity.
+        if state.active >= MAX_BACKGROUND_TASKS {
             return None;
         }
+        let reusing = match state.entries.get(&key) {
+            Some(Some(deadline)) if *deadline <= now => true,
+            Some(_) => return None,
+            None => false,
+        };
         if !allow() {
             return None;
         }
-        if state.entries.len() >= MAX_BACKGROUND_KEYS {
+        if !reusing && state.entries.len() >= MAX_BACKGROUND_KEYS {
             let oldest_key = state
                 .entries
                 .iter()
@@ -896,6 +899,7 @@ impl BackgroundWork {
             state.entries.remove(&oldest_key);
         }
         state.entries.insert(key.clone(), None);
+        state.active += 1;
         Some(Self {
             tasks: Arc::clone(tasks),
             key,
@@ -906,6 +910,7 @@ impl BackgroundWork {
 impl Drop for BackgroundWork {
     fn drop(&mut self) {
         let mut state = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        state.active -= 1;
         state.entries.insert(
             self.key.clone(),
             Some(Instant::now() + BACKGROUND_RETRY_DELAY),
@@ -1529,6 +1534,21 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn cancellation_releases_the_background_task_slot() {
+        let tasks = Arc::new(Mutex::new(BackgroundTasks::default()));
+        let work = BackgroundWork::try_start(&tasks, "cancelled".into()).unwrap();
+        let task = tokio::spawn(async move {
+            let _work = work;
+            std::future::pending::<()>().await;
+        });
+        assert_eq!(tasks.lock().unwrap().active, 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(tasks.lock().unwrap().active, 0);
+        assert!(BackgroundWork::try_start(&tasks, "cancelled".into()).is_none());
+    }
+
     #[test]
     fn background_work_has_task_and_memory_bounds_and_retry_cooldown() {
         let tasks = Arc::new(Mutex::new(BackgroundTasks::default()));
@@ -1553,7 +1573,14 @@ mod tests {
             .unwrap()
             .entries
             .insert("1".into(), Some(Instant::now() - Duration::from_secs(1)));
-        assert!(BackgroundWork::try_start(&tasks, "1".into()).is_some());
+        let reused = BackgroundWork::try_start(&tasks, "1".into()).unwrap();
+        {
+            let state = tasks.lock().unwrap();
+            assert_eq!(state.active, 1);
+            assert_eq!(state.entries.len(), MAX_BACKGROUND_KEYS);
+        }
+        drop(reused);
+        assert_eq!(tasks.lock().unwrap().active, 0);
     }
 
     #[tokio::test]
