@@ -832,16 +832,36 @@ pub async fn load_certificate(
     domain: &str,
 ) -> Result<CertificateResource> {
     let sites = certificate_sites(issuer_key, domain);
+    if let Some(snapshot) = load_snapshot(storage, issuer_key, &sites).await? {
+        return Ok(snapshot);
+    }
+    load_legacy_certificate(storage, issuer_key, domain, &sites).await
+}
+
+async fn load_snapshot(
+    storage: &dyn Storage,
+    issuer_key: &str,
+    sites: &[String],
+) -> Result<Option<CertificateResource>> {
     // Atomic snapshots take precedence across both generations of the layout.
-    for site in &sites {
+    for site in sites {
         match load_certificate_snapshot_from_site(storage, site, issuer_key).await {
-            Ok(resource) => return Ok(resource),
+            Ok(resource) => return Ok(Some(resource)),
             Err(Error::Storage(StorageError::NotFound(_))) => {}
             Err(error) => return Err(error),
         }
     }
+    Ok(None)
+}
+
+async fn load_legacy_certificate(
+    storage: &dyn Storage,
+    issuer_key: &str,
+    domain: &str,
+    sites: &[String],
+) -> Result<CertificateResource> {
     let name = safe_key(domain);
-    for site in &sites {
+    for site in sites {
         match load_legacy_certificate_from_site(storage, site, issuer_key, &name).await {
             Ok(resource) => return Ok(resource),
             Err(Error::Storage(StorageError::NotFound(_))) => {}
@@ -849,6 +869,50 @@ pub async fn load_certificate(
         }
     }
     Err(StorageError::NotFound(site_snapshot_key(issuer_key, domain)).into())
+}
+
+/// Import a legacy PEM, private key and metadata triplet as one atomic snapshot.
+///
+/// Run offline with exclusive access to the store. The storage trait provides
+/// atomic publication of a single value, but no compare-and-set operation.
+/// Use the original issuer key and [`CertificateResource::names_key`].
+/// Returns `true` after writing a snapshot or `false` if one already exists.
+/// The input files and any revocation markers are never removed.
+///
+/// # Errors
+///
+/// Fails on corrupt snapshots, incomplete input, a key or name mismatch,
+/// a pending or confirmed revocation, or storage errors.
+pub async fn migrate_certificate_snapshot(
+    storage: &dyn Storage,
+    issuer_key: &str,
+    names_key: &str,
+) -> Result<bool> {
+    let sites = certificate_sites(issuer_key, names_key);
+    if load_snapshot(storage, issuer_key, &sites).await?.is_some() {
+        return Ok(false);
+    }
+    let resource = load_legacy_certificate(storage, issuer_key, names_key, &sites).await?;
+    if resource.names_key() != names_key || resource.sans.is_empty() {
+        return Err(Error::Config(
+            "legacy certificate names do not match the storage key".into(),
+        ));
+    }
+    let cert = crate::Certificate::from_pem(&resource.certificate_pem, &resource.private_key_pem)?;
+    let cert =
+        crate::CertManager::validate_managed_certificate(cert, &resource.sans[0], issuer_key)?;
+    for name in resource.sans.iter().skip(1) {
+        crate::CertManager::validate_certificate_name(&cert, name)?;
+    }
+    let leaf = certificate_leaf_hash(&cert)
+        .ok_or_else(|| Error::Config("missing certificate leaf".into()))?;
+    if load_revocation(storage, &leaf).await?.is_some() {
+        return Err(Error::Config(
+            "cannot migrate a certificate marked for revocation".into(),
+        ));
+    }
+    store_certificate(storage, issuer_key, &resource).await?;
+    Ok(true)
 }
 
 pub(crate) async fn load_certificate_snapshot_from_site(
@@ -1537,3 +1601,6 @@ mod long_ocsp_tests {
         assert_eq!(storage.load(&old).await.unwrap(), b"old response");
     }
 }
+
+#[cfg(test)]
+mod snapshot_migration_tests;
