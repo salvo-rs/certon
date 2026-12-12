@@ -114,7 +114,7 @@ impl Fixture {
     async fn handshake(&self, manager: &CertManager) -> Vec<CertificateDer<'static>> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.root.clone()).unwrap();
-        let client = rustls::ClientConfig::builder()
+        let client = certon::crypto::tls_client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let (server_io, client_io) = tokio::io::duplex(16 * 1024);

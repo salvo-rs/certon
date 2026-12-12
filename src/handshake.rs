@@ -156,7 +156,7 @@ impl OnDemandConfig {
 /// let cache = CertCache::new(CacheOptions::default());
 /// let resolver = CertResolver::new(cache);
 ///
-/// let config = rustls::ServerConfig::builder()
+/// let config = certon::crypto::tls_server_builder()
 ///     .with_no_client_auth()
 ///     .with_cert_resolver(Arc::new(resolver));
 /// ```
@@ -1215,10 +1215,10 @@ mod tests {
         crate::http::install_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.cert_chain[0].clone()).unwrap();
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = crate::crypto::tls_client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = crate::crypto::tls_server_builder()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(CertResolver::new(cache)));
         let mut client = rustls::ClientConnection::new(
@@ -1364,7 +1364,7 @@ mod tests {
                 .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            let server = rustls::ServerConfig::builder()
+            let server = crate::crypto::tls_server_builder()
                 .with_no_client_auth()
                 .with_cert_resolver(Arc::new(resolver));
             let (server_io, client_io) = tokio::io::duplex(16384);
