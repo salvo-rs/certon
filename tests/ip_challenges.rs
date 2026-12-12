@@ -140,12 +140,12 @@ async fn distributed_ip_proofs_keep_the_ip_storage_identity_and_reverse_sni_look
 }
 
 async fn resolver_peer(resolver: Arc<CertResolver>, sni: &'static str) -> Option<Vec<u8>> {
-    let mut client = rustls::ClientConfig::builder()
+    let mut client = certon::crypto::tls_client_builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(challenge_tls::ChallengeVerifier))
         .with_no_client_auth();
     client.alpn_protocols = vec![b"acme-tls/1".to_vec()];
-    let mut server = rustls::ServerConfig::builder()
+    let mut server = certon::crypto::tls_server_builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     server.alpn_protocols = vec![b"acme-tls/1".to_vec()];

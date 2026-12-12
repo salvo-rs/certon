@@ -98,10 +98,15 @@ impl Fixture {
         let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
         let mut client_roots = rustls::RootCertStore::empty();
         client_roots.add(root.clone()).unwrap();
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-            .build()
-            .unwrap();
-        let server = rustls::ServerConfig::builder()
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_roots),
+            rustls::crypto::CryptoProvider::get_default()
+                .unwrap()
+                .clone(),
+        )
+        .build()
+        .unwrap();
+        let server = certon::crypto::tls_server_builder()
             .with_client_cert_verifier(verifier)
             .with_single_cert(
                 vec![server_cert.der().clone()],

@@ -555,10 +555,10 @@ async fn tls_works(cache: Arc<certon::CertCache>, fixture: &Fixture) -> bool {
             fixture.ca_der.clone(),
         ))
         .unwrap();
-    let client = rustls::ClientConfig::builder()
+    let client = certon::crypto::tls_client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let server = rustls::ServerConfig::builder()
+    let server = certon::crypto::tls_server_builder()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(certon::CertResolver::new(cache)));
     let (client_io, server_io) = tokio::io::duplex(65536);
