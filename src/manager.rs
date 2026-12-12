@@ -2307,7 +2307,7 @@ impl CertManager {
             );
         }
         let resolver = Arc::new(resolver);
-        let mut tls_config = rustls::ServerConfig::builder()
+        let mut tls_config = crate::crypto::tls_server_builder()
             .with_no_client_auth()
             .with_cert_resolver(resolver.clone());
 
@@ -2526,7 +2526,7 @@ impl CertManager {
         let (cert_chain, pk_der) = self.client_credentials(domain).await?;
 
         crate::install_default_crypto_provider();
-        let config = rustls::ClientConfig::builder()
+        let config = crate::crypto::tls_client_builder()
             .with_root_certificates(roots)
             .with_client_auth_cert(cert_chain, pk_der)
             .map_err(|e| Error::Config(format!("failed to build client TLS config: {e}")))?;
@@ -2852,7 +2852,7 @@ mod tests {
                 crate::install_default_crypto_provider();
                 let mut roots = rustls::RootCertStore::empty();
                 roots.add(self.issuer.root.clone()).unwrap();
-                let client = rustls::ClientConfig::builder()
+                let client = crate::crypto::tls_client_builder()
                     .with_root_certificates(roots)
                     .with_no_client_auth();
                 let (server_io, client_io) = tokio::io::duplex(16384);

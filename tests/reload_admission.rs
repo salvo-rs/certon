@@ -46,13 +46,13 @@ async fn handshake(cache: Arc<CertCache>, name: &str, trusted: &[&Certificate]) 
     for cert in trusted {
         roots.add(cert.cert_chain[0].clone()).unwrap();
     }
-    let client = rustls::ClientConfig::builder()
+    let client = certon::crypto::tls_client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let mut resolver = CertResolver::new(cache);
     // IP addresses do not produce SNI; explicitly choose that identity then.
     resolver.set_default_server_name(Some(name.into()));
-    let server = rustls::ServerConfig::builder()
+    let server = certon::crypto::tls_server_builder()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(resolver));
     let (client_io, server_io) = tokio::io::duplex(65536);
