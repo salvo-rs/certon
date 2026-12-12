@@ -182,10 +182,8 @@ impl Default for LockToken {
 pub struct LockGuard {
     storage: Arc<dyn Storage>,
     name: String,
-    token: LockToken,
-    /// Set when an owned release task takes responsibility for cleanup, so
-    /// `Drop` does not release the same lock a second time.
-    released: bool,
+    // Hand ownership to one release task, even if its waiter is cancelled.
+    token: Option<LockToken>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -208,30 +206,29 @@ impl LockGuard {
     /// Dropping the guard does the same thing without waiting and without
     /// reporting. Use this where a caller can act on the failure.
     pub async fn release(mut self) -> Result<()> {
-        self.released = true;
-        let storage = Arc::clone(&self.storage);
-        let name = self.name.clone();
-        let token = self.token.clone();
-        self.runtime
-            .spawn(async move { storage.unlock(&name, &token).await })
-            .await
+        let task = self.spawn_release().expect("a live guard owns its token");
+        task.await
             .map_err(|e| crate::error::Error::Other(format!("lock release task failed: {e}")))?
+    }
+
+    fn spawn_release(&mut self) -> Option<tokio::task::JoinHandle<Result<()>>> {
+        let token = self.token.take()?;
+        let storage = Arc::clone(&self.storage);
+        let name = std::mem::take(&mut self.name);
+        Some(self.runtime.spawn(async move {
+            let result = storage.unlock(&name, &token).await;
+            if let Err(error) = &result {
+                // The waiter may have gone away. Never retry an ambiguous unlock.
+                warn!(lock = %name, %error, "failed to release a lock");
+            }
+            result
+        }))
     }
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        if self.released {
-            return;
-        }
-        let storage = Arc::clone(&self.storage);
-        let name = std::mem::take(&mut self.name);
-        let token = self.token.clone();
-        self.runtime.spawn(async move {
-            if let Err(error) = storage.unlock(&name, &token).await {
-                warn!(lock = %name, %error, "failed to release a lock on drop");
-            }
-        });
+        drop(self.spawn_release());
     }
 }
 
@@ -247,8 +244,7 @@ pub async fn acquire(storage: Arc<dyn Storage>, name: &str) -> Result<LockGuard>
         let result = storage.lock(&name).await.map(|token| LockGuard {
             storage,
             name,
-            token,
-            released: false,
+            token: Some(token),
             runtime,
         });
         // If acquisition was cancelled, dropping the undelivered guard releases it.
@@ -276,8 +272,7 @@ pub async fn try_acquire(
             maybe_token.map(|token| LockGuard {
                 storage,
                 name,
-                token,
-                released: false,
+                token: Some(token),
                 runtime,
             })
         });
@@ -778,11 +773,22 @@ pub(crate) fn site_snapshot_key_from_prefix(site: &str) -> String {
 }
 
 #[derive(Serialize, Deserialize)]
-struct CertificateSnapshot {
+struct CertificateSnapshot<M = CertificateResource, B = Vec<u8>> {
     version: u32,
-    metadata: CertificateResource,
-    certificate_pem: Vec<u8>,
-    private_key_pem: Vec<u8>,
+    metadata: M,
+    certificate_pem: B,
+    private_key_pem: B,
+}
+
+impl<'a> From<&'a CertificateResource> for CertificateSnapshot<&'a CertificateResource, &'a [u8]> {
+    fn from(cert: &'a CertificateResource) -> Self {
+        Self {
+            version: 1,
+            metadata: cert,
+            certificate_pem: &cert.certificate_pem,
+            private_key_pem: &cert.private_key_pem,
+        }
+    }
 }
 
 /// Publish a complete, versioned certificate snapshot in one atomic store.
@@ -793,12 +799,7 @@ pub async fn store_certificate(
     issuer_key: &str,
     cert: &CertificateResource,
 ) -> Result<()> {
-    let snapshot = CertificateSnapshot {
-        version: 1,
-        metadata: cert.clone(),
-        certificate_pem: cert.certificate_pem.clone(),
-        private_key_pem: cert.private_key_pem.clone(),
-    };
+    let snapshot = CertificateSnapshot::from(cert);
     let bytes = serde_json::to_vec(&snapshot).map_err(|e| {
         Error::Storage(StorageError::Serialize(format!(
             "encoding certificate metadata: {e}"
@@ -826,16 +827,36 @@ pub async fn load_certificate(
     domain: &str,
 ) -> Result<CertificateResource> {
     let sites = certificate_sites(issuer_key, domain);
+    if let Some(snapshot) = load_snapshot(storage, issuer_key, &sites).await? {
+        return Ok(snapshot);
+    }
+    load_legacy_certificate(storage, issuer_key, domain, &sites).await
+}
+
+async fn load_snapshot(
+    storage: &dyn Storage,
+    issuer_key: &str,
+    sites: &[String],
+) -> Result<Option<CertificateResource>> {
     // Atomic snapshots take precedence across both generations of the layout.
-    for site in &sites {
+    for site in sites {
         match load_certificate_snapshot_from_site(storage, site, issuer_key).await {
-            Ok(resource) => return Ok(resource),
+            Ok(resource) => return Ok(Some(resource)),
             Err(Error::Storage(StorageError::NotFound(_))) => {}
             Err(error) => return Err(error),
         }
     }
+    Ok(None)
+}
+
+async fn load_legacy_certificate(
+    storage: &dyn Storage,
+    issuer_key: &str,
+    domain: &str,
+    sites: &[String],
+) -> Result<CertificateResource> {
     let name = safe_key(domain);
-    for site in &sites {
+    for site in sites {
         match load_legacy_certificate_from_site(storage, site, issuer_key, &name).await {
             Ok(resource) => return Ok(resource),
             Err(Error::Storage(StorageError::NotFound(_))) => {}
@@ -843,6 +864,50 @@ pub async fn load_certificate(
         }
     }
     Err(StorageError::NotFound(site_snapshot_key(issuer_key, domain)).into())
+}
+
+/// Import a legacy PEM, private key and metadata triplet as one atomic snapshot.
+///
+/// Run offline with exclusive access to the store. The storage trait provides
+/// atomic publication of a single value, but no compare-and-set operation.
+/// Use the original issuer key and [`CertificateResource::names_key`].
+/// Returns `true` after writing a snapshot or `false` if one already exists.
+/// The input files and any revocation markers are never removed.
+///
+/// # Errors
+///
+/// Fails on corrupt snapshots, incomplete input, a key or name mismatch,
+/// a pending or confirmed revocation, or storage errors.
+pub async fn migrate_certificate_snapshot(
+    storage: &dyn Storage,
+    issuer_key: &str,
+    names_key: &str,
+) -> Result<bool> {
+    let sites = certificate_sites(issuer_key, names_key);
+    if load_snapshot(storage, issuer_key, &sites).await?.is_some() {
+        return Ok(false);
+    }
+    let resource = load_legacy_certificate(storage, issuer_key, names_key, &sites).await?;
+    if resource.names_key() != names_key || resource.sans.is_empty() {
+        return Err(Error::Config(
+            "legacy certificate names do not match the storage key".into(),
+        ));
+    }
+    let cert = crate::Certificate::from_pem(&resource.certificate_pem, &resource.private_key_pem)?;
+    let cert =
+        crate::CertManager::validate_managed_certificate(cert, &resource.sans[0], issuer_key)?;
+    for name in resource.sans.iter().skip(1) {
+        crate::CertManager::validate_certificate_name(&cert, name)?;
+    }
+    let leaf = certificate_leaf_hash(&cert)
+        .ok_or_else(|| Error::Config("missing certificate leaf".into()))?;
+    if load_revocation(storage, &leaf).await?.is_some() {
+        return Err(Error::Config(
+            "cannot migrate a certificate marked for revocation".into(),
+        ));
+    }
+    store_certificate(storage, issuer_key, &resource).await?;
+    Ok(true)
 }
 
 pub(crate) async fn load_certificate_snapshot_from_site(
@@ -1135,6 +1200,40 @@ mod tests {
     // -- CertificateResource -----------------------------------------------
 
     #[test]
+    fn snapshot_borrows_inputs_and_preserves_v1_encoding() {
+        let cert = CertificateResource {
+            sans: vec!["example.test".into()],
+            certificate_pem: vec![0, 1, 2],
+            private_key_pem: vec![3, 4, 255],
+            issuer_data: Some(serde_json::json!({"key": "value"})),
+            issuer_key: "issuer".into(),
+        };
+        let borrowed = CertificateSnapshot::from(&cert);
+        assert!(std::ptr::eq(borrowed.metadata, &cert));
+        assert!(std::ptr::eq(
+            borrowed.certificate_pem,
+            cert.certificate_pem.as_slice()
+        ));
+        assert!(std::ptr::eq(
+            borrowed.private_key_pem,
+            cert.private_key_pem.as_slice()
+        ));
+
+        let bytes = serde_json::to_vec(&borrowed).unwrap();
+        let previous = CertificateSnapshot {
+            version: 1,
+            metadata: cert.clone(),
+            certificate_pem: cert.certificate_pem.clone(),
+            private_key_pem: cert.private_key_pem.clone(),
+        };
+        assert_eq!(bytes, serde_json::to_vec(&previous).unwrap());
+        let loaded: CertificateSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.private_key_pem, cert.private_key_pem);
+        assert_eq!(loaded.certificate_pem, cert.certificate_pem);
+        assert_eq!(loaded.metadata.issuer_data, cert.issuer_data);
+    }
+
+    #[test]
     fn names_key_basic() {
         let cr = CertificateResource {
             sans: vec!["b.example.com".into(), "a.example.com".into()],
@@ -1325,7 +1424,10 @@ mod lock_guard_tests {
         assert!(second.is_none(), "it is somebody else's turn");
         held.release().await.unwrap();
     }
+    #[derive(Default)]
     struct PausedStorage {
+        reject_release: bool,
+        unlocks: std::sync::Mutex<Vec<LockToken>>,
         entered: tokio::sync::Notify,
         proceed: tokio::sync::Notify,
         released: tokio::sync::Notify,
@@ -1359,7 +1461,11 @@ mod lock_guard_tests {
             }
             Ok(LockToken::new())
         }
-        async fn unlock(&self, _: &str, _: &LockToken) -> Result<()> {
+        async fn unlock(&self, _: &str, token: &LockToken) -> Result<()> {
+            self.unlocks.lock().unwrap().push(token.clone());
+            if self.reject_release {
+                return Err(crate::Error::Other("injected release failure".into()));
+            }
             if !self.pause_acquire {
                 self.entered.notify_one();
                 self.proceed.notified().await;
@@ -1369,12 +1475,24 @@ mod lock_guard_tests {
         }
     }
 
+    #[tokio::test]
+    async fn failed_release_reports_the_error_without_retrying_the_lease() {
+        let backend = Arc::new(PausedStorage {
+            reject_release: true,
+            ..Default::default()
+        });
+        let guard = acquire(backend.clone(), "once").await.unwrap();
+        let token = guard.token.clone().unwrap();
+        let err = guard.release().await.unwrap_err();
+        assert!(err.to_string().contains("injected release failure"));
+        tokio::task::yield_now().await;
+        assert_eq!(backend.unlocks.lock().unwrap().as_slice(), &[token]);
+    }
+
     async fn cancellation_during_transition(pause_acquire: bool) {
         let backend = Arc::new(PausedStorage {
-            entered: Default::default(),
-            proceed: Default::default(),
-            released: Default::default(),
             pause_acquire,
+            ..Default::default()
         });
         let storage: Arc<dyn Storage> = backend.clone();
         let task = tokio::spawn(async move {
@@ -1497,3 +1615,6 @@ mod long_ocsp_tests {
         assert_eq!(storage.load(&old).await.unwrap(), b"old response");
     }
 }
+
+#[cfg(test)]
+mod snapshot_migration_tests;
