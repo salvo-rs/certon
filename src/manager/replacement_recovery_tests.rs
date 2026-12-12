@@ -222,7 +222,7 @@ async fn handshake(manager: &CertManager, ca: &Ca) -> Result<Vec<u8>> {
     crate::install_default_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca.root.clone()).unwrap();
-    let client = rustls::ClientConfig::builder()
+    let client = crate::crypto::tls_client_builder()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let (server_io, client_io) = tokio::io::duplex(16384);

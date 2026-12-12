@@ -801,7 +801,7 @@ async fn custom_ca_root_changes_real_https_trust() {
     certon::install_default_crypto_provider();
     let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let root = generated.cert.der().clone();
-    let config = rustls::ServerConfig::builder()
+    let config = certon::crypto::tls_server_builder()
         .with_no_client_auth()
         .with_single_cert(
             vec![root.clone()],

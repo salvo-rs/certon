@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use certon::{CacheOptions, CertCache, CertResolver, Certificate};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, SignatureScheme};
+use rustls::{ClientConfig, ClientConnection, ServerConnection, SignatureScheme};
 
 fn certificate(names: &[&str], ed25519: bool, expiry: i32) -> Certificate {
     let algorithm = if ed25519 {
@@ -95,7 +95,7 @@ fn handshake_with_name(
         .with_root_certificates(roots)
         .with_no_client_auth();
     client_config.enable_sni = sni;
-    let mut server_config = ServerConfig::builder()
+    let mut server_config = certon::crypto::tls_server_builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver.clone());
     if acme {
