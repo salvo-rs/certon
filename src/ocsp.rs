@@ -2538,7 +2538,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn validate_ocsp_or_aia_url_rejects_ssrf_and_invalid_urls() {
+    fn validate_ocsp_or_aia_url_requires_http_or_https_and_a_host() {
         // Valid http/https URLs with a host are accepted.
         for valid_url in [
             "http://ocsp.example.com/",

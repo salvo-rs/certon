@@ -55,18 +55,6 @@ async fn zerossl_error_body(response: reqwest::Response, action: &'static str) -
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-fn redact_api_key(api_key: &str, text: &str) -> String {
-    if api_key.is_empty() {
-        return text.to_owned();
-    }
-    let mut redacted = text.replace(api_key, "[REDACTED]");
-    let encoded: String = url::form_urlencoded::byte_serialize(api_key.as_bytes()).collect();
-    if !encoded.is_empty() && encoded != api_key {
-        redacted = redacted.replace(&encoded, "[REDACTED]");
-    }
-    redacted
-}
-
 fn zerossl_url(base: &str, api_key: &str) -> Result<Url> {
     let mut url = Url::parse(base)
         .map_err(|e| Error::Other(format!("failed to build ZeroSSL API URL: {e}")))?;
@@ -280,7 +268,7 @@ async fn fetch_eab_credentials(
         let error = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|body| body.get("error").cloned());
-        return Err(eab_failure(
+        return Err(zerossl_failure(
             &format!("ZeroSSL EAB endpoint returned HTTP {status}"),
             error.as_ref(),
         ));
@@ -295,7 +283,7 @@ async fn fetch_eab_credentials(
         .map_err(|_| Error::Other("failed to parse ZeroSSL EAB JSON response".into()))?;
 
     if !eab_resp.success || eab_resp.error.is_some() {
-        return Err(eab_failure(
+        return Err(zerossl_failure(
             "ZeroSSL EAB request failed",
             eab_resp.error.as_ref(),
         ));
@@ -328,7 +316,7 @@ async fn fetch_eab_credentials(
 }
 
 // Keep the provider's numeric diagnostic, never its arbitrary strings or body.
-fn eab_failure(message: &str, error: Option<&serde_json::Value>) -> Error {
+fn zerossl_failure(message: &str, error: Option<&serde_json::Value>) -> Error {
     match error
         .and_then(|error| error.get("code"))
         .and_then(serde_json::Value::as_u64)
@@ -859,22 +847,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn redact_api_key_scrubs_raw_and_percent_encoded_forms() {
-        let key = "secret+key/123=xyz";
-        let raw = format!("error echoing {key} in body");
-        assert_eq!(
-            redact_api_key(key, &raw),
-            "error echoing [REDACTED] in body"
-        );
-        let encoded = "error echoing secret%2Bkey%2F123%3Dxyz in url";
-        assert_eq!(
-            redact_api_key(key, encoded),
-            "error echoing [REDACTED] in url"
-        );
-        assert_eq!(redact_api_key("", "unchanged"), "unchanged");
-    }
-
     #[tokio::test]
     async fn download_and_revoke_error_bodies_redact_api_key() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -894,7 +866,9 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 4096];
                 let _ = socket.read(&mut buf).await.unwrap();
-                let body = format!("failed for {api_key} and {encoded_key}");
+                let body = format!(
+                    "private details: {api_key} and {encoded_key} and super-secret-zerossl-key%2b123"
+                );
                 let response = format!(
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -925,7 +899,9 @@ mod tests {
             };
 
             server.await.unwrap();
-            assert!(err.contains("[REDACTED]"), "expected redaction in: {err}");
+            assert!(err.contains("HTTP 500"), "{err}");
+            assert!(!err.contains("private details"));
+            assert!(!err.contains("super-secret-zerossl-key"));
             assert!(!err.contains(api_key), "raw api_key leaked in: {err}");
             assert!(
                 !err.contains(encoded_key),
@@ -1479,14 +1455,13 @@ impl ZeroSslApiIssuer {
 
             let status = resp.status();
             if !status.is_success() {
-                let body = zerossl_error_body(resp, "ZeroSSL status error").await?;
-                let body = redact_api_key(&self.api_key, &body);
+                // Provider bodies may echo credentials with arbitrary escaping.
+                // Only expose the status and structured error codes.
                 warn!(
                     cert_id = cert_id,
                     http_status = %status,
                     "ZeroSSL status poll returned non-success; retrying"
                 );
-                debug!(body = body, "ZeroSSL status poll response body");
                 continue;
             }
 
@@ -1504,11 +1479,7 @@ impl ZeroSslApiIssuer {
                         "certificate not yet issued, will poll again"
                     );
                 }
-                other => {
-                    return Err(Error::Other(format!(
-                        "unexpected ZeroSSL certificate status: {other}"
-                    )));
-                }
+                _ => return Err(Error::Other("unexpected ZeroSSL certificate status".into())),
             }
         }
 
@@ -1536,10 +1507,8 @@ impl ZeroSslApiIssuer {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = zerossl_error_body(resp, "ZeroSSL download error").await?;
-            let body = redact_api_key(&self.api_key, &body);
             return Err(Error::Other(format!(
-                "ZeroSSL download returned HTTP {status}: {body}"
+                "ZeroSSL download returned HTTP {status}"
             )));
         }
 
@@ -1681,10 +1650,8 @@ impl Revoker for ZeroSslApiIssuer {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = zerossl_error_body(resp, "ZeroSSL revoke error").await?;
-            let body = redact_api_key(&self.api_key, &body);
             return Err(Error::Other(format!(
-                "ZeroSSL revoke returned HTTP {status}: {body}"
+                "ZeroSSL revoke returned HTTP {status}"
             )));
         }
 
@@ -1695,10 +1662,10 @@ impl Revoker for ZeroSslApiIssuer {
             .get("success")
             .is_some_and(|value| value.as_u64() == Some(1) || value.as_bool() == Some(true));
         if !success || body.get("error").is_some_and(|error| !error.is_null()) {
-            let body = redact_api_key(&self.api_key, &body.to_string());
-            return Err(Error::Other(format!(
-                "ZeroSSL revocation was not confirmed: {body}"
-            )));
+            return Err(zerossl_failure(
+                "ZeroSSL revocation was not confirmed",
+                body.get("error"),
+            ));
         }
         info!(cert_id = %cert_id, "revoked ZeroSSL certificate via REST API");
         Ok(())
