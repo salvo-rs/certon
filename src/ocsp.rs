@@ -628,9 +628,15 @@ fn extract_ca_issuer_urls_from_parsed(cert: &X509Certificate<'_>) -> Vec<String>
 /// The URL may return the certificate in either DER or PEM format.
 /// This function auto-detects the encoding and returns the DER bytes.
 async fn fetch_issuer_cert(url: &str) -> Result<Vec<u8>> {
-    let client = crate::http::client()?;
+    let parsed_url = validate_ocsp_or_aia_url(url).map_err(|reason| {
+        CertError::OcspFailed(format!(
+            "failed to fetch issuer certificate from {}: {reason}",
+            diagnostic_endpoint(url),
+        ))
+    })?;
+    let client = ocsp_http_client()?;
 
-    let response = client.get(url).send().await.map_err(|e| {
+    let response = client.get(parsed_url).send().await.map_err(|e| {
         CertError::OcspFailed(format!(
             "failed to fetch issuer certificate from {}: {}",
             diagnostic_endpoint(url),
@@ -993,12 +999,52 @@ fn diagnostic_endpoint(raw: &str) -> String {
     }
 }
 
+/// Dedicated HTTP client for OCSP and AIA fetches with redirects disabled to
+/// prevent SSRF via redirect targets or HTTPS-to-HTTP downgrades.
+fn ocsp_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::http::client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|reason| {
+            CertError::OcspFailed(format!("could not build OCSP HTTP client: {reason}")).into()
+        })
+}
+
+/// Validate an AIA `caIssuers` or OCSP responder URL before making a request.
+///
+/// Requires an `http` or `https` scheme and a valid host, rejecting non-HTTP(S)
+/// schemes (such as `file://`, `ftp://`, `javascript:`, `gopher://`) and
+/// malformed or hostless URLs.
+fn validate_ocsp_or_aia_url(raw: &str) -> std::result::Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "invalid OCSP/AIA URL")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("OCSP/AIA URL must use http or https scheme");
+    }
+    if !url.has_host() {
+        return Err("OCSP/AIA URL is missing a host");
+    }
+    Ok(url)
+}
+
 /// Send an OCSP request to the given responder URL via HTTP POST.
 async fn send_ocsp_request(url: &str, request_der: &[u8]) -> Result<Vec<u8>> {
-    let client = crate::http::client()?;
+    let parsed_url = validate_ocsp_or_aia_url(url).map_err(|reason| {
+        CertError::OcspFailed(format!(
+            "OCSP HTTP request to {} failed: {reason}",
+            diagnostic_endpoint(url),
+        ))
+    })?;
+    let client = ocsp_http_client()?;
 
     let response = client
-        .post(url)
+        .post(parsed_url)
         .header("Content-Type", OCSP_REQUEST_CONTENT_TYPE)
         .header("Accept", OCSP_RESPONSE_CONTENT_TYPE)
         .body(request_der.to_vec())
@@ -2489,5 +2535,74 @@ pub(crate) mod tests {
         ];
         let result = parse_ocsp_response_raw(&data).unwrap();
         assert_eq!(result.status, OcspStatus::ServerFailed);
+    }
+
+    #[test]
+    fn validate_ocsp_or_aia_url_requires_http_or_https_and_a_host() {
+        // Valid http/https URLs with a host are accepted.
+        for valid_url in [
+            "http://ocsp.example.com/",
+            "https://ocsp.example.com/path",
+            "http://93.184.216.34/ocsp",
+            "http://127.0.0.1:8080/ocsp",
+            "http://[::1]:8080/ocsp",
+            "http://user:pass@127.0.0.1:8080/ocsp",
+        ] {
+            assert!(
+                validate_ocsp_or_aia_url(valid_url).is_ok(),
+                "expected acceptance for {valid_url}"
+            );
+        }
+
+        // Non-HTTP(S) schemes are rejected.
+        for bad_scheme in [
+            "file:///etc/passwd",
+            "ftp://ocsp.example.com/ca.der",
+            "gopher://127.0.0.1:70/",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+        ] {
+            assert!(
+                validate_ocsp_or_aia_url(bad_scheme).is_err(),
+                "expected rejection for {bad_scheme}"
+            );
+        }
+
+        // Malformed or hostless URLs are rejected.
+        for invalid_url in ["", "not-a-url", "http://", "https://:8080/path"] {
+            assert!(
+                validate_ocsp_or_aia_url(invalid_url).is_err(),
+                "expected rejection for {invalid_url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ocsp_http_client_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let redirector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirector_url = format!("http://{}/ocsp", redirector.local_addr().unwrap());
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = redirector.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let err = send_ocsp_request(&redirector_url, b"req")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("HTTP 302"),
+            "expected non-followed 302 error, got: {err}"
+        );
+        server.await.unwrap();
     }
 }
