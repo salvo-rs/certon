@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1 — 2026-12-14
+
+### Security and hardening
+
+- Disable automatic HTTP redirects on OCSP and AIA issuer-certificate requests (`reqwest::redirect::Policy::none()`) and validate `http`/`https` schemes with a non-empty host. (#120)
+- Canonicalize IPv4-mapped IPv6 addresses (e.g., `::ffff:127.0.0.1`) in `is_internal_ip` / `subject_is_internal`. (#120)
+- Keep raw upstream provider response bodies out of ZeroSSL diagnostic logs and error messages. (#120)
+
 ## 0.6.0 — 2026-12-12
 
 ### Breaking changes
