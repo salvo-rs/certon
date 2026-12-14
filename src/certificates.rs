@@ -707,16 +707,10 @@ pub fn subject_is_internal(subject: &str) -> bool {
         || is_internal_ip(subj)
 }
 
-/// Returns `true` if `addr` parses as an IP address that belongs to a
-/// private or loopback network.
-fn is_internal_ip(addr: &str) -> bool {
-    let host = host_only(addr);
-    let ip: IpAddr = match host.parse() {
-        Ok(ip) => ip,
-        Err(_) => return false,
-    };
-
-    match ip {
+/// Returns `true` if `ip` belongs to a private, loopback, link-local, or
+/// unspecified network, canonicalizing IPv4-mapped IPv6 addresses first.
+pub(crate) fn is_internal_ip_addr(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             v4.is_loopback()             // 127.0.0.0/8
                 || v4.is_unspecified()    // 0.0.0.0
@@ -732,6 +726,18 @@ fn is_internal_ip(addr: &str) -> bool {
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
         }
     }
+}
+
+/// Returns `true` if `addr` parses as an IP address that belongs to a
+/// private or loopback network.
+fn is_internal_ip(addr: &str) -> bool {
+    let host = host_only(addr);
+    let ip: IpAddr = match host.parse() {
+        Ok(ip) => ip,
+        Err(_) => return false,
+    };
+
+    is_internal_ip_addr(ip)
 }
 
 /// Extracts only the host part from a potential `host:port` string.
@@ -1112,6 +1118,18 @@ mod tests {
     #[test]
     fn not_internal_public_domain() {
         assert!(!subject_is_internal("example.com"));
+    }
+
+    #[test]
+    fn internal_ipv4_mapped_ipv6() {
+        assert!(is_internal_ip("::ffff:127.0.0.1"));
+        assert!(is_internal_ip("::ffff:10.0.0.1"));
+        assert!(is_internal_ip("::ffff:169.254.169.254"));
+        assert!(is_internal_ip("::ffff:192.168.1.1"));
+        assert!(is_internal_ip("[::ffff:127.0.0.1]:443"));
+        assert!(subject_is_internal("::ffff:127.0.0.1"));
+        assert!(!subject_qualifies_for_public_cert("::ffff:127.0.0.1"));
+        assert!(!is_internal_ip("::ffff:8.8.8.8"));
     }
 
     #[test]
