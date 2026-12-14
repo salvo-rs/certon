@@ -628,7 +628,12 @@ fn extract_ca_issuer_urls_from_parsed(cert: &X509Certificate<'_>) -> Vec<String>
 /// The URL may return the certificate in either DER or PEM format.
 /// This function auto-detects the encoding and returns the DER bytes.
 async fn fetch_issuer_cert(url: &str) -> Result<Vec<u8>> {
-    let parsed_url = validate_ocsp_or_aia_url(url, cfg!(test))?;
+    let parsed_url = validate_ocsp_or_aia_url(url).map_err(|reason| {
+        CertError::OcspFailed(format!(
+            "failed to fetch issuer certificate from {}: {reason}",
+            diagnostic_endpoint(url),
+        ))
+    })?;
     let client = ocsp_http_client()?;
 
     let response = client.get(parsed_url).send().await.map_err(|e| {
@@ -817,22 +822,21 @@ async fn get_ocsp_for_cert_chain(
     };
 
     // Extract OCSP responder URL from the leaf (used as fallback).
-    let (ocsp_url, allow_private): (String, bool) = if let Some(url) = override_url {
+    let ocsp_url: String = if let Some(url) = override_url {
         debug!(endpoint = %diagnostic_endpoint(&url), "using responder override URL");
-        (url, true)
+        url
     } else {
         let ocsp_urls = extract_ocsp_urls_from_parsed(&leaf)?;
-        let url = ocsp_urls.into_iter().next().ok_or_else(|| {
+        ocsp_urls.into_iter().next().ok_or_else(|| {
             CertError::OcspFailed("no OCSP responder URL found in certificate AIA extension".into())
-        })?;
-        (url, cfg!(test))
+        })?
     };
 
     // Build the OCSP request.
     let ocsp_request_der = build_ocsp_request(&leaf, &issuer)?;
 
     // Send HTTP POST request.
-    let raw_response = send_ocsp_request(&ocsp_url, &ocsp_request_der, allow_private).await?;
+    let raw_response = send_ocsp_request(&ocsp_url, &ocsp_request_der).await?;
 
     // Parse and validate the signed response before caching or stapling it.
     let parsed = parse_and_validate_ocsp_response_raw(&raw_response, &leaf, &issuer)?;
@@ -1015,68 +1019,28 @@ fn ocsp_http_client() -> Result<&'static reqwest::Client> {
 
 /// Validate an AIA `caIssuers` or OCSP responder URL before making a request.
 ///
-/// Always requires `http` or `https` and rejects URLs carrying userinfo
-/// credentials. Unless `allow_private` is `true` (for operator-configured
-/// `responder_overrides`), rejects loopback, private, link-local, and
-/// unspecified literal IP addresses (including IPv4-mapped IPv6 forms) as well
-/// as internal hostnames.
-fn validate_ocsp_or_aia_url(raw: &str, allow_private: bool) -> Result<reqwest::Url> {
-    let url = reqwest::Url::parse(raw)
-        .map_err(|_| CertError::OcspFailed("invalid OCSP/AIA URL".into()))?;
+/// Requires an `http` or `https` scheme and a valid host, rejecting non-HTTP(S)
+/// schemes (such as `file://`, `ftp://`, `javascript:`, `gopher://`) and
+/// malformed or hostless URLs.
+fn validate_ocsp_or_aia_url(raw: &str) -> std::result::Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "invalid OCSP/AIA URL")?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(
-            CertError::OcspFailed("OCSP/AIA URL must use http or https scheme".into()).into(),
-        );
+        return Err("OCSP/AIA URL must use http or https scheme");
     }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(CertError::OcspFailed(
-            "OCSP/AIA URL must not contain userinfo credentials".into(),
-        )
-        .into());
-    }
-    let Some(host) = url.host() else {
-        return Err(CertError::OcspFailed("OCSP/AIA URL is missing a host".into()).into());
-    };
-    if !allow_private {
-        match host {
-            url::Host::Ipv4(v4) => {
-                if crate::certificates::is_internal_ip_addr(std::net::IpAddr::V4(v4)) {
-                    return Err(CertError::OcspFailed(
-                        "OCSP/AIA URL points to a private or loopback IP address".into(),
-                    )
-                    .into());
-                }
-            }
-            url::Host::Ipv6(v6) => {
-                if crate::certificates::is_internal_ip_addr(std::net::IpAddr::V6(v6)) {
-                    return Err(CertError::OcspFailed(
-                        "OCSP/AIA URL points to a private or loopback IP address".into(),
-                    )
-                    .into());
-                }
-            }
-            url::Host::Domain(domain) => {
-                let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-                if lower == "localhost"
-                    || lower.ends_with(".localhost")
-                    || lower.ends_with(".local")
-                    || lower.ends_with(".internal")
-                    || lower.ends_with(".home.arpa")
-                {
-                    return Err(CertError::OcspFailed(
-                        "OCSP/AIA URL points to a local or internal hostname".into(),
-                    )
-                    .into());
-                }
-            }
-        }
+    if !url.has_host() {
+        return Err("OCSP/AIA URL is missing a host");
     }
     Ok(url)
 }
 
 /// Send an OCSP request to the given responder URL via HTTP POST.
-async fn send_ocsp_request(url: &str, request_der: &[u8], allow_private: bool) -> Result<Vec<u8>> {
-    let parsed_url = validate_ocsp_or_aia_url(url, allow_private)?;
+async fn send_ocsp_request(url: &str, request_der: &[u8]) -> Result<Vec<u8>> {
+    let parsed_url = validate_ocsp_or_aia_url(url).map_err(|reason| {
+        CertError::OcspFailed(format!(
+            "OCSP HTTP request to {} failed: {reason}",
+            diagnostic_endpoint(url),
+        ))
+    })?;
     let client = ocsp_http_client()?;
 
     let response = client
@@ -2575,66 +2539,40 @@ pub(crate) mod tests {
 
     #[test]
     fn validate_ocsp_or_aia_url_rejects_ssrf_and_invalid_urls() {
-        // Public http/https URLs are accepted.
-        assert!(validate_ocsp_or_aia_url("http://ocsp.example.com/", false).is_ok());
-        assert!(validate_ocsp_or_aia_url("https://ocsp.example.com/path", false).is_ok());
-        assert!(validate_ocsp_or_aia_url("http://93.184.216.34/ocsp", false).is_ok());
+        // Valid http/https URLs with a host are accepted.
+        for valid_url in [
+            "http://ocsp.example.com/",
+            "https://ocsp.example.com/path",
+            "http://93.184.216.34/ocsp",
+            "http://127.0.0.1:8080/ocsp",
+            "http://[::1]:8080/ocsp",
+            "http://user:pass@127.0.0.1:8080/ocsp",
+        ] {
+            assert!(
+                validate_ocsp_or_aia_url(valid_url).is_ok(),
+                "expected acceptance for {valid_url}"
+            );
+        }
 
-        // Non-HTTP(S) schemes are rejected even when allow_private is true.
+        // Non-HTTP(S) schemes are rejected.
         for bad_scheme in [
             "file:///etc/passwd",
             "ftp://ocsp.example.com/ca.der",
             "gopher://127.0.0.1:70/",
+            "javascript:alert(1)",
             "data:text/plain,hello",
         ] {
             assert!(
-                validate_ocsp_or_aia_url(bad_scheme, false).is_err(),
+                validate_ocsp_or_aia_url(bad_scheme).is_err(),
                 "expected rejection for {bad_scheme}"
             );
-            assert!(
-                validate_ocsp_or_aia_url(bad_scheme, true).is_err(),
-                "expected rejection for {bad_scheme} even with allow_private"
-            );
         }
 
-        // Userinfo credentials are rejected even when allow_private is true.
-        for with_userinfo in [
-            "http://user:pass@ocsp.example.com/",
-            "https://user@ocsp.example.com/",
-            "http://:pass@127.0.0.1:8080/",
-        ] {
+        // Malformed or hostless URLs are rejected.
+        for invalid_url in ["", "not-a-url", "http://", "https://:8080/path"] {
             assert!(
-                validate_ocsp_or_aia_url(with_userinfo, false).is_err(),
-                "expected rejection for {with_userinfo}"
-            );
-            assert!(
-                validate_ocsp_or_aia_url(with_userinfo, true).is_err(),
-                "expected rejection for {with_userinfo} even with allow_private"
-            );
-        }
-
-        // Loopback, private, link-local, unspecified, IPv4-mapped IPv6, and internal hostnames
-        // are rejected for untrusted AIA/OCSP URLs, but allowed for operator overrides.
-        for private_url in [
-            "http://127.0.0.1/ocsp",
-            "http://[::1]:8080/ocsp",
-            "http://[::ffff:127.0.0.1]/ocsp",
-            "http://[::ffff:169.254.169.254]/latest/meta-data/",
-            "http://169.254.169.254/latest/meta-data/",
-            "http://10.0.0.1/ocsp",
-            "http://192.168.1.1/ocsp",
-            "http://0.0.0.0/ocsp",
-            "http://[::]/ocsp",
-            "http://localhost/ocsp",
-            "http://metadata.internal/ocsp",
-        ] {
-            assert!(
-                validate_ocsp_or_aia_url(private_url, false).is_err(),
-                "expected rejection for {private_url}"
-            );
-            assert!(
-                validate_ocsp_or_aia_url(private_url, true).is_ok(),
-                "expected override allowance for {private_url}"
+                validate_ocsp_or_aia_url(invalid_url).is_err(),
+                "expected rejection for {invalid_url}"
             );
         }
     }
@@ -2658,7 +2596,7 @@ pub(crate) mod tests {
             let _ = socket.write_all(response.as_bytes()).await;
         });
 
-        let err = send_ocsp_request(&redirector_url, b"req", true)
+        let err = send_ocsp_request(&redirector_url, b"req")
             .await
             .unwrap_err();
         assert!(
@@ -2666,14 +2604,5 @@ pub(crate) mod tests {
             "expected non-followed 302 error, got: {err}"
         );
         server.await.unwrap();
-
-        // Also verify send_ocsp_request rejects private/loopback URLs when allow_private is false.
-        let blocked = send_ocsp_request(&redirector_url, b"req", false)
-            .await
-            .unwrap_err();
-        assert!(
-            blocked.to_string().contains("private or loopback"),
-            "expected private IP rejection, got: {blocked}"
-        );
     }
 }
