@@ -1066,7 +1066,7 @@ async fn run_ocsp_refreshes(
         let due = async {
             match deadline {
                 Some(deadline) => {
-                    let delay = Duration::try_from(deadline - time::OffsetDateTime::now_utc())
+                    let delay = Duration::try_from(deadline.duration_since(jiff::Timestamp::now()))
                         .unwrap_or_default();
                     tokio::time::sleep(delay).await;
                 }
@@ -1261,7 +1261,7 @@ async fn check_renewals_with_backoff(
                 continue;
             }
         };
-        if cert.not_before <= time::OffsetDateTime::now_utc()
+        if cert.not_before <= jiff::Timestamp::now()
             && !crate::ari::needs_renewal_with_ari(
                 cert,
                 ari.as_ref(),
@@ -1401,7 +1401,7 @@ fn current_renewal_candidate(
         .filter(|(current, ari)| {
             current.issuer_key == snapshot.issuer_key
                 && current.names.first().is_some_and(|name| name == domain)
-                && (current.not_before > time::OffsetDateTime::now_utc()
+                && (current.not_before > jiff::Timestamp::now()
                     || crate::ari::needs_renewal_with_ari(
                         current,
                         ari.as_ref(),
@@ -1451,7 +1451,7 @@ async fn try_reload_from_storage(
     // If the stored cert has a different hash AND does not need renewal,
     // it was renewed by another instance — reload it into the cache.
     if stored_cert.hash != cached_cert.hash
-        && stored_cert.not_before <= time::OffsetDateTime::now_utc()
+        && stored_cert.not_before <= jiff::Timestamp::now()
         && !stored_cert.expired()
         && !crate::ari::needs_renewal(&stored_cert, renewal_ratio, disable_ari)
         && crate::manager::CertManager::covers_certificate(&stored_cert, cached_cert)
@@ -1743,7 +1743,7 @@ pub async fn clean_storage(
         }
     };
 
-    let now = time::OffsetDateTime::now_utc();
+    let now = jiff::Timestamp::now();
 
     // Group old three-file layouts and new private snapshots by site. Always
     // inspect the canonical resource: a stale legacy .crt must not cause a
@@ -1870,8 +1870,7 @@ pub async fn clean_storage(
 
         let not_after = match x509_parser::parse_x509_certificate(leaf_der) {
             Ok((_, cert)) => {
-                let epoch = cert.validity().not_after.timestamp();
-                match time::OffsetDateTime::from_unix_timestamp(epoch) {
+                match crate::certificates::asn1_time_to_timestamp(cert.validity().not_after) {
                     Ok(dt) => dt,
                     Err(_) => continue,
                 }
@@ -1999,13 +1998,13 @@ pub async fn clean_storage(
 
 /// Unknown or unrepresentable deletion deadlines are not expiry evidence.
 fn retention_has_elapsed(
-    since: time::OffsetDateTime,
+    since: jiff::Timestamp,
     retention: Duration,
-    now: time::OffsetDateTime,
+    now: jiff::Timestamp,
 ) -> bool {
-    time::Duration::try_from(retention)
+    jiff::SignedDuration::try_from(retention)
         .ok()
-        .and_then(|retention| since.checked_add(retention))
+        .and_then(|retention| since.checked_add(retention).ok())
         .is_some_and(|deadline| deadline < now)
 }
 
@@ -2049,7 +2048,7 @@ mod ocsp_backoff_tests;
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use time::{Duration as TimeDuration, OffsetDateTime};
+    use jiff::{SignedDuration, Timestamp};
 
     use super::*;
     use crate::cache::CacheOptions;
@@ -2057,23 +2056,23 @@ mod tests {
 
     #[test]
     fn cleanup_retention_deadlines_are_strict_and_preserve_overflow() {
-        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
         let retention = Duration::from_secs(60);
-        let boundary = now - TimeDuration::seconds(60);
+        let boundary = now - SignedDuration::from_secs(60);
         assert!(!retention_has_elapsed(boundary, retention, now));
         assert!(retention_has_elapsed(
-            boundary - TimeDuration::nanoseconds(1),
+            boundary - SignedDuration::from_nanos(1),
             retention,
             now
         ));
         assert!(!retention_has_elapsed(
-            boundary + TimeDuration::nanoseconds(1),
+            boundary + SignedDuration::from_nanos(1),
             retention,
             now
         ));
         assert!(!retention_has_elapsed(now, Duration::ZERO, now));
         assert!(retention_has_elapsed(
-            now - TimeDuration::nanoseconds(1),
+            now - SignedDuration::from_nanos(1),
             Duration::ZERO,
             now
         ));
@@ -2083,10 +2082,7 @@ mod tests {
             Duration::from_secs(10_000_000_000_000),
             now
         ));
-        let maximum = time::Date::MAX
-            .with_hms_nano(23, 59, 59, 999_999_999)
-            .unwrap()
-            .assume_utc();
+        let maximum = Timestamp::MAX;
         assert!(!retention_has_elapsed(
             maximum,
             Duration::from_nanos(1),
@@ -2094,7 +2090,7 @@ mod tests {
         ));
         assert!(!retention_has_elapsed(maximum, Duration::ZERO, maximum));
         assert!(retention_has_elapsed(
-            maximum - TimeDuration::nanoseconds(1),
+            maximum - SignedDuration::from_nanos(1),
             Duration::ZERO,
             maximum
         ));
@@ -2175,8 +2171,8 @@ mod tests {
             &cert.cert_chain,
             issuer,
             status,
-            OffsetDateTime::now_utc() - TimeDuration::hours(1),
-            OffsetDateTime::now_utc() + TimeDuration::hours(1),
+            Timestamp::now() - SignedDuration::from_hours(1),
+            Timestamp::now() + SignedDuration::from_hours(1),
         )
     }
 
@@ -2327,8 +2323,8 @@ mod tests {
                 &cert.cert_chain,
                 &issuer,
                 0,
-                OffsetDateTime::now_utc() - TimeDuration::hours(1),
-                OffsetDateTime::now_utc() + TimeDuration::seconds(10),
+                Timestamp::now() - SignedDuration::from_hours(1),
+                Timestamp::now() + SignedDuration::from_secs(10),
             );
             cert.ocsp_status = Some(ocsp::OcspStatus::Good);
             cert.ocsp_response = Some(response.clone());
@@ -2372,7 +2368,7 @@ mod tests {
                 Some(&response)
             );
             let deadline = cache.next_ocsp_deadline().unwrap();
-            assert!(deadline > OffsetDateTime::now_utc());
+            assert!(deadline > Timestamp::now());
             for _ in 0..5 {
                 update_ocsp_staples(&cache, storage.as_ref(), &ocsp, &|_, _| {
                     Box::pin(async { Ok(()) })
@@ -2770,7 +2766,7 @@ mod tests {
 
     /// Helper: build a minimal managed test certificate.
     fn make_managed_cert(names: &[&str], hash: &str, days_remaining: i64) -> Certificate {
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         Certificate {
             cert_chain: Vec::new(),
             private_key_der: None,
@@ -2782,8 +2778,8 @@ mod tests {
             hash: hash.to_string(),
             ocsp_response: None,
             ocsp_status: None,
-            not_after: now + TimeDuration::days(days_remaining),
-            not_before: now - TimeDuration::days(90 - days_remaining),
+            not_after: now + SignedDuration::from_hours(days_remaining * 24),
+            not_before: now - SignedDuration::from_hours((90 - days_remaining) * 24),
             ari: None,
         }
     }
@@ -3047,7 +3043,7 @@ mod tests {
 
     fn cleanup_resource(expired: bool) -> crate::CertificateResource {
         let mut params = rcgen::CertificateParams::new(vec!["example.com".into()]).unwrap();
-        let year = OffsetDateTime::now_utc().year();
+        let year = i32::from(jiff::tz::Offset::UTC.to_datetime(Timestamp::now()).year());
         params.not_before = rcgen::date_time_ymd(year - 4, 1, 1);
         params.not_after = rcgen::date_time_ymd(if expired { year - 2 } else { year + 4 }, 1, 1);
         let key = rcgen::KeyPair::generate().unwrap();

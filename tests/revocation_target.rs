@@ -30,13 +30,13 @@ fn timestamp(offset: i64) -> rcgen::CertificateParams {
     let epoch = rcgen::date_time_ymd(1970, 1, 1);
     params.not_before = epoch
         + Duration::from_secs(
-            (time::OffsetDateTime::now_utc().unix_timestamp() + offset)
+            (jiff::Timestamp::now().as_second() + offset)
                 .try_into()
                 .unwrap(),
         );
     params.not_after = epoch
         + Duration::from_secs(
-            (time::OffsetDateTime::now_utc().unix_timestamp() + 365 * 86400)
+            (jiff::Timestamp::now().as_second() + 365 * 86400)
                 .try_into()
                 .unwrap(),
         );
@@ -83,7 +83,7 @@ impl MockCa {
         let mut params = timestamp(before);
         params.not_after = rcgen::date_time_ymd(1970, 1, 1)
             + Duration::from_secs(
-                (time::OffsetDateTime::now_utc().unix_timestamp() + after)
+                (jiff::Timestamp::now().as_second() + after)
                     .try_into()
                     .unwrap(),
             );

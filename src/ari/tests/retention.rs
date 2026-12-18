@@ -1,8 +1,8 @@
 use super::*;
 
-fn der_expiry(cert: &Certificate) -> OffsetDateTime {
+fn der_expiry(cert: &Certificate) -> Timestamp {
     let (_, parsed) = x509_parser::parse_x509_certificate(&cert.cert_chain[0]).unwrap();
-    OffsetDateTime::from_unix_timestamp(parsed.validity().not_after.timestamp()).unwrap()
+    Timestamp::from_second(parsed.validity().not_after.timestamp()).unwrap()
 }
 
 async fn store_record(storage: &dyn Storage, record: &Record) {
@@ -134,7 +134,7 @@ async fn metadata_upgrade_cannot_discard_a_failed_store_volatile_due_point() {
         .ari
         .unwrap()
         .selected_time;
-    assert!(due.unwrap() < OffsetDateTime::now_utc());
+    assert!(due.unwrap() < Timestamp::now());
     assert!(
         manager
             .cache
@@ -244,30 +244,31 @@ async fn retention_uses_one_strict_boundary_and_preserves_arithmetic_overflow() 
     refresh(&manager, &cert).await;
     let mut record = record(storage.as_ref(), &cert).await;
     let path = key(&record.issuer, &record.leaf);
-    let now = OffsetDateTime::now_utc();
+    let now = Timestamp::now();
     let grace = Duration::from_secs(86400);
-    record.leaf_not_after = Some(now - TimeDuration::days(1));
+    record.leaf_not_after = Some(now - SignedDuration::from_hours(24));
     store_record(storage.as_ref(), &record).await;
     clean_expired(storage.as_ref(), now, grace).await;
     assert!(
         storage.exists(&path).await.unwrap(),
         "exact boundary must be retained"
     );
-    record.leaf_not_after = Some(time::Date::MAX.with_hms(23, 59, 59).unwrap().assume_utc());
+    record.leaf_not_after = Some(Timestamp::from_second(Timestamp::MAX.as_second()).unwrap());
     store_record(storage.as_ref(), &record).await;
     clean_expired(storage.as_ref(), now, grace).await;
     assert!(
         storage.exists(&path).await.unwrap(),
         "date addition overflow must retain"
     );
-    record.leaf_not_after = Some(now - TimeDuration::days(2));
+    record.leaf_not_after = Some(now - SignedDuration::from_hours(48));
     store_record(storage.as_ref(), &record).await;
     clean_expired(storage.as_ref(), now, Duration::MAX).await;
     assert!(
         storage.exists(&path).await.unwrap(),
         "unrepresentable grace must retain"
     );
-    record.leaf_not_after = Some(now - TimeDuration::days(1) - TimeDuration::nanoseconds(1));
+    record.leaf_not_after =
+        Some(now - SignedDuration::from_hours(24) - SignedDuration::from_nanos(1));
     store_record(storage.as_ref(), &record).await;
     clean_expired(storage.as_ref(), now, grace).await;
     assert!(

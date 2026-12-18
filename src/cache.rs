@@ -40,9 +40,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use jiff::{SignedDuration, Timestamp};
 use rand::RngExt;
 use rustls::sign::CertifiedKey;
-use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::sync::watch;
 use tracing::info;
 
@@ -259,7 +259,7 @@ struct CacheState {
     /// Clock / Second-Chance hand into `managed_hashes`.
     clock_hand: usize,
     /// One indexed effective deadline per scheduled certificate.
-    ocsp_deadlines: BTreeMap<OffsetDateTime, HashSet<String>>,
+    ocsp_deadlines: BTreeMap<Timestamp, HashSet<String>>,
     ocsp_revision: u64,
 }
 
@@ -271,7 +271,7 @@ struct CachedCertificate {
     key: Option<Arc<CertifiedKey>>,
     unstapled_key: Option<Arc<CertifiedKey>>,
     ocsp_validity: Option<OcspValidity>,
-    ocsp_retry_after: Option<OffsetDateTime>,
+    ocsp_retry_after: Option<Timestamp>,
     // Confirmed, unchanged responder successes, separate from public metadata.
     ocsp_unchanged_refreshes: u8,
     // Consecutive OCSP refresh failures without a valid Good/Revoked response.
@@ -284,8 +284,8 @@ struct CachedCertificate {
 
 #[derive(Clone, Copy)]
 struct OcspValidity {
-    expires_at: OffsetDateTime,
-    refresh_at: OffsetDateTime,
+    expires_at: Timestamp,
+    refresh_at: Timestamp,
 }
 
 struct VerifiedOcsp {
@@ -299,13 +299,15 @@ impl VerifiedOcsp {
             .await
             .ok()?;
         let expires_at = response.next_update.unwrap_or_else(|| {
-            response.this_update + TimeDuration::hours(crate::ocsp::DEFAULT_OCSP_LIFETIME_HOURS)
+            response.this_update
+                + SignedDuration::from_hours(crate::ocsp::DEFAULT_OCSP_LIFETIME_HOURS)
         });
         Some(Self {
             status: response.status,
             validity: (response.status == crate::ocsp::OcspStatus::Good).then_some(OcspValidity {
                 expires_at,
-                refresh_at: response.this_update + (expires_at - response.this_update) / 2,
+                refresh_at: response.this_update
+                    + expires_at.duration_since(response.this_update) / 2,
             }),
         })
     }
@@ -318,7 +320,7 @@ pub(crate) async fn prepare_external_key(cert: &Certificate) -> Option<Arc<Certi
     }
     let fresh_staple = prepared
         .validity
-        .is_some_and(|validity| validity.expires_at > OffsetDateTime::now_utc());
+        .is_some_and(|validity| validity.expires_at > Timestamp::now());
     let key = if fresh_staple {
         prepared.key
     } else if prepared.must_staple {
@@ -334,7 +336,7 @@ struct PreparedKey {
     key: Option<Arc<CertifiedKey>>,
     unstapled: Option<Arc<CertifiedKey>>,
     validity: Option<OcspValidity>,
-    retry_after: Option<OffsetDateTime>,
+    retry_after: Option<Timestamp>,
     verified_status: Option<crate::ocsp::OcspStatus>,
     must_staple: bool,
 }
@@ -388,7 +390,7 @@ impl CachedCertificate {
         cert
     }
 
-    fn serving_key(&self, now: OffsetDateTime) -> Option<&Arc<CertifiedKey>> {
+    fn serving_key(&self, now: Timestamp) -> Option<&Arc<CertifiedKey>> {
         if self.certificate.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked) {
             return None;
         }
@@ -404,12 +406,12 @@ impl CachedCertificate {
         }
     }
 
-    fn needs_ocsp(&self, now: OffsetDateTime) -> bool {
+    fn needs_ocsp(&self, now: Timestamp) -> bool {
         self.ocsp_validity
             .is_none_or(|validity| now >= validity.refresh_at)
     }
 
-    fn ocsp_deadline(&self) -> Option<OffsetDateTime> {
+    fn ocsp_deadline(&self) -> Option<Timestamp> {
         match (self.ocsp_validity, self.ocsp_retry_after) {
             (Some(validity), Some(retry)) => Some(validity.refresh_at.max(retry)),
             (Some(validity), None) => Some(validity.refresh_at),
@@ -422,8 +424,8 @@ fn renewal_urgency_key(
     cert: &Certificate,
     leaf: Option<&str>,
     ari: Option<&crate::RenewalInfo>,
-    now: OffsetDateTime,
-) -> (u8, OffsetDateTime, OffsetDateTime) {
+    now: Timestamp,
+) -> (u8, Timestamp, Timestamp) {
     let expired_rank = u8::from(cert.not_after > now);
     let effective_due = leaf
         .zip(ari)
@@ -435,35 +437,36 @@ fn renewal_urgency_key(
 // Only confirmed, unchanged Good responses far from expiry use the longer
 // retry. Errors/cached fallbacks/changed responses back off exponentially.
 fn ocsp_retry_delay(
-    now: OffsetDateTime,
+    now: Timestamp,
     validity: Option<OcspValidity>,
     unchanged_refreshes: u8,
     ocsp_failures: u32,
     jitter_percent: u32,
-) -> TimeDuration {
+) -> SignedDuration {
     if let Some(validity) = validity
         && unchanged_refreshes > 0
-        && validity.expires_at - now > TimeDuration::hours(1)
+        && validity.expires_at.duration_since(now) > SignedDuration::from_hours(1)
     {
         let seconds = (30_i64 << unchanged_refreshes.min(4)).min(300);
-        let remaining = validity.expires_at - now;
-        return (TimeDuration::seconds(seconds) * jitter_percent.clamp(80, 100) as i32 / 100_i32)
+        let remaining = validity.expires_at.duration_since(now);
+        return (SignedDuration::from_secs(seconds) * jitter_percent.clamp(80, 100) as i32
+            / 100_i32)
             .min(remaining / 8)
-            .min((remaining - TimeDuration::hours(1)).max(TimeDuration::seconds(1)));
+            .min((remaining - SignedDuration::from_hours(1)).max(SignedDuration::from_secs(1)));
     }
     validity.map_or_else(
         || {
             const FAILURE_BACKOFF_SECS: [i64; 6] = [30, 60, 120, 300, 900, 3600];
             if ocsp_failures == 0 {
-                TimeDuration::seconds(30)
+                SignedDuration::from_secs(30)
             } else {
                 let secs = FAILURE_BACKOFF_SECS[ocsp_failures.saturating_sub(1).min(5) as usize];
-                TimeDuration::seconds(secs) * jitter_percent.clamp(80, 100) as i32 / 100_i32
+                SignedDuration::from_secs(secs) * jitter_percent.clamp(80, 100) as i32 / 100_i32
             }
         },
         |validity| {
-            ((validity.expires_at - now) / 2_i32)
-                .clamp(TimeDuration::seconds(1), TimeDuration::seconds(30))
+            (validity.expires_at.duration_since(now) / 2_i32)
+                .clamp(SignedDuration::from_secs(1), SignedDuration::from_secs(30))
         },
     )
 }
@@ -496,7 +499,7 @@ pub(crate) struct AriSnapshot {
     pub hash: String,
     pub issuer_key: String,
     pub leaf_hash: String,
-    pub not_after: OffsetDateTime,
+    pub not_after: Timestamp,
     pub ari: Option<crate::RenewalInfo>,
 }
 
@@ -601,7 +604,7 @@ impl CacheState {
         current.ocsp_validity = None;
         current.ocsp_unchanged_refreshes = 0;
         current.ocsp_retry_after = (cert.managed || old_deadline.is_some())
-            .then(|| OffsetDateTime::now_utc() + TimeDuration::seconds(30));
+            .then(|| Timestamp::now() + SignedDuration::from_secs(30));
         let new_deadline = current.ocsp_deadline();
         let event = CacheEvent::Updated {
             names: current.certificate.names.clone(),
@@ -611,18 +614,13 @@ impl CacheState {
         Some(event)
     }
 
-    fn next_ocsp_deadline(&self) -> Option<OffsetDateTime> {
+    fn next_ocsp_deadline(&self) -> Option<Timestamp> {
         self.ocsp_deadlines
             .first_key_value()
             .map(|(deadline, _)| *deadline)
     }
 
-    fn change_ocsp_deadline(
-        &mut self,
-        hash: &str,
-        old: Option<OffsetDateTime>,
-        new: Option<OffsetDateTime>,
-    ) {
+    fn change_ocsp_deadline(&mut self, hash: &str, old: Option<Timestamp>, new: Option<Timestamp>) {
         if old == new {
             return;
         }
@@ -885,8 +883,7 @@ impl CacheState {
                 && existing.certificate.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked)
                 && old_deadline.is_none()
             {
-                existing.ocsp_retry_after =
-                    Some(OffsetDateTime::now_utc() + TimeDuration::seconds(30));
+                existing.ocsp_retry_after = Some(Timestamp::now() + SignedDuration::from_secs(30));
             }
             let new_deadline = existing.ocsp_deadline();
             events.push(CacheEvent::Updated {
@@ -935,7 +932,7 @@ impl CacheState {
         // even if replacing the old leaf removes that leaf's retry deadline.
         let retry_after = key.retry_after.or_else(|| {
             (cert.managed && cert.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked))
-                .then(|| OffsetDateTime::now_utc() + TimeDuration::seconds(30))
+                .then(|| Timestamp::now() + SignedDuration::from_secs(30))
         });
         self.change_ocsp_deadline(
             &hash,
@@ -1234,7 +1231,7 @@ impl CertCache {
             })
             .collect();
         drop(state);
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         snapshot.sort_by_cached_key(|(cert, leaf, ari)| {
             renewal_urgency_key(cert, leaf.as_deref(), ari.as_ref(), now)
         });
@@ -1285,8 +1282,7 @@ impl CertCache {
                     if old != new {
                         scheduled.get_or_insert_with(|| hash.clone());
                     }
-                    changed |=
-                        old != new && new.is_none_or(|time| time <= OffsetDateTime::now_utc());
+                    changed |= old != new && new.is_none_or(|time| time <= Timestamp::now());
                 }
             }
             changed
@@ -1320,7 +1316,7 @@ impl CertCache {
         });
     }
 
-    pub(crate) fn next_ocsp_deadline(&self) -> Option<OffsetDateTime> {
+    pub(crate) fn next_ocsp_deadline(&self) -> Option<Timestamp> {
         self.state
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1333,7 +1329,7 @@ impl CertCache {
     pub(crate) fn next_ocsp_deadline_excluding(
         &self,
         excluded: &HashSet<String>,
-    ) -> Option<OffsetDateTime> {
+    ) -> Option<Timestamp> {
         if excluded.is_empty() {
             return self.next_ocsp_deadline();
         }
@@ -1355,7 +1351,7 @@ impl CertCache {
         state.certificates.get(hash).is_some_and(|entry| {
             entry
                 .ocsp_deadline()
-                .is_none_or(|deadline| OffsetDateTime::now_utc() >= deadline)
+                .is_none_or(|deadline| Timestamp::now() >= deadline)
         })
     }
 
@@ -1370,7 +1366,7 @@ impl CertCache {
         } else {
             state
                 .ocsp_deadlines
-                .range(..=OffsetDateTime::now_utc())
+                .range(..=Timestamp::now())
                 .flat_map(|(_, hashes)| hashes)
                 .filter_map(|hash| state.certificates.get(hash))
                 .map(|entry| Arc::clone(&entry.certificate))
@@ -1386,7 +1382,7 @@ impl CertCache {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         state
             .ocsp_deadlines
-            .range(..=OffsetDateTime::now_utc())
+            .range(..=Timestamp::now())
             .flat_map(|(_, hashes)| hashes)
             .filter(|hash| !excluded.contains(*hash))
             .filter_map(|hash| state.certificates.get(hash))
@@ -1610,7 +1606,7 @@ impl CertCache {
         let publication: Result<bool> = (|| {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             if let Some(domain) = domain {
-                let now = OffsetDateTime::now_utc();
+                let now = Timestamp::now();
                 if cert.not_before > now {
                     return Err(crate::error::CertError::NotYetValid(domain.to_owned()).into());
                 }
@@ -1694,7 +1690,7 @@ impl CertCache {
             // Any intervening metadata/status publication changes the held
             // Arc version, so a delayed preparation must retain that update.
             let recovered_deadline = state.certificates.get_mut(&cert.hash).and_then(|current| {
-                let now = OffsetDateTime::now_utc();
+                let now = Timestamp::now();
                 if !requires_staple
                     || old_hash == Some(cert.hash.as_str())
                     || key.verified_status != Some(crate::ocsp::OcspStatus::Good)
@@ -1758,7 +1754,7 @@ impl CertCache {
             if let Some(domain) = domain.filter(|_| requires_staple)
                 && (key
                     .validity
-                    .is_none_or(|validity| OffsetDateTime::now_utc() >= validity.expires_at)
+                    .is_none_or(|validity| Timestamp::now() >= validity.expires_at)
                     || key.key.as_ref().is_none_or(|key| key.ocsp.is_none())
                     || cert.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked))
             {
@@ -1912,7 +1908,7 @@ impl CertCache {
                 .get_mut(hash)
                 .filter(|entry| entry.leaf_hash == observed_leaf)
                 .map(|current| {
-                    let now = OffsetDateTime::now_utc();
+                    let now = Timestamp::now();
                     let old_deadline = current.ocsp_deadline();
                     let was_scheduled = old_deadline.is_some();
                     let keep_revoked = current.certificate.ocsp_status
@@ -1925,8 +1921,9 @@ impl CertCache {
                         && current
                             .ocsp_validity
                             .is_some_and(|old| now < old.expires_at)
-                        && validity
-                            .is_some_and(|new| new.expires_at - now > TimeDuration::hours(1))
+                        && validity.is_some_and(|new| {
+                            new.expires_at.duration_since(now) > SignedDuration::from_hours(1)
+                        })
                         && response.as_ref().is_some_and(|raw| {
                             current.certificate.ocsp_response.as_ref() == Some(raw)
                                 && refresh.is_some_and(|(expected, proof)| {
@@ -2009,7 +2006,7 @@ impl CertCache {
     /// Get the best exact or single leftmost-label wildcard match.
     pub async fn get_by_name(&self, name: &str) -> Option<Certificate> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         state
             .matching(name)
             .into_iter()
@@ -2075,7 +2072,7 @@ impl CertCache {
         eligible: impl Fn(&Certificate) -> bool,
     ) -> bool {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         state.matching(name).into_iter().any(|entry| {
             entry.certificate.managed
                 && entry.certificate.not_before <= now
@@ -2093,7 +2090,7 @@ impl CertCache {
         accepts: impl Fn(&CertifiedKey) -> bool,
     ) -> Option<Arc<str>> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         let lower = ascii_lower(name);
         let mut found = None;
         state.for_each_matching_lower(&lower, |entry| {
@@ -2119,7 +2116,7 @@ impl CertCache {
         accepts: impl Fn(&CertifiedKey) -> bool,
     ) -> CachedKeyLookup {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         let lower = ascii_lower(name);
         let mut matched = false;
         let mut best: Option<(&CachedCertificate, &Arc<CertifiedKey>)> = None;
@@ -2165,7 +2162,7 @@ impl CertCache {
         let lower = ascii_lower(name);
         let matches = state.matching_lower(&lower);
         let matched = !matches.is_empty();
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         let mut candidates: Vec<_> = matches
             .into_iter()
             .filter(|entry| {
@@ -2419,17 +2416,13 @@ fn ascii_lower(s: &str) -> Cow<'_, str> {
 ///    wins.
 #[cfg(test)]
 fn select_best_certificate(candidates: Vec<Certificate>) -> Option<Certificate> {
-    let now = OffsetDateTime::now_utc();
+    let now = Timestamp::now();
     candidates
         .into_iter()
         .min_by(|a, b| compare_certificates(a, b, now))
 }
 
-fn compare_certificates(
-    a: &Certificate,
-    b: &Certificate,
-    now: OffsetDateTime,
-) -> std::cmp::Ordering {
+fn compare_certificates(a: &Certificate, b: &Certificate, now: Timestamp) -> std::cmp::Ordering {
     (a.not_after < now)
         .cmp(&(b.not_after < now))
         .then_with(|| b.managed.cmp(&a.managed))
@@ -2470,7 +2463,7 @@ pub(crate) mod tests {
         let mut state = cache.state.write().unwrap();
         let entry = state.certificates.get_mut(hash).unwrap();
         let old = entry.ocsp_deadline();
-        entry.ocsp_retry_after = Some(OffsetDateTime::now_utc() - TimeDuration::seconds(1));
+        entry.ocsp_retry_after = Some(Timestamp::now() - SignedDuration::from_secs(1));
         let new = entry.ocsp_deadline();
         state.change_ocsp_deadline(hash, old, new);
     }
@@ -2496,8 +2489,8 @@ pub(crate) mod tests {
             &cert.cert_chain,
             issuer,
             0,
-            OffsetDateTime::now_utc(),
-            OffsetDateTime::now_utc() + TimeDuration::seconds(seconds),
+            Timestamp::now(),
+            Timestamp::now() + SignedDuration::from_secs(seconds),
         )
     }
 
@@ -2592,8 +2585,8 @@ pub(crate) mod tests {
                 &cert.cert_chain,
                 &issuer,
                 1,
-                OffsetDateTime::now_utc(),
-                OffsetDateTime::now_utc() + TimeDuration::hours(1),
+                Timestamp::now(),
+                Timestamp::now() + SignedDuration::from_hours(1),
             );
             let parsed =
                 crate::ocsp::parse_ocsp_response_for_cert_chain(&response, &cert.cert_chain)
@@ -2606,7 +2599,7 @@ pub(crate) mod tests {
                 .unwrap();
             let (mut normal, _) = signed_certificate();
             // Prefer the revoked entry by expiry if filtering happens too late.
-            normal.not_after = cert.not_after - TimeDuration::hours(1);
+            normal.not_after = cert.not_after - SignedDuration::from_hours(1);
             if sibling {
                 cache.add(normal.clone()).await;
             }
@@ -2673,8 +2666,8 @@ pub(crate) mod tests {
                 &cert.cert_chain,
                 &issuer,
                 1,
-                OffsetDateTime::now_utc(),
-                OffsetDateTime::now_utc() + TimeDuration::hours(1),
+                Timestamp::now(),
+                Timestamp::now() + SignedDuration::from_hours(1),
             );
             let mut incoming = cert.clone().with_ocsp(raw.clone());
             if mode == "duplicate_stapled" {
@@ -2759,8 +2752,8 @@ pub(crate) mod tests {
                 &cert.cert_chain,
                 &issuer,
                 if status == 3 { 1 } else { status },
-                OffsetDateTime::now_utc(),
-                OffsetDateTime::now_utc() + TimeDuration::hours(1),
+                Timestamp::now(),
+                Timestamp::now() + SignedDuration::from_hours(1),
             );
             if status == 3 {
                 *raw.last_mut().unwrap() ^= 1;
@@ -2884,8 +2877,8 @@ pub(crate) mod tests {
                 &[leaf.der().clone(), ca_cert.der().clone()],
                 &issuer_key,
                 if matches!(scenario, 4 | 5) { 1 } else { 0 },
-                OffsetDateTime::now_utc(),
-                OffsetDateTime::now_utc() + TimeDuration::hours(1),
+                Timestamp::now(),
+                Timestamp::now() + SignedDuration::from_hours(1),
             ));
             let entered = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Notify::new());
@@ -3071,7 +3064,7 @@ pub(crate) mod tests {
                 assert!(cache.resolve("ocsp.example.com").is_none());
             }
             if expected_status == crate::ocsp::OcspStatus::Revoked {
-                assert!(cache.next_ocsp_deadline().unwrap() > OffsetDateTime::now_utc());
+                assert!(cache.next_ocsp_deadline().unwrap() > Timestamp::now());
             } else {
                 assert!(cache.next_ocsp_deadline().is_none());
             }
@@ -3260,7 +3253,7 @@ pub(crate) mod tests {
                 let mut state = cache.state.write().unwrap();
                 let entry = state.certificates.get_mut(&hash).unwrap();
                 let old = entry.ocsp_deadline();
-                entry.ocsp_retry_after = Some(OffsetDateTime::now_utc() - TimeDuration::seconds(1));
+                entry.ocsp_retry_after = Some(Timestamp::now() - SignedDuration::from_secs(1));
                 let new = entry.ocsp_deadline();
                 state.change_ocsp_deadline(&hash, old, new);
             }
@@ -3273,7 +3266,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(current.ocsp_status, Some(crate::ocsp::OcspStatus::Revoked));
             assert!(
-                cache.next_ocsp_deadline().unwrap() > OffsetDateTime::now_utc(),
+                cache.next_ocsp_deadline().unwrap() > Timestamp::now(),
                 "rejected response left an already-due deadline and will spin"
             );
             assert!(!cache.ocsp_refresh_due(&hash));
@@ -3299,11 +3292,7 @@ pub(crate) mod tests {
                 rcgen::CertificateParams::new(vec!["ocsp.example.com".into()]).unwrap();
             params.not_before = rcgen::date_time_ymd(1970, 1, 1);
             params.not_after = params.not_before
-                + Duration::from_secs(
-                    (OffsetDateTime::now_utc().unix_timestamp() + 2)
-                        .try_into()
-                        .unwrap(),
-                );
+                + Duration::from_secs((Timestamp::now().as_second() + 2).try_into().unwrap());
             let wrap = |tag: u8, value: &[u8]| {
                 assert!(value.len() < 128);
                 [vec![tag, value.len() as u8], value.to_vec()].concat()
@@ -3332,11 +3321,11 @@ pub(crate) mod tests {
                 &[leaf.der().clone(), ca_cert.der().clone()],
                 &issuer_key,
                 0,
-                OffsetDateTime::now_utc(),
-                OffsetDateTime::now_utc() + TimeDuration::hours(1),
+                Timestamp::now(),
+                Timestamp::now() + SignedDuration::from_hours(1),
             ));
             assert!(!incoming.expired());
-            let expires = incoming.not_after + TimeDuration::seconds(1);
+            let expires = incoming.not_after + SignedDuration::from_secs(1);
             let hash = incoming.hash.clone();
             let entered = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Notify::new());
@@ -3383,7 +3372,7 @@ pub(crate) mod tests {
                 &cache.resolve("ocsp.example.com").unwrap().key
             ));
             tokio::time::sleep(
-                Duration::try_from(expires - OffsetDateTime::now_utc()).unwrap_or_default()
+                Duration::try_from(expires.duration_since(Timestamp::now())).unwrap_or_default()
                     + Duration::from_millis(20),
             )
             .await;
@@ -3449,7 +3438,7 @@ pub(crate) mod tests {
             .unwrap()
             .expires_at;
         tokio::time::sleep(
-            Duration::try_from(expires - OffsetDateTime::now_utc()).unwrap_or_default()
+            Duration::try_from(expires.duration_since(Timestamp::now())).unwrap_or_default()
                 + Duration::from_millis(20),
         )
         .await;
@@ -3469,9 +3458,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn verified_staple_without_next_update_uses_the_existing_24_hour_limit() {
         let (mut cert, issuer) = signed_certificate();
-        let this_update = (OffsetDateTime::now_utc() - TimeDuration::hours(1))
-            .replace_nanosecond(0)
-            .unwrap();
+        let this_update =
+            Timestamp::from_second((Timestamp::now() - SignedDuration::from_hours(1)).as_second())
+                .unwrap();
         let raw = crate::ocsp::tests::signed_response_with_next_update(
             &cert.cert_chain,
             &issuer,
@@ -3482,24 +3471,30 @@ pub(crate) mod tests {
         cert.ocsp_status = Some(crate::ocsp::OcspStatus::Good);
         cert.ocsp_response = Some(raw);
         let validity = PreparedKey::for_certificate(&cert).await.validity.unwrap();
-        assert_eq!(validity.expires_at, this_update + TimeDuration::hours(24));
-        assert_eq!(validity.refresh_at, this_update + TimeDuration::hours(12));
+        assert_eq!(
+            validity.expires_at,
+            this_update + SignedDuration::from_hours(24)
+        );
+        assert_eq!(
+            validity.refresh_at,
+            this_update + SignedDuration::from_hours(12)
+        );
         cert.ocsp_response = Some(crate::ocsp::tests::signed_response_with_next_update(
             &cert.cert_chain,
             &issuer,
             0,
-            this_update - TimeDuration::hours(24),
+            this_update - SignedDuration::from_hours(24),
             None,
         ));
         assert!(PreparedKey::for_certificate(&cert).await.validity.is_none());
     }
-    use time::{Duration as TimeDuration, OffsetDateTime};
+    use jiff::{SignedDuration, Timestamp};
 
     use super::*;
 
     /// Helper: build a minimal test certificate.
     fn make_cert(names: &[&str], hash: &str, managed: bool) -> Certificate {
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         Certificate {
             cert_chain: Vec::new(),
             private_key_der: None,
@@ -3511,14 +3506,14 @@ pub(crate) mod tests {
             hash: hash.to_string(),
             ocsp_response: None,
             ocsp_status: None,
-            not_after: now + TimeDuration::days(90),
-            not_before: now - TimeDuration::days(1),
+            not_after: now + SignedDuration::from_hours(90 * 24),
+            not_before: now - SignedDuration::from_hours(24),
             ari: None,
         }
     }
 
     fn make_expired_cert(names: &[&str], hash: &str, managed: bool) -> Certificate {
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         Certificate {
             cert_chain: Vec::new(),
             private_key_der: None,
@@ -3530,8 +3525,8 @@ pub(crate) mod tests {
             hash: hash.to_string(),
             ocsp_response: None,
             ocsp_status: None,
-            not_after: now - TimeDuration::days(1),
-            not_before: now - TimeDuration::days(91),
+            not_after: now - SignedDuration::from_hours(24),
+            not_before: now - SignedDuration::from_hours(91 * 24),
             ari: None,
         }
     }
@@ -3561,11 +3556,11 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 invalid.managed = managed;
-                let now = OffsetDateTime::now_utc();
+                let now = Timestamp::now();
                 if future {
-                    invalid.not_before = now + TimeDuration::days(1);
+                    invalid.not_before = now + SignedDuration::from_hours(24);
                 } else {
-                    invalid.not_after = now - TimeDuration::days(1);
+                    invalid.not_after = now - SignedDuration::from_hours(24);
                 }
                 cache.add(invalid.clone()).await;
                 assert!(cache.get_by_hash(&invalid.hash).await.is_some());
@@ -3774,13 +3769,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_prefer_longer_lifetime() {
         let cache = CertCache::new(CacheOptions::default());
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
 
         let mut short = make_cert(&["example.com"], "short", true);
-        short.not_after = now + TimeDuration::days(30);
+        short.not_after = now + SignedDuration::from_hours(30 * 24);
 
         let mut long = make_cert(&["example.com"], "long", true);
-        long.not_after = now + TimeDuration::days(90);
+        long.not_after = now + SignedDuration::from_hours(90 * 24);
 
         cache.add(short).await;
         cache.add(long).await;
@@ -3791,9 +3786,9 @@ pub(crate) mod tests {
 
     #[test]
     fn renewal_urgency_uses_the_cached_ari_window() {
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         let mut certificate = make_cert(&["example.com"], "leaf-chain", true);
-        certificate.not_after = now + TimeDuration::days(30);
+        certificate.not_after = now + SignedDuration::from_hours(30 * 24);
         assert!(certificate.ari.is_none());
 
         let renewal = crate::RenewalInfo {
@@ -3857,7 +3852,7 @@ pub(crate) mod tests {
         for _ in 0..6 {
             let (mut cert, issuer) = signed_certificate();
             cert.managed = true;
-            cert.not_after = OffsetDateTime::now_utc() + TimeDuration::days(30);
+            cert.not_after = Timestamp::now() + SignedDuration::from_hours(30 * 24);
             cert.ocsp_response = Some(signed_staple(&cert, &issuer, 3600));
             older.push(cert.clone());
             cache.add(cert).await;
@@ -3867,14 +3862,10 @@ pub(crate) mod tests {
         imported.issuer_key = "managed-ca".into();
         imported.ari = Some(crate::RenewalInfo {
             suggested_window: Some(crate::acme_client::RenewalWindow {
-                start: (OffsetDateTime::now_utc() + TimeDuration::days(10))
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap(),
-                end: (OffsetDateTime::now_utc() + TimeDuration::days(11))
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap(),
+                start: (Timestamp::now() + SignedDuration::from_hours(10 * 24)).to_string(),
+                end: (Timestamp::now() + SignedDuration::from_hours(11 * 24)).to_string(),
             }),
-            selected_time: Some(OffsetDateTime::now_utc() + TimeDuration::hours(252)),
+            selected_time: Some(Timestamp::now() + SignedDuration::from_hours(252)),
             retry_after: Some(3600),
             ..Default::default()
         });
@@ -4857,9 +4848,9 @@ pub(crate) mod tests {
         fn make_valid_managed_cert(domain: &str) -> Certificate {
             let key = rcgen::KeyPair::generate().unwrap();
             let mut params = rcgen::CertificateParams::new(vec![domain.to_owned()]).unwrap();
-            let now = OffsetDateTime::now_utc();
-            params.not_before = rcgen::date_time_ymd(now.year() - 1, 1, 1);
-            params.not_after = rcgen::date_time_ymd(now.year() + 2, 1, 1);
+            let year = i32::from(jiff::tz::Offset::UTC.to_datetime(Timestamp::now()).year());
+            params.not_before = rcgen::date_time_ymd(year - 1, 1, 1);
+            params.not_after = rcgen::date_time_ymd(year + 2, 1, 1);
             let leaf = params.self_signed(&key).unwrap();
             let mut cert =
                 Certificate::from_pem(leaf.pem().as_bytes(), key.serialize_pem().as_bytes())

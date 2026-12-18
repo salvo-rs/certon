@@ -5,8 +5,8 @@ use certon::{
     CertIssuer, CertManager, CertStore, CertificateResource, FileStorage, IssuedCertificate,
     OcspConfig, Result, Storage,
 };
+use jiff::Timestamp;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PublicKeyData};
-use time::OffsetDateTime;
 use tokio::sync::Notify;
 use x509_parser::prelude::FromDer;
 struct CsrPublicKey(Vec<u8>);
@@ -41,6 +41,7 @@ impl TestIssuer {
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let key = KeyPair::generate().unwrap();
         let root = params.self_signed(&key).unwrap().der().clone();
+        let year = i32::from(jiff::tz::Offset::UTC.to_datetime(Timestamp::now()).year());
         Self {
             ca: rcgen::Issuer::new(params, key),
             root,
@@ -48,8 +49,8 @@ impl TestIssuer {
             mode: AtomicU8::new(0),
             entered: Notify::new(),
             name: "test-ca",
-            not_before_year: OffsetDateTime::now_utc().year() - 2,
-            not_after_year: OffsetDateTime::now_utc().year() + 4,
+            not_before_year: year - 2,
+            not_after_year: year + 4,
             revoke_calls: AtomicUsize::new(0),
             revoke_mode: AtomicU8::new(0),
             revoke_entered: Notify::new(),

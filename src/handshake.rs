@@ -235,7 +235,7 @@ impl ExternalCertificates {
                     Certificate::from_der(std::mem::take(&mut supplied.cert_chain), None)?;
                 cert.private_key_der = supplied.private_key_der.take();
                 cert.private_key_kind = supplied.private_key_kind;
-                if cert.expired() || cert.not_before > time::OffsetDateTime::now_utc() {
+                if cert.expired() || cert.not_before > jiff::Timestamp::now() {
                     return Ok(None);
                 }
                 crate::CertManager::validate_certificate_name(&cert, name)?;
@@ -1009,13 +1009,13 @@ fn reconstruct_private_key_der(cert: &Certificate) -> Result<PrivateKeyDer<'stat
 
 #[cfg(test)]
 mod tests {
-    use time::{Duration as TimeDuration, OffsetDateTime};
+    use jiff::{SignedDuration, Timestamp};
 
     use super::*;
     use crate::cache::CacheOptions;
     /// Helper: build a minimal test certificate (no real crypto material).
     fn make_test_cert(names: &[&str], hash: &str) -> Certificate {
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         Certificate {
             cert_chain: Vec::new(),
             private_key_der: None,
@@ -1027,8 +1027,8 @@ mod tests {
             hash: hash.to_string(),
             ocsp_response: None,
             ocsp_status: None,
-            not_after: now + TimeDuration::days(90),
-            not_before: now - TimeDuration::days(1),
+            not_after: now + SignedDuration::from_hours(90 * 24),
+            not_before: now - SignedDuration::from_hours(24),
             ari: None,
         }
     }

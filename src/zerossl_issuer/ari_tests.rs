@@ -74,12 +74,8 @@ impl Server {
                         (
                             "200 OK",
                             serde_json::json!({"suggestedWindow": {
-                                "start": (time::OffsetDateTime::now_utc() + time::Duration::days(1))
-                                    .format(&time::format_description::well_known::Rfc3339)
-                                    .unwrap(),
-                                "end": (time::OffsetDateTime::now_utc() + time::Duration::days(2))
-                                    .format(&time::format_description::well_known::Rfc3339)
-                                    .unwrap(),
+                                "start": (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)).to_string(),
+                                "end": (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(48)).to_string(),
                             }}),
                         )
                     }

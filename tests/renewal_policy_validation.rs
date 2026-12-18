@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use certon::{CertManager, Certificate, Error, FileStorage, Policy};
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 fn certificate(due: bool) -> Certificate {
     certon::install_default_crypto_provider();
-    let year = OffsetDateTime::now_utc().year();
+    let year = i32::from(jiff::tz::Offset::UTC.to_datetime(Timestamp::now()).year());
     let key = rcgen::KeyPair::generate().unwrap();
     let mut params = rcgen::CertificateParams::new(vec!["example.com".into()]).unwrap();
     params.not_before = rcgen::date_time_ymd(year - if due { 4 } else { 1 }, 1, 1);

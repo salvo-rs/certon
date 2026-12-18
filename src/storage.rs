@@ -32,8 +32,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 use tracing::warn;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -298,8 +298,7 @@ pub struct KeyInfo {
     pub key: String,
 
     /// Last modification timestamp (UTC).
-    #[serde(with = "time::serde::rfc3339")]
-    pub modified: OffsetDateTime,
+    pub modified: Timestamp,
 
     /// Size of the stored value in bytes.
     pub size: u64,

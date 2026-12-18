@@ -16,10 +16,10 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use tokio::sync::Mutex;
 
 use crate::error::{Error, Result, StorageError};
@@ -646,7 +646,11 @@ impl Storage for FileStorage {
             }
         })?;
 
-        let modified: OffsetDateTime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH).into();
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|t| Timestamp::try_from(t).ok())
+            .unwrap_or(Timestamp::UNIX_EPOCH);
 
         Ok(KeyInfo {
             key: key.to_string(),

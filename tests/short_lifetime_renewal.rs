@@ -99,19 +99,21 @@ impl CertIssuer for Issuer {
     async fn renewal_info(&self, _: &[u8]) -> Result<Option<RenewalInfo>> {
         let (start, end) = match self.ari.load(Ordering::SeqCst) {
             0 => return Ok(None),
-            1 => (time::Duration::hours(3), time::Duration::hours(4)),
-            2 => (time::Duration::minutes(-2), time::Duration::minutes(-1)),
+            1 => (
+                jiff::SignedDuration::from_hours(3),
+                jiff::SignedDuration::from_hours(4),
+            ),
+            2 => (
+                jiff::SignedDuration::from_mins(-2),
+                jiff::SignedDuration::from_mins(-1),
+            ),
             _ => unreachable!(),
         };
-        let now = time::OffsetDateTime::now_utc();
+        let now = jiff::Timestamp::now();
         Ok(Some(RenewalInfo {
             suggested_window: Some(RenewalWindow {
-                start: (now + start)
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap(),
-                end: (now + end)
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap(),
+                start: (now + start).to_string(),
+                end: (now + end).to_string(),
             }),
             retry_after: Some(3600),
             ..Default::default()
@@ -139,9 +141,7 @@ async fn fresh_without_reissuance(hours: u64, ari: u8) {
     manager.manage(&[DOMAIN.into()]).await.unwrap();
     let initial = manager.cache.get_by_name(DOMAIN).await.unwrap();
     if ari == 1 {
-        assert!(
-            initial.ari.as_ref().unwrap().selected_time.unwrap() > time::OffsetDateTime::now_utc()
-        );
+        assert!(initial.ari.as_ref().unwrap().selected_time.unwrap() > jiff::Timestamp::now());
     }
     for _ in 0..3 {
         manager.renew(DOMAIN, false).await.unwrap();
@@ -186,7 +186,7 @@ async fn due_ari_still_renews_a_six_hour_leaf_once_and_keeps_its_fresh_replaceme
     let manager = manager(Arc::new(FileStorage::new(directory.path())), issuer.clone());
     manager.manage(&[DOMAIN.into()]).await.unwrap();
     let initial = manager.cache.get_by_name(DOMAIN).await.unwrap();
-    assert!(initial.ari.as_ref().unwrap().selected_time.unwrap() < time::OffsetDateTime::now_utc());
+    assert!(initial.ari.as_ref().unwrap().selected_time.unwrap() < jiff::Timestamp::now());
     assert!(initial.needs_renewal(1.0 / 3.0));
     issuer.ari.store(1, Ordering::SeqCst);
     manager.renew(DOMAIN, false).await.unwrap();

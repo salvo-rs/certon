@@ -83,7 +83,7 @@ tracing = "0.1"
 rand = "0.10.0"
 
 # Time
-time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 
 # URL parsing
 url = "2"

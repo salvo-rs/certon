@@ -19,10 +19,10 @@
 
 use std::collections::HashMap;
 
-use ::time::{Duration as TimeDuration, OffsetDateTime};
 #[cfg(feature = "aws-lc-rs")]
 use aws_lc_rs as crypto_provider;
 use crypto_provider::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use jiff::{SignedDuration, Timestamp};
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring as crypto_provider;
 use tracing::{debug, warn};
@@ -137,18 +137,18 @@ pub struct OcspResponse {
 
     /// The `thisUpdate` field from the response -- the time at which the
     /// status was known to be correct.
-    pub this_update: OffsetDateTime,
+    pub this_update: Timestamp,
 
     /// The `nextUpdate` field from the response -- the time after which
     /// the client should fetch a new response. `None` if the responder
     /// did not include this field.
-    pub next_update: Option<OffsetDateTime>,
+    pub next_update: Option<Timestamp>,
 
     /// The `producedAt` field from the response envelope.
-    pub produced_at: OffsetDateTime,
+    pub produced_at: Timestamp,
 
     /// If the certificate is revoked, the time at which revocation occurred.
-    pub revoked_at: Option<OffsetDateTime>,
+    pub revoked_at: Option<Timestamp>,
 }
 
 #[derive(Debug)]
@@ -372,10 +372,12 @@ pub(crate) async fn staple_ocsp_with_outcome(
     // lifetime). These certificates expire before OCSP responses would
     // typically need refreshing, so stapling adds overhead with little
     // benefit.
-    let lifetime = cert.not_after - cert.not_before;
-    if lifetime < TimeDuration::days(SHORT_LIVED_CERT_DAYS) && !requires_ocsp_staple(cert)? {
+    let lifetime = cert.lifetime();
+    if lifetime < SignedDuration::from_hours(SHORT_LIVED_CERT_DAYS * 24)
+        && !requires_ocsp_staple(cert)?
+    {
         debug!(
-            lifetime_hours = lifetime.whole_hours(),
+            lifetime_hours = lifetime.as_hours(),
             "certificate lifetime is shorter than {SHORT_LIVED_CERT_DAYS} days; skipping OCSP stapling"
         );
         return Ok(OcspRefreshOutcome::cached(false));
@@ -512,8 +514,8 @@ pub(crate) async fn staple_ocsp_with_outcome(
 /// - If `next_update` is absent: fresh for `DEFAULT_OCSP_LIFETIME_HOURS` (24) hours after
 ///   `this_update`.
 pub fn is_ocsp_fresh(response: &OcspResponse) -> bool {
-    let now = OffsetDateTime::now_utc();
-    let latest = now + TimeDuration::seconds(OCSP_CLOCK_SKEW_SECONDS);
+    let now = Timestamp::now();
+    let latest = now + SignedDuration::from_secs(OCSP_CLOCK_SKEW_SECONDS);
     if response.this_update > latest || response.produced_at > latest {
         return false;
     }
@@ -522,7 +524,8 @@ pub fn is_ocsp_fresh(response: &OcspResponse) -> bool {
         response.this_update < next_update && now < next_update
     } else {
         // No nextUpdate; consider fresh for DEFAULT_OCSP_LIFETIME_HOURS.
-        let expires = response.this_update + TimeDuration::hours(DEFAULT_OCSP_LIFETIME_HOURS);
+        let expires =
+            response.this_update + SignedDuration::from_hours(DEFAULT_OCSP_LIFETIME_HOURS);
         now < expires
     }
 }
@@ -538,23 +541,24 @@ pub fn ocsp_needs_update(response: &OcspResponse) -> bool {
         return true;
     }
 
-    let now = OffsetDateTime::now_utc();
+    let now = Timestamp::now();
 
     if let Some(next_update) = response.next_update {
         // Refresh when within 1 hour of expiration.
-        if next_update - now < TimeDuration::hours(1) {
+        if next_update.duration_since(now) < SignedDuration::from_hours(1) {
             return true;
         }
 
         // Refresh when past the midpoint of the validity window.
-        let total = next_update - response.this_update;
-        let elapsed = now - response.this_update;
+        let total = next_update.duration_since(response.this_update);
+        let elapsed = now.duration_since(response.this_update);
         if elapsed > total / 2 {
             return true;
         }
     } else {
         // No nextUpdate: refresh after half the default lifetime.
-        let half_life = response.this_update + TimeDuration::hours(DEFAULT_OCSP_LIFETIME_HOURS / 2);
+        let half_life =
+            response.this_update + SignedDuration::from_hours(DEFAULT_OCSP_LIFETIME_HOURS / 2);
         if now > half_life {
             return true;
         }
@@ -1216,9 +1220,9 @@ fn parse_ocsp_response_der<'a>(
             response: OcspResponse {
                 status: OcspStatus::ServerFailed,
                 raw: data.to_vec(),
-                this_update: OffsetDateTime::now_utc(),
+                this_update: Timestamp::now(),
                 next_update: None,
-                produced_at: OffsetDateTime::now_utc(),
+                produced_at: Timestamp::now(),
                 revoked_at: None,
             },
             basic: None,
@@ -1438,7 +1442,7 @@ fn parse_tbs_response_data(
 /// }
 fn parse_single_response(
     obj: &x509_parser::der_parser::ber::BerObject<'_>,
-    produced_at: OffsetDateTime,
+    produced_at: Timestamp,
 ) -> Result<(OcspResponse, OcspCertId)> {
     let seq = obj
         .as_sequence()
@@ -1499,7 +1503,7 @@ fn parse_single_response(
 /// }
 fn parse_cert_status(
     obj: &x509_parser::der_parser::ber::BerObject<'_>,
-) -> Result<(OcspStatus, Option<OffsetDateTime>)> {
+) -> Result<(OcspStatus, Option<Timestamp>)> {
     // The CertStatus is context-tagged (IMPLICIT).
     let tag = obj.header.tag();
 
@@ -1873,7 +1877,7 @@ fn get_context_content<'a>(
 /// `YYYYMMDDHHMMSSZ`.
 fn parse_generalized_time_from_obj(
     obj: &x509_parser::der_parser::ber::BerObject<'_>,
-) -> Option<OffsetDateTime> {
+) -> Option<Timestamp> {
     use x509_parser::der_parser::ber::BerObjectContent;
     let BerObjectContent::GeneralizedTime(value) = &obj.content else {
         return None;
@@ -1881,25 +1885,27 @@ fn parse_generalized_time_from_obj(
     if value.tz != x509_parser::asn1_rs::ASN1TimeZone::Z {
         return None;
     }
-    let date = ::time::Date::from_calendar_date(
+    let date = jiff::civil::Date::new(
         value.year.try_into().ok()?,
-        ::time::Month::try_from(value.month).ok()?,
-        value.day,
+        value.month.try_into().ok()?,
+        value.day.try_into().ok()?,
     )
     .ok()?;
-    let time = ::time::Time::from_hms_milli(
-        value.hour,
-        value.minute,
-        value.second,
-        value.millisecond.unwrap_or(0),
+    let time = jiff::civil::Time::new(
+        value.hour.try_into().ok()?,
+        value.minute.try_into().ok()?,
+        value.second.try_into().ok()?,
+        i32::from(value.millisecond.unwrap_or(0)).checked_mul(1_000_000)?,
     )
     .ok()?;
-    Some(::time::PrimitiveDateTime::new(date, time).assume_utc())
+    jiff::tz::Offset::UTC
+        .to_timestamp(date.to_datetime(time))
+        .ok()
 }
 
 /// Parse a GeneralizedTime from raw DER bytes (the content of an
 /// explicitly tagged wrapper that contains a GeneralizedTime).
-fn parse_generalized_time_from_bytes(bytes: &[u8]) -> Option<OffsetDateTime> {
+fn parse_generalized_time_from_bytes(bytes: &[u8]) -> Option<Timestamp> {
     use x509_parser::der_parser::parse_der;
     if let Ok(([], obj)) = parse_der(bytes) {
         return parse_generalized_time_from_obj(&obj);
@@ -1932,9 +1938,7 @@ pub(crate) mod tests {
         let mut params = rcgen::CertificateParams::new(vec!["ocsp.example.com".into()]).unwrap();
         params.not_before = rcgen::date_time_ymd(1970, 1, 1)
             + std::time::Duration::from_secs(
-                (OffsetDateTime::now_utc().unix_timestamp() - 3600)
-                    .try_into()
-                    .unwrap(),
+                (Timestamp::now().as_second() - 3600).try_into().unwrap(),
             );
         params.not_after = params.not_before + std::time::Duration::from_secs(2 * 24 * 60 * 60);
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
@@ -1963,8 +1967,8 @@ pub(crate) mod tests {
                 &cert.cert_chain,
                 &issuer,
                 0,
-                OffsetDateTime::now_utc(),
-                OffsetDateTime::now_utc() + TimeDuration::hours(4),
+                Timestamp::now(),
+                Timestamp::now() + SignedDuration::from_hours(4),
             );
             let directory = tempfile::tempdir().unwrap();
             let storage = crate::FileStorage::new(directory.path());
@@ -2018,8 +2022,8 @@ pub(crate) mod tests {
             &cert.cert_chain,
             &issuer,
             0,
-            OffsetDateTime::now_utc(),
-            OffsetDateTime::now_utc() + TimeDuration::seconds(3),
+            Timestamp::now(),
+            Timestamp::now() + SignedDuration::from_secs(3),
         );
         cert.ocsp_status = Some(OcspStatus::Good);
         cert.ocsp_response = Some(raw.clone());
@@ -2071,8 +2075,8 @@ pub(crate) mod tests {
         chain: &[rustls::pki_types::CertificateDer<'static>],
         key: &rcgen::KeyPair,
         status: u8,
-        this_update: OffsetDateTime,
-        next_update: OffsetDateTime,
+        this_update: Timestamp,
+        next_update: Timestamp,
     ) -> Vec<u8> {
         signed_response_with_next_update(chain, key, status, this_update, Some(next_update))
     }
@@ -2081,21 +2085,22 @@ pub(crate) mod tests {
         chain: &[rustls::pki_types::CertificateDer<'static>],
         key: &rcgen::KeyPair,
         status: u8,
-        this_update: OffsetDateTime,
-        next_update: Option<OffsetDateTime>,
+        this_update: Timestamp,
+        next_update: Option<Timestamp>,
     ) -> Vec<u8> {
         use rcgen::SigningKey;
         let (_, leaf) = X509Certificate::from_der(chain[0].as_ref()).unwrap();
         let (_, issuer) = X509Certificate::from_der(chain[1].as_ref()).unwrap();
-        let time = |value: OffsetDateTime| {
+        let time = |value: Timestamp| {
+            let dt = jiff::tz::Offset::UTC.to_datetime(value);
             let formatted = format!(
                 "{:04}{:02}{:02}{:02}{:02}{:02}Z",
-                value.year(),
-                u8::from(value.month()),
-                value.day(),
-                value.hour(),
-                value.minute(),
-                value.second(),
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second(),
             );
             der_wrap(0x18, formatted.as_bytes())
         };
@@ -2121,7 +2126,7 @@ pub(crate) mod tests {
             0x30,
             &[
                 der_wrap(0xa1, issuer.subject().as_raw()),
-                time(OffsetDateTime::now_utc()),
+                time(Timestamp::now()),
                 der_wrap(0x30, &single),
             ]
             .concat(),
@@ -2161,24 +2166,24 @@ pub(crate) mod tests {
         let (chain, key, _) = signed_chain();
         let (_, leaf) = X509Certificate::from_der(chain[0].as_ref()).unwrap();
         let (_, issuer) = X509Certificate::from_der(chain[1].as_ref()).unwrap();
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         for (start, end, accepted) in [
             (
-                now - TimeDuration::hours(1),
-                now + TimeDuration::hours(1),
+                now - SignedDuration::from_hours(1),
+                now + SignedDuration::from_hours(1),
                 true,
             ),
             (
-                now - TimeDuration::hours(2),
-                now - TimeDuration::hours(1),
+                now - SignedDuration::from_hours(2),
+                now - SignedDuration::from_hours(1),
                 false,
             ),
             (
-                now + TimeDuration::hours(1),
-                now + TimeDuration::hours(2),
+                now + SignedDuration::from_hours(1),
+                now + SignedDuration::from_hours(2),
                 false,
             ),
-            (now, now - TimeDuration::seconds(1), false),
+            (now, now - SignedDuration::from_secs(1), false),
         ] {
             let raw = signed_response(&chain, &key, 0, start, end);
             let result = parse_and_validate_ocsp_response_raw(&raw, &leaf, &issuer);
@@ -2195,8 +2200,8 @@ pub(crate) mod tests {
             &forged,
             &attacker_key,
             0,
-            OffsetDateTime::now_utc() - TimeDuration::hours(1),
-            OffsetDateTime::now_utc() + TimeDuration::hours(1),
+            Timestamp::now() - SignedDuration::from_hours(1),
+            Timestamp::now() + SignedDuration::from_hours(1),
         );
         let (_, leaf) = X509Certificate::from_der(forged[0].as_ref()).unwrap();
         let (_, attacker) = X509Certificate::from_der(forged[1].as_ref()).unwrap();
@@ -2228,8 +2233,8 @@ pub(crate) mod tests {
                 &chain,
                 &key,
                 wire_status,
-                OffsetDateTime::now_utc() - TimeDuration::hours(1),
-                OffsetDateTime::now_utc() + TimeDuration::hours(1),
+                Timestamp::now() - SignedDuration::from_hours(1),
+                Timestamp::now() + SignedDuration::from_hours(1),
             );
             storage.store(&cache_key, &raw).await.unwrap();
             assert_eq!(
@@ -2307,8 +2312,8 @@ pub(crate) mod tests {
             &chain,
             &key,
             0,
-            OffsetDateTime::now_utc() - TimeDuration::hours(2),
-            OffsetDateTime::now_utc() - TimeDuration::hours(1),
+            Timestamp::now() - SignedDuration::from_hours(2),
+            Timestamp::now() - SignedDuration::from_hours(1),
         );
         let url = response_server(raw, false).await;
         let overrides = HashMap::from([("ocsp.example.com".to_string(), url)]);
@@ -2347,9 +2352,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(1),
-            next_update: Some(OffsetDateTime::now_utc() + TimeDuration::hours(23)),
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(1),
+            this_update: Timestamp::now() - SignedDuration::from_hours(1),
+            next_update: Some(Timestamp::now() + SignedDuration::from_hours(23)),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(1),
             revoked_at: None,
         };
         assert!(is_ocsp_fresh(&response));
@@ -2360,9 +2365,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(48),
-            next_update: Some(OffsetDateTime::now_utc() - TimeDuration::hours(1)),
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(48),
+            this_update: Timestamp::now() - SignedDuration::from_hours(48),
+            next_update: Some(Timestamp::now() - SignedDuration::from_hours(1)),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(48),
             revoked_at: None,
         };
         assert!(!is_ocsp_fresh(&response));
@@ -2373,9 +2378,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(1),
+            this_update: Timestamp::now() - SignedDuration::from_hours(1),
             next_update: None,
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(1),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(1),
             revoked_at: None,
         };
         assert!(is_ocsp_fresh(&response));
@@ -2386,9 +2391,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(25),
+            this_update: Timestamp::now() - SignedDuration::from_hours(25),
             next_update: None,
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(25),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(25),
             revoked_at: None,
         };
         assert!(!is_ocsp_fresh(&response));
@@ -2399,9 +2404,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(48),
-            next_update: Some(OffsetDateTime::now_utc() - TimeDuration::hours(1)),
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(48),
+            this_update: Timestamp::now() - SignedDuration::from_hours(48),
+            next_update: Some(Timestamp::now() - SignedDuration::from_hours(1)),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(48),
             revoked_at: None,
         };
         assert!(ocsp_needs_update(&response));
@@ -2412,9 +2417,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(23),
-            next_update: Some(OffsetDateTime::now_utc() + TimeDuration::minutes(30)),
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(23),
+            this_update: Timestamp::now() - SignedDuration::from_hours(23),
+            next_update: Some(Timestamp::now() + SignedDuration::from_mins(30)),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(23),
             revoked_at: None,
         };
         assert!(ocsp_needs_update(&response));
@@ -2425,9 +2430,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(18),
-            next_update: Some(OffsetDateTime::now_utc() + TimeDuration::hours(6)),
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(18),
+            this_update: Timestamp::now() - SignedDuration::from_hours(18),
+            next_update: Some(Timestamp::now() + SignedDuration::from_hours(6)),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(18),
             revoked_at: None,
         };
         // Total window: 24h, elapsed: 18h -> past midpoint (12h).
@@ -2439,9 +2444,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(2),
-            next_update: Some(OffsetDateTime::now_utc() + TimeDuration::hours(22)),
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(2),
+            this_update: Timestamp::now() - SignedDuration::from_hours(2),
+            next_update: Some(Timestamp::now() + SignedDuration::from_hours(22)),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(2),
             revoked_at: None,
         };
         // Total window: 24h, elapsed: 2h -> before midpoint (12h).
@@ -2453,9 +2458,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(2),
+            this_update: Timestamp::now() - SignedDuration::from_hours(2),
             next_update: None,
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(2),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(2),
             revoked_at: None,
         };
         // Half of default 24h lifetime = 12h. Elapsed = 2h -> no update needed.
@@ -2467,9 +2472,9 @@ pub(crate) mod tests {
         let response = OcspResponse {
             status: OcspStatus::Good,
             raw: vec![],
-            this_update: OffsetDateTime::now_utc() - TimeDuration::hours(13),
+            this_update: Timestamp::now() - SignedDuration::from_hours(13),
             next_update: None,
-            produced_at: OffsetDateTime::now_utc() - TimeDuration::hours(13),
+            produced_at: Timestamp::now() - SignedDuration::from_hours(13),
             revoked_at: None,
         };
         // Half of default 24h lifetime = 12h. Elapsed = 13h -> update needed.

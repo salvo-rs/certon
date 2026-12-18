@@ -2,57 +2,57 @@ use super::*;
 
 #[test]
 fn unchanged_refresh_delays_are_bounded_and_enter_the_urgent_window_on_time() {
-    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let now = Timestamp::from_second(1_800_000_000).unwrap();
     let validity = |remaining| {
         Some(OcspValidity {
-            expires_at: now + time::Duration::seconds(remaining),
-            refresh_at: now - time::Duration::hours(1),
+            expires_at: now + SignedDuration::from_secs(remaining),
+            refresh_at: now - SignedDuration::from_hours(1),
         })
     };
     for (streak, expected) in [(1, 60), (2, 120), (3, 240), (4, 300), (255, 300)] {
         assert_eq!(
             ocsp_retry_delay(now, validity(47 * 3600), streak, 0, 100),
-            time::Duration::seconds(expected)
+            SignedDuration::from_secs(expected)
         );
         assert_eq!(
             ocsp_retry_delay(now, validity(47 * 3600), streak, 0, 80),
-            time::Duration::seconds(expected * 80 / 100)
+            SignedDuration::from_secs(expected * 80 / 100)
         );
     }
     // Freshness remaining alone must not authorize the longer retry.
     assert_eq!(
         ocsp_retry_delay(now, validity(47 * 3600), 0, 0, 100),
-        time::Duration::seconds(30)
+        SignedDuration::from_secs(30)
     );
     assert_eq!(
         ocsp_retry_delay(now, None, 4, 0, 100),
-        time::Duration::seconds(30)
+        SignedDuration::from_secs(30)
     );
     assert_eq!(
         ocsp_retry_delay(now, validity(3601), 4, 0, 100),
-        time::Duration::seconds(1)
+        SignedDuration::from_secs(1)
     );
     assert_eq!(
         ocsp_retry_delay(now, validity(3600), 4, 0, 100),
-        time::Duration::seconds(30)
+        SignedDuration::from_secs(30)
     );
     assert_eq!(
         ocsp_retry_delay(now, validity(10), 4, 0, 100),
-        time::Duration::seconds(5)
+        SignedDuration::from_secs(5)
     );
     assert_eq!(
         ocsp_retry_delay(now, validity(1), 4, 0, 100),
-        time::Duration::seconds(1)
+        SignedDuration::from_secs(1)
     );
     assert_eq!(
         ocsp_retry_delay(now, validity(-1), 4, 0, 100),
-        time::Duration::seconds(1)
+        SignedDuration::from_secs(1)
     );
 }
 
 #[test]
 fn ocsp_failure_delays_back_off_exponentially_up_to_one_hour() {
-    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let now = Timestamp::from_second(1_800_000_000).unwrap();
     for (failures, expected) in [
         (0, 30),
         (1, 30),
@@ -65,7 +65,7 @@ fn ocsp_failure_delays_back_off_exponentially_up_to_one_hour() {
     ] {
         assert_eq!(
             ocsp_retry_delay(now, None, 0, failures, 100),
-            time::Duration::seconds(expected)
+            SignedDuration::from_secs(expected)
         );
     }
 }
@@ -73,15 +73,15 @@ fn ocsp_failure_delays_back_off_exponentially_up_to_one_hour() {
 #[tokio::test]
 async fn renewal_snapshot_orders_expired_and_earliest_due_first() {
     let cache = CertCache::new(CacheOptions::default());
-    let now = OffsetDateTime::now_utc();
+    let now = Timestamp::now();
 
-    let make_cert = |domain: &str, not_after: OffsetDateTime| Certificate {
+    let make_cert = |domain: &str, not_after: Timestamp| Certificate {
         names: vec![domain.into()],
         cert_chain: vec![vec![domain.as_bytes()[0]].into()],
         private_key_der: None,
         private_key_kind: crate::certificates::PrivateKeyKind::Pkcs8,
         tags: vec![],
-        not_before: now - time::Duration::days(60),
+        not_before: now - SignedDuration::from_hours(60 * 24),
         not_after,
         hash: format!("hash-{domain}"),
         ocsp_response: None,
@@ -91,9 +91,9 @@ async fn renewal_snapshot_orders_expired_and_earliest_due_first() {
         managed: true,
     };
 
-    let cert_29d = make_cert("29d.example.com", now + time::Duration::days(29));
-    let cert_5d = make_cert("5d.example.com", now + time::Duration::days(5));
-    let cert_expired = make_cert("expired.example.com", now - time::Duration::hours(2));
+    let cert_29d = make_cert("29d.example.com", now + SignedDuration::from_hours(29 * 24));
+    let cert_5d = make_cert("5d.example.com", now + SignedDuration::from_hours(5 * 24));
+    let cert_expired = make_cert("expired.example.com", now - SignedDuration::from_hours(2));
 
     cache.add(cert_29d).await;
     cache.add(cert_5d).await;

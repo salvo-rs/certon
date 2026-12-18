@@ -20,7 +20,7 @@
 use std::net::IpAddr;
 use std::path::Path;
 
-use ::time::{Duration as TimeDuration, OffsetDateTime};
+use jiff::{SignedDuration, Timestamp};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use x509_parser::prelude::*;
 use zeroize::Zeroize;
@@ -125,10 +125,10 @@ pub struct Certificate {
     pub ocsp_status: Option<OcspStatus>,
 
     /// The `notAfter` timestamp of the leaf certificate.
-    pub not_after: OffsetDateTime,
+    pub not_after: Timestamp,
 
     /// The `notBefore` timestamp of the leaf certificate.
-    pub not_before: OffsetDateTime,
+    pub not_before: Timestamp,
 
     /// ACME Renewal Information (ARI), if available from the issuer.
     ///
@@ -179,13 +179,13 @@ impl Certificate {
     /// Returns `true` if the certificate has expired (its `notAfter` time,
     /// adjusted for ASN.1 second-resolution, is in the past).
     pub fn expired(&self) -> bool {
-        OffsetDateTime::now_utc() > expires_at(self.not_after)
+        Timestamp::now() > expires_at(self.not_after)
     }
 
     /// Returns the total lifetime of the certificate (from `notBefore` to
     /// `notAfter`).
-    pub fn lifetime(&self) -> TimeDuration {
-        self.not_after - self.not_before
+    pub fn lifetime(&self) -> SignedDuration {
+        self.not_after.duration_since(self.not_before)
     }
 
     /// Returns `true` if the certificate needs to be renewed.
@@ -213,21 +213,11 @@ impl Certificate {
         renewal_window_ratio: f64,
         use_ari: bool,
     ) -> bool {
-        self.needs_renewal_at_with_ari(
-            ari,
-            renewal_window_ratio,
-            use_ari,
-            OffsetDateTime::now_utc(),
-        )
+        self.needs_renewal_at_with_ari(ari, renewal_window_ratio, use_ari, Timestamp::now())
     }
 
     #[cfg(test)]
-    fn needs_renewal_at(
-        &self,
-        renewal_window_ratio: f64,
-        use_ari: bool,
-        now: OffsetDateTime,
-    ) -> bool {
+    fn needs_renewal_at(&self, renewal_window_ratio: f64, use_ari: bool, now: Timestamp) -> bool {
         self.needs_renewal_at_with_ari(self.ari.as_ref(), renewal_window_ratio, use_ari, now)
     }
 
@@ -236,10 +226,10 @@ impl Certificate {
         ari: Option<&crate::RenewalInfo>,
         renewal_window_ratio: f64,
         use_ari: bool,
-        now: OffsetDateTime,
+        now: Timestamp,
     ) -> bool {
         let lifetime = self.lifetime();
-        if lifetime <= TimeDuration::ZERO
+        if lifetime <= SignedDuration::ZERO
             || self.not_before > now
             || now > expires_at(self.not_after)
         {
@@ -248,11 +238,12 @@ impl Certificate {
 
         // Keep the existing safety override, but never start it before the
         // default renewal window merely because the entire lifetime is short.
-        let default_window = TimeDuration::seconds(
-            (lifetime.whole_seconds() as f64 * DEFAULT_RENEWAL_WINDOW_RATIO) as i64,
+        let default_window = SignedDuration::from_secs(
+            (lifetime.as_secs() as f64 * DEFAULT_RENEWAL_WINDOW_RATIO) as i64,
         );
-        let emergency_window = TimeDuration::hours(EMERGENCY_RENEWAL_HOURS).min(default_window);
-        let remaining = expires_at(self.not_after) - now;
+        let emergency_window =
+            SignedDuration::from_hours(EMERGENCY_RENEWAL_HOURS).min(default_window);
+        let remaining = expires_at(self.not_after).duration_since(now);
         if remaining < emergency_window {
             return true;
         }
@@ -315,8 +306,8 @@ impl Certificate {
         let names = extract_names(&leaf)?;
 
         // Extract validity period.
-        let not_before = asn1_time_to_offset_datetime(leaf.validity().not_before)?;
-        let not_after = asn1_time_to_offset_datetime(leaf.validity().not_after)?;
+        let not_before = asn1_time_to_timestamp(leaf.validity().not_before)?;
+        let not_after = asn1_time_to_timestamp(leaf.validity().not_after)?;
 
         // Compute hash of the entire chain.
         let hash = hash_certificate_chain(&cert_ders);
@@ -404,8 +395,8 @@ impl Certificate {
         })?;
 
         let names = extract_names(&leaf)?;
-        let not_before = asn1_time_to_offset_datetime(leaf.validity().not_before)?;
-        let not_after = asn1_time_to_offset_datetime(leaf.validity().not_after)?;
+        let not_before = asn1_time_to_timestamp(leaf.validity().not_before)?;
+        let not_after = asn1_time_to_timestamp(leaf.validity().not_after)?;
         let hash = hash_certificate_chain(&cert_chain);
 
         let (pk_der, pk_kind) = match private_key {
@@ -478,7 +469,7 @@ pub async fn reload_managed_certificate(
         ))
         .into());
     }
-    if cert.not_before > OffsetDateTime::now_utc() {
+    if cert.not_before > Timestamp::now() {
         return Err(crate::error::CertError::NotYetValid(domain.to_owned()).into());
     }
     if cert.expired() {
@@ -562,26 +553,26 @@ pub async fn managed_cert_in_storage_needs_renewal(
 /// If `renewal_window_ratio` is non-positive, non-finite, or greater than one, the
 /// [`DEFAULT_RENEWAL_WINDOW_RATIO`] is used.
 pub fn currently_in_renewal_window(
-    not_before: OffsetDateTime,
-    not_after: OffsetDateTime,
+    not_before: Timestamp,
+    not_after: Timestamp,
     renewal_window_ratio: f64,
 ) -> bool {
     currently_in_renewal_window_at(
         not_before,
         not_after,
         renewal_window_ratio,
-        OffsetDateTime::now_utc(),
+        Timestamp::now(),
     )
 }
 
 fn currently_in_renewal_window_at(
-    not_before: OffsetDateTime,
-    not_after: OffsetDateTime,
+    not_before: Timestamp,
+    not_after: Timestamp,
     renewal_window_ratio: f64,
-    now: OffsetDateTime,
+    now: Timestamp,
 ) -> bool {
-    let lifetime = not_after - not_before;
-    if lifetime.whole_seconds() <= 0 {
+    let lifetime = not_after.duration_since(not_before);
+    if lifetime.as_secs() <= 0 {
         return false;
     }
 
@@ -594,8 +585,8 @@ fn currently_in_renewal_window_at(
         renewal_window_ratio
     };
 
-    let renewal_window_secs = (lifetime.whole_seconds() as f64 * ratio) as i64;
-    let renewal_window = TimeDuration::seconds(renewal_window_secs);
+    let renewal_window_secs = (lifetime.as_secs() as f64 * ratio) as i64;
+    let renewal_window = SignedDuration::from_secs(renewal_window_secs);
     let renewal_start = not_after - renewal_window;
 
     now > renewal_start
@@ -611,11 +602,15 @@ fn currently_in_renewal_window_at(
 /// The extra fraction of a second of validity beyond
 /// `not_after` is included by truncating to the second and adding one
 /// second.
-fn expires_at(not_after: OffsetDateTime) -> OffsetDateTime {
+fn expires_at(not_after: Timestamp) -> Timestamp {
     // Truncate sub-second precision, then add 1 second (saturating at the
-    // maximum representable timestamp, e.g. 9999-12-31T23:59:59Z).
-    let truncated = not_after.replace_nanosecond(0).unwrap_or(not_after);
-    truncated.saturating_add(TimeDuration::seconds(1))
+    // maximum representable timestamp, Timestamp::MAX).
+    let truncated =
+        Timestamp::from_second(not_after.as_nanosecond().div_euclid(1_000_000_000) as i64)
+            .unwrap_or(not_after);
+    truncated
+        .checked_add(SignedDuration::from_secs(1))
+        .unwrap_or(Timestamp::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -942,12 +937,23 @@ fn parse_ip_from_bytes(bytes: &[u8]) -> Option<IpAddr> {
     }
 }
 
-/// Convert an `x509_parser::time::ASN1Time` into a `time::OffsetDateTime`.
-fn asn1_time_to_offset_datetime(t: x509_parser::time::ASN1Time) -> Result<OffsetDateTime> {
+/// Maximum RFC 5280 GeneralizedTime (`99991231235959Z`, used by Section 4.1.2.5
+/// for certificates without a well-defined expiration date). `jiff::Timestamp::MAX`
+/// stops ~26 hours earlier (`9999-12-30T22:00:00.999999999Z`) to leave room for
+/// maximum positive UTC offsets, so clamp the final hours of year 9999.
+pub(crate) const MAX_X509_EPOCH_SECS: i64 = 253_402_300_799;
+
+/// Convert an `x509_parser::time::ASN1Time` into a `jiff::Timestamp`.
+pub(crate) fn asn1_time_to_timestamp(t: x509_parser::time::ASN1Time) -> Result<Timestamp> {
     let epoch_secs = t.timestamp();
-    OffsetDateTime::from_unix_timestamp(epoch_secs).map_err(|_| {
+    let clamped = if epoch_secs <= MAX_X509_EPOCH_SECS {
+        epoch_secs.min(Timestamp::MAX.as_second())
+    } else {
+        epoch_secs
+    };
+    Timestamp::from_second(clamped).map_err(|_| {
         CryptoError::InvalidCertificate(format!(
-            "failed to convert ASN.1 time (epoch {epoch_secs}) to OffsetDateTime"
+            "failed to convert ASN.1 time (epoch {epoch_secs}) to Timestamp"
         ))
         .into()
     })
@@ -1174,8 +1180,8 @@ mod tests {
 
     #[test]
     fn renewal_window_expired_cert() {
-        let not_before = OffsetDateTime::now_utc() - TimeDuration::days(100);
-        let not_after = OffsetDateTime::now_utc() - TimeDuration::days(1);
+        let not_before = Timestamp::now() - SignedDuration::from_hours(100 * 24);
+        let not_after = Timestamp::now() - SignedDuration::from_hours(24);
         assert!(currently_in_renewal_window(
             not_before,
             not_after,
@@ -1185,8 +1191,8 @@ mod tests {
 
     #[test]
     fn renewal_window_fresh_cert() {
-        let not_before = OffsetDateTime::now_utc() - TimeDuration::days(1);
-        let not_after = OffsetDateTime::now_utc() + TimeDuration::days(89);
+        let not_before = Timestamp::now() - SignedDuration::from_hours(24);
+        let not_after = Timestamp::now() + SignedDuration::from_hours(89 * 24);
         assert!(!currently_in_renewal_window(
             not_before,
             not_after,
@@ -1197,8 +1203,8 @@ mod tests {
     #[test]
     fn renewal_window_due_cert() {
         // 90-day cert with 20 days remaining -> in the 1/3 window (30 days).
-        let not_before = OffsetDateTime::now_utc() - TimeDuration::days(70);
-        let not_after = OffsetDateTime::now_utc() + TimeDuration::days(20);
+        let not_before = Timestamp::now() - SignedDuration::from_hours(70 * 24);
+        let not_after = Timestamp::now() + SignedDuration::from_hours(20 * 24);
         assert!(currently_in_renewal_window(
             not_before,
             not_after,
@@ -1208,8 +1214,8 @@ mod tests {
 
     #[test]
     fn renewal_window_zero_ratio_uses_default() {
-        let not_before = OffsetDateTime::now_utc() - TimeDuration::days(70);
-        let not_after = OffsetDateTime::now_utc() + TimeDuration::days(20);
+        let not_before = Timestamp::now() - SignedDuration::from_hours(70 * 24);
+        let not_after = Timestamp::now() + SignedDuration::from_hours(20 * 24);
         assert!(currently_in_renewal_window(not_before, not_after, 0.0));
     }
 
@@ -1260,17 +1266,23 @@ mod tests {
 
     #[test]
     fn expires_at_adds_one_second() {
-        let t = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+        let t = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
         let exp = expires_at(t);
-        assert_eq!(exp - t, TimeDuration::seconds(1));
+        assert_eq!(exp.duration_since(t), SignedDuration::from_secs(1));
     }
 
     #[test]
     fn expires_at_saturates_at_max_date_limit() {
-        // 9999-12-31T23:59:59Z — maximum valid X.509 GeneralizedTime second.
-        let max_second = OffsetDateTime::from_unix_timestamp(253_402_300_799).unwrap();
+        // RFC 5280 99991231235959Z (253_402_300_799) clamps to Timestamp::MAX's whole second.
+        let rfc5280_no_expiry = asn1_time_to_timestamp(
+            x509_parser::time::ASN1Time::from_timestamp(253_402_300_799).unwrap(),
+        )
+        .unwrap();
+        let max_second = Timestamp::from_second(Timestamp::MAX.as_second()).unwrap();
+        assert_eq!(rfc5280_no_expiry, max_second);
         let exp = expires_at(max_second);
         assert!(exp >= max_second);
+        assert_eq!(expires_at(Timestamp::MAX), Timestamp::MAX);
     }
 
     #[test]
@@ -1439,8 +1451,8 @@ mod tests {
                     &cert.cert_chain,
                     &issuer,
                     1,
-                    OffsetDateTime::now_utc(),
-                    OffsetDateTime::now_utc() + TimeDuration::hours(1),
+                    Timestamp::now(),
+                    Timestamp::now() + SignedDuration::from_hours(1),
                 );
                 storage
                     .store(
