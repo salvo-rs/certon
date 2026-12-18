@@ -734,17 +734,17 @@ async fn recovered_account_signs_all_following_requests_and_client_is_reused() {
         .unwrap();
         if request.path == "/new-order" {
             assert_eq!(request.payload["profile"], "shortlived");
-            let before = time::OffsetDateTime::parse(
-                request.payload["notBefore"].as_str().unwrap(),
-                &time::format_description::well_known::Rfc3339,
-            )
-            .unwrap();
-            let after = time::OffsetDateTime::parse(
-                request.payload["notAfter"].as_str().unwrap(),
-                &time::format_description::well_known::Rfc3339,
-            )
-            .unwrap();
-            assert_eq!((after - before).whole_seconds(), 3590);
+            let before = request.payload["notBefore"]
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .unwrap();
+            let after = request.payload["notAfter"]
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .unwrap();
+            assert_eq!(after.duration_since(before).as_secs(), 3590);
         }
     }
 }
@@ -1788,8 +1788,8 @@ async fn rate_limited_429_and_problem_type_parse_retry_after() {
     }
 
     // Case 2: HTTP 429 with HTTP-date Retry-After header.
-    let future = (time::OffsetDateTime::now_utc() + time::Duration::seconds(30))
-        .format(&time::format_description::well_known::Rfc2822)
+    let future = jiff::fmt::rfc2822::DateTimePrinter::new()
+        .timestamp_to_string(&(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30)))
         .unwrap();
     server
         .order_extra_headers

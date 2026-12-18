@@ -37,8 +37,8 @@ async fn signed_refresh_updates_all_live_siblings_and_their_events_and_deadlines
             &a.cert_chain,
             &issuer,
             1,
-            OffsetDateTime::now_utc() - TimeDuration::seconds(1),
-            OffsetDateTime::now_utc() + TimeDuration::hours(1),
+            Timestamp::now() - SignedDuration::from_secs(1),
+            Timestamp::now() + SignedDuration::from_hours(1),
         );
         let published = cache
             .update_ocsp_if_present(&a.hash, None, Some(revoked))
@@ -54,10 +54,10 @@ async fn signed_refresh_updates_all_live_siblings_and_their_events_and_deadlines
             assert!(cert.ocsp_response.is_none());
             let state = cache.state.read().unwrap();
             let entry = &state.certificates[hash];
-            assert!(entry.serving_key(OffsetDateTime::now_utc()).is_none());
+            assert!(entry.serving_key(Timestamp::now()).is_none());
             let deadline = entry.ocsp_deadline().unwrap();
-            assert!(deadline > OffsetDateTime::now_utc());
-            assert!(deadline <= OffsetDateTime::now_utc() + TimeDuration::seconds(30));
+            assert!(deadline > Timestamp::now());
+            assert!(deadline <= Timestamp::now() + SignedDuration::from_secs(30));
             assert!(state.ocsp_deadlines[&deadline].contains(hash));
         }
         assert_eq!(
@@ -167,8 +167,8 @@ async fn rejected_new_chain_still_propagates_its_signed_status_to_existing_sibli
         &b.cert_chain,
         &issuer,
         1,
-        OffsetDateTime::now_utc() - TimeDuration::seconds(1),
-        OffsetDateTime::now_utc() + TimeDuration::hours(1),
+        Timestamp::now() - SignedDuration::from_secs(1),
+        Timestamp::now() + SignedDuration::from_hours(1),
     ));
     let result = cache.add_managed(b.clone(), &a.names[0]).await;
     assert!(matches!(
@@ -203,8 +203,8 @@ async fn publication_reports_live_sibling_updates_without_updating_a_removed_cha
         &a.cert_chain,
         &issuer,
         1,
-        OffsetDateTime::now_utc() - TimeDuration::seconds(1),
-        OffsetDateTime::now_utc() + TimeDuration::hours(1),
+        Timestamp::now() - SignedDuration::from_secs(1),
+        Timestamp::now() + SignedDuration::from_hours(1),
     ));
     cache
         .replace_managed(&b.hash, incoming, &a.names[0])
@@ -294,8 +294,8 @@ async fn authenticated_update_survives_removal_of_its_original_chain_during_aia(
             &b.cert_chain,
             &issuer_key,
             1,
-            OffsetDateTime::now_utc() - TimeDuration::seconds(1),
-            OffsetDateTime::now_utc() + TimeDuration::hours(1),
+            Timestamp::now() - SignedDuration::from_secs(1),
+            Timestamp::now() + SignedDuration::from_hours(1),
         );
         let update = tokio::spawn({
             let cache = cache.clone();
@@ -324,8 +324,8 @@ async fn authenticated_update_survives_removal_of_its_original_chain_during_aia(
         let state = cache.state.read().unwrap();
         let deadline = state.certificates[&b.hash].ocsp_deadline().unwrap();
         assert!(
-            deadline > OffsetDateTime::now_utc()
-                && deadline <= OffsetDateTime::now_utc() + TimeDuration::seconds(30)
+            deadline > Timestamp::now()
+                && deadline <= Timestamp::now() + SignedDuration::from_secs(30)
         );
         assert!(state.ocsp_deadlines[&deadline].contains(&b.hash));
         drop(state);

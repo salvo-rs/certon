@@ -1,5 +1,14 @@
 # Upgrading certon
 
+## Timestamps and durations use `jiff`
+
+Public certificate, OCSP, ARI, and storage metadata timestamps (`Certificate::not_before`,
+`Certificate::not_after`, `OcspResponse::{this_update, next_update, produced_at, revoked_at}`,
+`RenewalInfo::selected_time`, `KeyInfo::modified`, and `currently_in_renewal_window`) now use
+`jiff::Timestamp` instead of `time::OffsetDateTime`. `Certificate::lifetime` returns
+`jiff::SignedDuration` instead of `time::Duration`. Persisted storage snapshots and RFC 3339
+sidecar JSON formats are unchanged.
+
 ## From 0.5 to 0.6
 
 Use `certon = "0.6"` in `Cargo.toml` and Rust 1.95 or newer. Upgrade

@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use certon::maintain::{CleanStorageOptions, clean_storage};
 use certon::{CertificateResource, FileStorage, KeyInfo, Result, Storage};
-use time::{Duration as TimeDuration, OffsetDateTime};
+use jiff::{SignedDuration, Timestamp};
 
 /// Real storage operations, with controllable backend modification timestamps
 /// and one cancellable deletion. The wrapper does not reinterpret GC options.
 struct TestStorage {
     files: FileStorage,
-    modified: HashMap<String, OffsetDateTime>,
+    modified: HashMap<String, Timestamp>,
     gated_key: Option<String>,
     block_delete: AtomicBool,
     delete_entered: tokio::sync::Notify,
@@ -67,10 +67,13 @@ impl Storage for TestStorage {
     }
 }
 
-fn resource(name: &str, expiry: OffsetDateTime) -> CertificateResource {
+fn resource(name: &str, expiry: Timestamp) -> CertificateResource {
     let mut params = rcgen::CertificateParams::new(vec![name.into()]).unwrap();
-    params.not_before = std::time::SystemTime::from(expiry - TimeDuration::days(90)).into();
-    params.not_after = std::time::SystemTime::from(expiry).into();
+    params.not_before =
+        std::time::SystemTime::try_from(expiry - SignedDuration::from_hours(90 * 24))
+            .unwrap()
+            .into();
+    params.not_after = std::time::SystemTime::try_from(expiry).unwrap().into();
     let key = rcgen::KeyPair::generate().unwrap();
     let certificate = params.self_signed(&key).unwrap();
     CertificateResource {
@@ -129,7 +132,7 @@ async fn versioned_ca_namespaces_keep_expired_certificate_cleanup_working() {
         "d".repeat(57)
     );
     for name in ["expired.example", long.as_str()] {
-        let mut expired = resource(name, OffsetDateTime::now_utc() - TimeDuration::days(7));
+        let mut expired = resource(name, Timestamp::now() - SignedDuration::from_hours(7 * 24));
         expired.issuer_key = issuer.clone();
         certon::storage::store_certificate(&storage, &issuer, &expired)
             .await
@@ -137,7 +140,7 @@ async fn versioned_ca_namespaces_keep_expired_certificate_cleanup_working() {
     }
     let mut fresh = resource(
         "fresh.example",
-        OffsetDateTime::now_utc() + TimeDuration::days(7),
+        Timestamp::now() + SignedDuration::from_hours(7 * 24),
     );
     fresh.issuer_key = issuer.clone();
     certon::storage::store_certificate(&storage, &issuer, &fresh)
@@ -170,15 +173,15 @@ async fn maximum_retention_preserves_snapshots_legacy_credentials_and_staples() 
     let mut storage = TestStorage::new(directory.path());
     storage.modified.insert(
         "ocsp/old".into(),
-        OffsetDateTime::now_utc() - TimeDuration::days(30),
+        Timestamp::now() - SignedDuration::from_hours(30 * 24),
     );
     let snapshot = resource(
         "snapshot.example",
-        OffsetDateTime::now_utc() - TimeDuration::days(7),
+        Timestamp::now() - SignedDuration::from_hours(7 * 24),
     );
     let legacy = resource(
         "legacy.example",
-        OffsetDateTime::now_utc() - TimeDuration::days(7),
+        Timestamp::now() - SignedDuration::from_hours(7 * 24),
     );
     store_resource(&storage, &snapshot, false).await;
     store_resource(&storage, &legacy, true).await;
@@ -209,11 +212,11 @@ async fn chrono_representable_certificate_grace_beyond_datetime_range_is_retaine
     let storage = Arc::new(TestStorage::new(directory.path()));
     let cert = resource(
         "overflow.example",
-        OffsetDateTime::now_utc() - TimeDuration::days(7),
+        Timestamp::now() - SignedDuration::from_hours(7 * 24),
     );
     store_resource(storage.as_ref(), &cert, false).await;
     let grace = Duration::from_secs(10_000_000_000_000);
-    assert!(TimeDuration::try_from(grace).is_ok());
+    assert!(SignedDuration::try_from(grace).is_ok());
     let task = tokio::spawn({
         let storage = storage.clone();
         async move {
@@ -243,11 +246,7 @@ async fn ocsp_modification_timestamp_overflow_is_retained() {
     // filesystem clock. This is a valid public KeyInfo timestamp.
     storage.modified.insert(
         "ocsp/future".into(),
-        time::Date::MAX
-            .with_hms_nano(23, 59, 59, 999_999_999)
-            .unwrap()
-            .assume_utc()
-            - TimeDuration::days(1),
+        Timestamp::MAX - SignedDuration::from_hours(24),
     );
     storage.store("ocsp/future", b"keep").await.unwrap();
     let result = clean_storage(
@@ -278,15 +277,17 @@ async fn default_finite_and_zero_retention_still_collect_only_eligible_resources
     ] {
         let directory = tempfile::tempdir().unwrap();
         let mut storage = TestStorage::new(directory.path());
-        let now = OffsetDateTime::now_utc();
-        let grace = TimeDuration::try_from(options.expired_cert_grace_period).unwrap();
-        let age = TimeDuration::try_from(options.ocsp_max_age).unwrap();
-        storage
-            .modified
-            .insert("ocsp/eligible".into(), now - age - TimeDuration::days(1));
-        storage
-            .modified
-            .insert("ocsp/retained".into(), now - age + TimeDuration::hours(1));
+        let now = Timestamp::now();
+        let grace = SignedDuration::try_from(options.expired_cert_grace_period).unwrap();
+        let age = SignedDuration::try_from(options.ocsp_max_age).unwrap();
+        storage.modified.insert(
+            "ocsp/eligible".into(),
+            now - age - SignedDuration::from_hours(24),
+        );
+        storage.modified.insert(
+            "ocsp/retained".into(),
+            now - age + SignedDuration::from_hours(1),
+        );
         storage.store("ocsp/eligible", b"delete").await.unwrap();
         storage.store("ocsp/retained", b"keep").await.unwrap();
         let mut retained = Vec::new();
@@ -294,11 +295,11 @@ async fn default_finite_and_zero_retention_still_collect_only_eligible_resources
             let suffix = if legacy { "legacy" } else { "snapshot" };
             let expired = resource(
                 &format!("eligible-{suffix}.example"),
-                now - grace - TimeDuration::days(1),
+                now - grace - SignedDuration::from_hours(24),
             );
             let recent = resource(
                 &format!("retained-{suffix}.example"),
-                now - grace + TimeDuration::hours(1),
+                now - grace + SignedDuration::from_hours(1),
             );
             store_resource(&storage, &expired, legacy).await;
             store_resource(&storage, &recent, legacy).await;
@@ -320,7 +321,7 @@ async fn malformed_snapshot_and_certificate_expiry_are_not_deletion_evidence() {
     let storage = TestStorage::new(directory.path());
     let cert = resource(
         "broken-snapshot.example",
-        OffsetDateTime::now_utc() - TimeDuration::days(7),
+        Timestamp::now() - SignedDuration::from_hours(7 * 24),
     );
     store_resource(&storage, &cert, true).await;
     let snapshot = "certificates/retention-ca/broken-snapshot.example/_certon/resource.v1.key";
@@ -330,7 +331,7 @@ async fn malformed_snapshot_and_certificate_expiry_are_not_deletion_evidence() {
         .unwrap();
     let mut bad_pem = resource(
         "broken-pem.example",
-        OffsetDateTime::now_utc() - TimeDuration::days(7),
+        Timestamp::now() - SignedDuration::from_hours(7 * 24),
     );
     bad_pem.certificate_pem = b"not a certificate".to_vec();
     store_resource(&storage, &bad_pem, false).await;
@@ -364,7 +365,7 @@ async fn cancelling_an_eligible_cleanup_keeps_expiry_evidence_for_retry() {
     let mut storage = TestStorage::new(directory.path());
     let cert = resource(
         "cancel.example",
-        OffsetDateTime::now_utc() - TimeDuration::days(7),
+        Timestamp::now() - SignedDuration::from_hours(7 * 24),
     );
     storage.gated_key = Some(certon::storage::site_private_key(
         "retention-ca",

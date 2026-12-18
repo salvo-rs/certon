@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
+use jiff::{SignedDuration, Timestamp};
 use rcgen::{CertificateParams, KeyPair, SigningKey};
 use sha1::{Digest, Sha1};
-use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -76,15 +76,16 @@ fn der(tag: u8, bytes: &[u8]) -> Vec<u8> {
     output.extend_from_slice(bytes);
     output
 }
-fn time(value: OffsetDateTime) -> Vec<u8> {
+fn time(value: Timestamp) -> Vec<u8> {
+    let dt = jiff::tz::Offset::UTC.to_datetime(value);
     let formatted = format!(
         "{:04}{:02}{:02}{:02}{:02}{:02}Z",
-        value.year(),
-        u8::from(value.month()),
-        value.day(),
-        value.hour(),
-        value.minute(),
-        value.second(),
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
     );
     der(0x18, formatted.as_bytes())
 }
@@ -154,14 +155,14 @@ impl Fixture {
             ]
             .concat(),
         );
-        let now = OffsetDateTime::now_utc();
+        let now = Timestamp::now();
         let single = der(
             0x30,
             &[
                 id,
                 der(0x80, &[]),
-                time(now - TimeDuration::minutes(1)),
-                der(0xa0, &time(now + TimeDuration::hours(4))),
+                time(now - SignedDuration::from_mins(1)),
+                der(0xa0, &time(now + SignedDuration::from_hours(4))),
             ]
             .concat(),
         );

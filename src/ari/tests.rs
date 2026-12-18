@@ -214,13 +214,9 @@ impl CertIssuer for Issuer {
                 .as_mut()
                 .and_then(|info| info.suggested_window.as_mut())
         {
-            let shift = TimeDuration::seconds(self.calls.load(Ordering::SeqCst) as i64);
-            window.start = (OffsetDateTime::parse(&window.start, &Rfc3339).unwrap() + shift)
-                .format(&Rfc3339)
-                .unwrap();
-            window.end = (OffsetDateTime::parse(&window.end, &Rfc3339).unwrap() + shift)
-                .format(&Rfc3339)
-                .unwrap();
+            let shift = SignedDuration::from_secs(self.calls.load(Ordering::SeqCst) as i64);
+            window.start = (window.start.parse::<Timestamp>().unwrap() + shift).to_string();
+            window.end = (window.end.parse::<Timestamp>().unwrap() + shift).to_string();
         }
         Ok(info)
     }
@@ -228,10 +224,10 @@ impl CertIssuer for Issuer {
 
 fn dates(params: &mut CertificateParams, ago: i64, remain: i64) {
     let epoch = rcgen::date_time_ymd(1970, 1, 1);
-    params.not_before = epoch
-        + Duration::from_secs((OffsetDateTime::now_utc().unix_timestamp() - ago * 86400) as u64);
-    params.not_after = epoch
-        + Duration::from_secs((OffsetDateTime::now_utc().unix_timestamp() + remain * 86400) as u64);
+    params.not_before =
+        epoch + Duration::from_secs((Timestamp::now().as_second() - ago * 86400) as u64);
+    params.not_after =
+        epoch + Duration::from_secs((Timestamp::now().as_second() + remain * 86400) as u64);
 }
 
 fn resource(name: &str, ago: i64, remain: i64) -> CertificateResource {
@@ -250,8 +246,8 @@ fn resource(name: &str, ago: i64, remain: i64) -> CertificateResource {
 fn info(start: i64, end: i64) -> RenewalInfo {
     RenewalInfo {
         suggested_window: Some(crate::RenewalWindow {
-            start: after(start).format(&Rfc3339).unwrap(),
-            end: after(end).format(&Rfc3339).unwrap(),
+            start: after(start).to_string(),
+            end: after(end).to_string(),
         }),
         retry_after: Some(60),
         ..Default::default()
@@ -487,7 +483,7 @@ async fn hanging_network_uses_persisted_backoff_without_discarding_selected_poin
         } else {
             60 * (1 << attempt)
         };
-        assert!((record.next_check - OffsetDateTime::now_utc()).whole_seconds() >= expected - 1);
+        assert!(record.next_check.duration_since(Timestamp::now()).as_secs() >= expected - 1);
         assert_eq!(issuer.active.load(Ordering::SeqCst), 0);
     }
 }
@@ -550,7 +546,7 @@ async fn selected_deadline_wakes_normal_maintenance_before_its_ten_minute_tick()
         .selected_time
         .unwrap();
     let attempts = observe_timer_renewal(&mut manager, &issuer, "timer.example");
-    assert!(selected > OffsetDateTime::now_utc());
+    assert!(selected > Timestamp::now());
     assert!(attempts.lock().unwrap().is_empty());
     let task = crate::start_maintenance(&manager);
     wait_for_issues(&issuer, 1).await;
@@ -572,7 +568,7 @@ fn observe_timer_renewal(
     manager: &mut CertManager,
     issuer: &Arc<Issuer>,
     name: &'static str,
-) -> Arc<Mutex<Vec<OffsetDateTime>>> {
+) -> Arc<Mutex<Vec<Timestamp>>> {
     let attempts = Arc::new(Mutex::new(Vec::new()));
     let observed = attempts.clone();
     let issuer = issuer.clone();
@@ -581,7 +577,7 @@ fn observe_timer_renewal(
             && data["identifier"] == name
             && data["renewal"] == true
         {
-            observed.lock().unwrap().push(OffsetDateTime::now_utc());
+            observed.lock().unwrap().push(Timestamp::now());
             issuer.short_window.store(false, Ordering::SeqCst);
             *issuer.info.lock().unwrap() = Some(info(86400, 86400 * 2));
         }
@@ -741,7 +737,7 @@ async fn unsupported_and_invalid_windows_have_negative_cache_without_busy_refetc
         .unwrap()
         .unwrap();
         assert!(record.info.is_none());
-        assert!((record.next_check - OffsetDateTime::now_utc()).whole_seconds() >= FALLBACK - 1);
+        assert!(record.next_check.duration_since(Timestamp::now()).as_secs() >= FALLBACK - 1);
         assert!(
             manager
                 .cache
@@ -873,8 +869,8 @@ async fn real_acme_ari_get_runs_after_issue_without_account_or_tos_and_parses_re
             .any(|key| key.starts_with("acme/"))
     );
     expire_record(storage.as_ref(), &cert).await;
-    let date = (OffsetDateTime::now_utc() + TimeDuration::seconds(240))
-        .format(&time::format_description::well_known::Rfc2822)
+    let date = jiff::fmt::rfc2822::DateTimePrinter::new()
+        .timestamp_to_string(&(Timestamp::now() + SignedDuration::from_secs(240)))
         .unwrap();
     server.responses.lock().unwrap().push_back((
         200,
@@ -1039,7 +1035,7 @@ async fn a_new_leaf_published_after_the_initial_scan_gets_its_short_window_timer
         .await
         .unwrap();
     let selected = cert.ari.unwrap().selected_time.unwrap();
-    assert!(selected > OffsetDateTime::now_utc());
+    assert!(selected > Timestamp::now());
     assert!(attempts.lock().unwrap().is_empty());
     wait_for_issues(&issuer, 2).await;
     manager.cache.stop();
@@ -1104,13 +1100,13 @@ async fn reloading_a_new_persisted_retry_after_replaces_the_old_negative_deadlin
         .await
         .unwrap()
         .unwrap();
-    assert!((record.next_check - OffsetDateTime::now_utc()).whole_seconds() > 3600);
+    assert!(record.next_check.duration_since(Timestamp::now()).as_secs() > 3600);
     let suggestion = info(86400, 86400 * 2);
     record.selected_time = selected_time(&cert, &suggestion);
     record.info = Some(suggestion.clone());
     // Model a second node's response received almost one minute earlier: its
     // absolute Retry-After deadline is now less than a second away.
-    record.next_check = OffsetDateTime::now_utc() + TimeDuration::milliseconds(800);
+    record.next_check = Timestamp::now() + SignedDuration::from_millis(800);
     storage
         .store(
             &key(&cert.issuer_key, &leaf),

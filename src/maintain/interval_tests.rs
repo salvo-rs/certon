@@ -689,15 +689,11 @@ async fn ari_notifications_and_transient_retry_deadlines_survive_interval_update
         Duration::from_secs(3600),
     ));
     let mut cert = certificate(false);
-    let selected = time::OffsetDateTime::now_utc() - time::Duration::seconds(1);
+    let selected = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
     cert.ari = Some(crate::RenewalInfo {
         suggested_window: Some(crate::RenewalWindow {
-            start: (selected - time::Duration::seconds(1))
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
-            end: (selected + time::Duration::seconds(1))
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap(),
+            start: (selected - jiff::SignedDuration::from_secs(1)).to_string(),
+            end: (selected + jiff::SignedDuration::from_secs(1)).to_string(),
         }),
         selected_time: Some(selected),
         ..Default::default()
