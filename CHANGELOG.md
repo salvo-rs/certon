@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 — 2026-12-18
+
+### Breaking changes
+
+- Replace `time` with `jiff` v1 (`default-features = false, features = ["std", "serde"]`).
+  Public timestamp and duration fields/signatures (`Certificate::{not_before, not_after, lifetime}`,
+  `currently_in_renewal_window`, `OcspResponse::{this_update, next_update, produced_at, revoked_at}`,
+  `RenewalInfo::selected_time`, and `KeyInfo::modified`) now use `jiff::Timestamp`
+  and `jiff::SignedDuration`. (#121)
+
 ## 0.6.1 — 2026-12-14
 
 ### Security and hardening
