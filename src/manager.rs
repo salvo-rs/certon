@@ -30,7 +30,7 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
 use crate::acme_issuer::CertIssuer;
-use crate::async_jobs::{JobQueue, RetryConfig, do_with_retry};
+use crate::async_jobs::{JobQueue, RenewalIntent, RetryConfig, do_with_retry};
 use crate::cache::CertCache;
 use crate::cert_store::{CertStore, KeyValueCertStore};
 use crate::certificates::{Certificate, subject_qualifies_for_cert};
@@ -56,6 +56,11 @@ type SubjectTransformer = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 struct ManagedCertificatePlan {
     needs_renewal: bool,
     revoked: bool,
+}
+
+enum RenewalOutcome {
+    Reloaded,
+    Issued,
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,7 +1363,7 @@ impl CertManager {
                 Err(Error::Cert(CertError::Expired(_) | CertError::NotYetValid(_))) => {
                     // The obtain caller owns the domain lock for this attempt.
                     // Reuse the domain lock and run a single renewal attempt.
-                    self.renew_with_domain_lock(domain, false, interactive)
+                    self.renew_with_domain_lock(domain, &RenewalIntent::new(false), interactive)
                         .await
                 }
                 Err(error) => Err(error),
@@ -1559,6 +1564,10 @@ impl CertManager {
     /// Validates configuration immediately, then schedules a retrying
     /// background job on the manager's [`JobQueue`] so backoff sleeps do not
     /// block the caller or hold distributed locks.
+    ///
+    /// A forced submission upgrades a pending ordinary renewal for the same
+    /// domain. If that job has already committed to skipping issuance but has
+    /// not left the queue yet, the submission returns an error and can be retried.
     pub async fn renew_in_background(&self, domain: &str, force: bool) -> Result<()> {
         if self.issuers.is_empty() {
             return Err(Error::Config(
@@ -1567,20 +1576,23 @@ impl CertManager {
         }
         self.background_retry.validate()?;
         let job_name = format!("renew_{domain}");
+        let intent = Arc::new(RenewalIntent::new(force));
         let detached = Arc::new(self.detached());
         let domain_owned = domain.to_owned();
         let domain_log = domain.to_owned();
 
         self.job_queue
-            .submit_retrying(
+            .submit_retrying_inner(
                 job_name,
                 self.background_retry.clone(),
                 {
+                    let intent = Arc::clone(&intent);
                     let detached = detached.clone();
                     move |_| {
                         let cfg = detached.clone();
                         let domain = domain_owned.clone();
-                        async move { cfg.renew_cert(&domain, force, true).await }
+                        let intent = Arc::clone(&intent);
+                        async move { cfg.renew_once(&domain, &intent, true).await }
                     }
                 },
                 move |result| {
@@ -1602,9 +1614,9 @@ impl CertManager {
                         );
                     }
                 },
+                Some(intent),
             )
-            .await;
-        Ok(())
+            .await
     }
 
     /// Core certificate renewal logic.
@@ -1618,11 +1630,12 @@ impl CertManager {
             ));
         }
 
+        let intent = RenewalIntent::new(force);
         if interactive {
-            self.renew_once(domain, force, true).await
+            self.renew_once(domain, &intent, true).await
         } else {
             do_with_retry(&RetryConfig::default(), |_| {
-                self.renew_once(domain, force, false)
+                self.renew_once(domain, &intent, false)
             })
             .await
         }
@@ -1630,13 +1643,18 @@ impl CertManager {
 
     /// Acquire the distributed domain and leaf locks for a single renewal
     /// attempt, releasing them when the attempt finishes.
-    async fn renew_once(&self, domain: &str, force: bool, interactive: bool) -> Result<()> {
+    async fn renew_once(
+        &self,
+        domain: &str,
+        intent: &RenewalIntent,
+        interactive: bool,
+    ) -> Result<()> {
         info!(domain = %domain, "acquiring lock for certificate renewal");
 
         let lock_key = Self::lock_key(CERT_ISSUE_LOCK_OP, domain);
         let _lock = acquire(Arc::clone(&self.storage), &lock_key).await?;
 
-        self.renew_with_domain_lock(domain, force, interactive)
+        self.renew_with_domain_lock(domain, intent, interactive)
             .await
     }
 
@@ -1716,14 +1734,14 @@ impl CertManager {
                 }
                 let plan = plan?;
                 return if plan.needs_renewal {
-                    self.do_renew(domain, plan.revoked, false).await
+                    self.do_renew(domain, plan.revoked, false).await.map(|_| ())
                 } else {
                     Ok(())
                 };
             }
             // Maintenance uses one foreground attempt, without long background
             // retry/backoff while holding these locks.
-            return self.do_renew(domain, true, false).await;
+            return self.do_renew(domain, true, false).await.map(|_| ());
         }
     }
 
@@ -1732,9 +1750,30 @@ impl CertManager {
     async fn renew_with_domain_lock(
         &self,
         domain: &str,
-        force: bool,
+        intent: &RenewalIntent,
         interactive: bool,
     ) -> Result<()> {
+        loop {
+            let force = intent.forced();
+            match self.renew_selected(domain, force, interactive).await {
+                Ok(RenewalOutcome::Issued) => return Ok(()),
+                Ok(RenewalOutcome::Reloaded) if intent.finish_skip() => return Ok(()),
+                // An ordinary lookup rejects quarantined leaves. If a force
+                // request won the race, reselect under the forced policy.
+                Err(Error::Cert(CertError::Revoked(_))) if !force && intent.forced() => continue,
+                Err(error) => return Err(error),
+                // A force request arrived while reloading the current leaf.
+                Ok(RenewalOutcome::Reloaded) => continue,
+            }
+        }
+    }
+
+    async fn renew_selected(
+        &self,
+        domain: &str,
+        force: bool,
+        interactive: bool,
+    ) -> Result<RenewalOutcome> {
         loop {
             let resource = self.load_cert_resource_for_operation(domain, force).await?;
             let leaf_hash = crate::storage::resource_leaf_hash(&resource)?;
@@ -1756,7 +1795,12 @@ impl CertManager {
     }
 
     /// The inner renewal logic, called once per attempt.
-    async fn do_renew(&self, domain: &str, force: bool, interactive: bool) -> Result<()> {
+    async fn do_renew(
+        &self,
+        domain: &str,
+        force: bool,
+        interactive: bool,
+    ) -> Result<RenewalOutcome> {
         // Load the existing certificate resource from storage.
         let cert_res = self.load_cert_resource_for_operation(domain, force).await?;
 
@@ -1814,7 +1858,7 @@ impl CertManager {
             fresh.managed = true;
             fresh.issuer_key = cert_res.issuer_key.clone();
             self.publish_certificate(fresh, domain).await?;
-            return Ok(());
+            return Ok(RenewalOutcome::Reloaded);
         }
 
         if !needs_renewal && force {
@@ -1948,7 +1992,7 @@ impl CertManager {
                         }),
                     );
 
-                    return Ok(());
+                    return Ok(RenewalOutcome::Issued);
                 }
                 Err(e) => {
                     error!(
@@ -2860,6 +2904,80 @@ mod tests {
                 );
                 server.ok()?;
                 Some(client.ok()?.get_ref().1.peer_certificates()?[0].to_vec())
+            }
+        }
+
+        #[tokio::test]
+        async fn force_during_ordinary_storage_read_rechecks_the_renewal_policy() {
+            for (due, revoked) in [(false, false), (true, false), (false, true)] {
+                let fixture = Fixture::new(due, None, false).await;
+                if revoked {
+                    let leaf = crate::storage::certificate_leaf_hash(&fixture.old).unwrap();
+                    crate::storage::store_revocation(fixture.storage.as_ref(), &leaf, true)
+                        .await
+                        .unwrap();
+                }
+                let intent = RenewalIntent::new(false);
+                let guard = fixture.storage.data.write().await;
+                let mut attempt = std::pin::pin!(
+                    fixture
+                        .manager
+                        .renew_with_domain_lock(DOMAIN, &intent, true)
+                );
+                // Selection has sampled the ordinary policy and is waiting for
+                // the revocation marker. Upgrade before letting the read finish.
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(attempt.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                intent.request_force().unwrap();
+                drop(guard);
+                tokio::time::timeout(Duration::from_secs(5), attempt)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(fixture.issuer.calls.load(Ordering::SeqCst), 1);
+                assert_ne!(
+                    fixture.manager.cache.resolve(DOMAIN).unwrap().hash.as_ref(),
+                    fixture.old.hash
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn background_renewals_keep_the_strongest_request_for_each_generation() {
+            for (due, first, second, expected) in [
+                (false, false, true, 1),
+                (false, true, false, 1),
+                (false, true, true, 1),
+                (false, false, false, 0),
+                (true, false, true, 1),
+            ] {
+                let fixture = Fixture::new(due, None, false).await;
+                let manager = &fixture.manager;
+                // On this current-thread runtime both submissions complete before the
+                // newly spawned worker can start. Wait for actual registry cleanup.
+                manager.renew_in_background(DOMAIN, first).await.unwrap();
+                manager.renew_in_background(DOMAIN, second).await.unwrap();
+                let job = format!("renew_{DOMAIN}");
+                tokio::time::timeout(Duration::from_secs(5), manager.job_queue.wait(&job))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    fixture.issuer.calls.load(Ordering::SeqCst),
+                    expected,
+                    "due={due} first={first} second={second}"
+                );
+                let current = manager.cache.resolve(DOMAIN).unwrap();
+                assert_eq!(current.hash.as_ref() != fixture.old.hash, expected == 1);
+
+                // The force bit belongs to the retired generation only.
+                manager.renew_in_background(DOMAIN, false).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), manager.job_queue.wait(&job))
+                    .await
+                    .unwrap();
+                assert_eq!(fixture.issuer.calls.load(Ordering::SeqCst), expected);
             }
         }
 

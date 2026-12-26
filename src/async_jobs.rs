@@ -441,11 +441,72 @@ where
         })
 }
 
+/// A renewal can be upgraded until its last chance to skip issuance. A force
+/// request racing that decision must either win or report that it was too late.
+pub(crate) struct RenewalIntent(Mutex<RenewalState>);
+
+enum RenewalState {
+    Ordinary,
+    Forced,
+    Skipped,
+}
+
+impl RenewalIntent {
+    pub(crate) fn new(force: bool) -> Self {
+        Self(Mutex::new(if force {
+            RenewalState::Forced
+        } else {
+            RenewalState::Ordinary
+        }))
+    }
+
+    pub(crate) fn forced(&self) -> bool {
+        matches!(
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()),
+            RenewalState::Forced
+        )
+    }
+
+    pub(crate) fn request_force(&self) -> Result<()> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, RenewalState::Skipped) {
+            return Err(Error::Other(
+                "renewal already finished without issuing; resubmit the forced renewal".into(),
+            ));
+        }
+        *state = RenewalState::Forced;
+        Ok(())
+    }
+
+    pub(crate) fn finish_skip(&self) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, RenewalState::Forced) {
+            return false;
+        }
+        *state = RenewalState::Skipped;
+        true
+    }
+}
+
 struct Job {
+    renewal: Option<Arc<RenewalIntent>>,
     abort: Option<AbortHandle>,
     cancelled: bool,
     completion: watch::Receiver<bool>,
     identity: Arc<()>,
+}
+
+impl Job {
+    fn coalesce(&self, incoming: Option<&RenewalIntent>) -> Result<()> {
+        if incoming.is_some_and(RenewalIntent::forced) {
+            self.renewal
+                .as_ref()
+                .filter(|_| !self.cancelled)
+                .ok_or_else(|| Error::Other("cannot upgrade the registered job".into()))?
+                .request_force()?;
+        }
+        Ok(())
+    }
 }
 
 /// Cleanup runs on success, panic, or cancellation, including before first poll.
@@ -568,7 +629,8 @@ impl JobQueue {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.submit_inner(name, move |_| f(), self.semaphore.clone())
+        let _ = self
+            .submit_inner(name, move |_| f(), self.semaphore.clone(), None)
             .await;
     }
 
@@ -583,19 +645,37 @@ impl JobQueue {
         Fut: Future<Output = Result<()>> + Send + 'static,
         C: FnOnce(std::result::Result<(), RetryFailure>) + Send + 'static,
     {
+        let _ = self
+            .submit_retrying_inner(name, config, operation, complete, None)
+            .await;
+    }
+
+    pub(crate) async fn submit_retrying_inner<F, Fut, C>(
+        &self,
+        name: String,
+        config: RetryConfig,
+        operation: F,
+        complete: C,
+        renewal: Option<Arc<RenewalIntent>>,
+    ) -> Result<()>
+    where
+        F: FnMut(usize) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+        C: FnOnce(std::result::Result<(), RetryFailure>) + Send + 'static,
+    {
         if let Err(error) = config.validate() {
             complete(Err(RetryFailure {
                 error,
                 kind: "invalid_retry_config",
             }));
-            return;
+            return Ok(());
         }
         let (Some(execution), Some(records)) = (&self.semaphore, &self.retry_records) else {
             complete(Err(RetryFailure {
                 error: Error::Config("retry scheduling requires bounded admission".into()),
                 kind: "invalid_retry_config",
             }));
-            return;
+            return Ok(());
         };
         let execution = execution.clone();
         let records = records.clone();
@@ -605,11 +685,18 @@ impl JobQueue {
                 complete(scheduled_retry(config, admitted_at, execution, records, operation).await);
             },
             None,
+            renewal,
         )
-        .await;
+        .await
     }
 
-    async fn submit_inner<F, Fut>(&self, name: String, f: F, semaphore: Option<Arc<Semaphore>>)
+    async fn submit_inner<F, Fut>(
+        &self,
+        name: String,
+        f: F,
+        semaphore: Option<Arc<Semaphore>>,
+        renewal: Option<Arc<RenewalIntent>>,
+    ) -> Result<()>
     where
         F: FnOnce(Instant) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -622,19 +709,21 @@ impl JobQueue {
             let acquire = Arc::clone(capacity).acquire_owned();
             tokio::pin!(acquire);
             loop {
-                if self.closed.load(Ordering::Acquire)
-                    || self
-                        .jobs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains_key(&name)
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(Error::Other("background job queue is closed".into()));
+                }
+                if let Some(job) = self
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&name)
                 {
-                    return;
+                    return job.coalesce(renewal.as_deref());
                 }
                 tokio::select! {
                     permit = &mut acquire => match permit {
                         Ok(permit) => break Some(permit),
-                        Err(_) => return,
+                        Err(_) => return Err(Error::Other("background job queue is closed".into())),
                     },
                     _ = changed.changed() => {},
                 }
@@ -649,12 +738,16 @@ impl JobQueue {
         let identity = Arc::new(());
         {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            if self.closed.load(Ordering::Acquire) || jobs.contains_key(&name) {
-                return;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Error::Other("background job queue is closed".into()));
+            }
+            if let Some(job) = jobs.get(&name) {
+                return job.coalesce(renewal.as_deref());
             }
             jobs.insert(
                 name.clone(),
                 Job {
+                    renewal,
                     abort: None,
                     cancelled: false,
                     completion,
@@ -714,6 +807,7 @@ impl JobQueue {
         if cancelled {
             abort.abort();
         }
+        Ok(())
     }
 
     /// Wait for the currently registered generation without removing it.
@@ -833,6 +927,42 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[tokio::test]
+    async fn force_at_capacity_upgrades_a_live_job_but_cannot_revive_a_finished_skip() {
+        for skipped in [false, true] {
+            let queue = JobQueue::with_limits("renewal", 1, 0);
+            let current = Arc::new(RenewalIntent::new(false));
+            let name = "renew_example.com".to_string();
+            queue
+                .submit_inner(
+                    name.clone(),
+                    |_| std::future::pending(),
+                    None,
+                    Some(Arc::clone(&current)),
+                )
+                .await
+                .unwrap();
+            if skipped {
+                assert!(current.finish_skip());
+            }
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                queue.submit_inner(
+                    name.clone(),
+                    |_| std::future::pending(),
+                    None,
+                    Some(Arc::new(RenewalIntent::new(true))),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.is_err(), skipped);
+            assert_eq!(current.forced(), !skipped);
+            assert_eq!(queue.len().await, 1);
+            queue.shutdown().await;
+        }
+    }
 
     #[test]
     fn default_retry_config() {
