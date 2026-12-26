@@ -2057,19 +2057,12 @@ impl CertCache {
         state.revoked_leaf_hashes.contains(leaf_hash) || state.has_ocsp_revoked_leaf(leaf_hash)
     }
 
-    /// Lifecycle shortcuts must not treat an unusable Must-Staple or revoked
-    /// entry as already managed successfully. Keep the same serving boundary
-    /// without parsing DER or cloning private keys.
-    pub(crate) fn has_usable_managed_certificate(&self, name: &str) -> bool {
-        self.has_usable_managed_certificate_where(name, |_| true)
-    }
-
     /// Apply lifecycle eligibility to the same candidate whose serving key is
-    /// usable, rather than combining independent matches from sibling chains.
+    /// usable. ARI updates live on the entry independently of the certificate.
     pub(crate) fn has_usable_managed_certificate_where(
         &self,
         name: &str,
-        eligible: impl Fn(&Certificate) -> bool,
+        eligible: impl Fn(&Certificate, Option<&crate::RenewalInfo>) -> bool,
     ) -> bool {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let now = Timestamp::now();
@@ -2078,7 +2071,7 @@ impl CertCache {
                 && entry.certificate.not_before <= now
                 && now < entry.certificate.not_after
                 && entry.serving_key(now).is_some()
-                && eligible(&entry.certificate)
+                && eligible(&entry.certificate, entry.ari.as_ref())
         })
     }
 
@@ -3159,13 +3152,15 @@ pub(crate) mod tests {
         usable.managed = true;
         usable.issuer_key = "due".into();
         cache.add(usable).await;
-        assert!(cache.has_usable_managed_certificate("ocsp.example.com"));
+        assert!(cache.has_usable_managed_certificate_where("ocsp.example.com", |_, _| true));
         assert!(
-            !cache.has_usable_managed_certificate_where("ocsp.example.com", |cert| cert.issuer_key
+            !cache.has_usable_managed_certificate_where("ocsp.example.com", |cert, _| cert
+                .issuer_key
                 == "not-due")
         );
         assert!(
-            cache.has_usable_managed_certificate_where("ocsp.example.com", |cert| cert.issuer_key
+            cache.has_usable_managed_certificate_where("ocsp.example.com", |cert, _| cert
+                .issuer_key
                 == "due")
         );
     }

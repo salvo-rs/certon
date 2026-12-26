@@ -241,6 +241,7 @@ struct RenewalRetry {
     token: Arc<()>,
     minimum_delay: Duration,
     failed_at: Option<tokio::time::Instant>,
+    retry_after: Duration,
 }
 
 struct RenewalBackoff {
@@ -348,9 +349,13 @@ impl RenewalBackoff {
                 token: Arc::new(()),
                 minimum_delay: Duration::ZERO,
                 failed_at: None,
+                retry_after: Duration::ZERO,
             });
         Self::extend_permanent(entry, interval);
         if entry.running
+            // A server delay can exceed the monotonic clock's range. In
+            // that case there is no timer, but a scan must still respect it.
+            || entry.failed_at.is_some_and(|at| at.elapsed() < entry.retry_after)
             || entry
                 .retry_at
                 .is_some_and(|at| at > tokio::time::Instant::now())
@@ -367,6 +372,7 @@ impl RenewalBackoff {
             started: false,
             success: false,
             permanent: false,
+            retry_after: Duration::ZERO,
             deferred: false,
         })
     }
@@ -380,10 +386,16 @@ struct RenewalAttempt {
     started: bool,
     success: bool,
     permanent: bool,
+    retry_after: Duration,
     deferred: bool,
 }
 
 impl RenewalAttempt {
+    fn failed(&mut self, error: &crate::Error) {
+        self.permanent = !crate::async_jobs::should_retry(error);
+        self.retry_after = crate::async_jobs::retry_after_hint(error).unwrap_or_default();
+    }
+
     fn begin(&mut self) -> bool {
         let mut entries = self
             .backoff
@@ -439,6 +451,7 @@ impl Drop for RenewalAttempt {
                         Duration::ZERO
                     };
                     entry.failed_at = Some(tokio::time::Instant::now());
+                    entry.retry_after = self.retry_after;
                 }
                 // Unexecuted cancellation preserves the failure level, but
                 // must not rearm a timer whose deadline is already past.
@@ -452,11 +465,14 @@ impl Drop for RenewalAttempt {
                 if !entry.minimum_delay.is_zero() {
                     entry.minimum_delay = delay;
                 }
-                entry.retry_at = Some(if self.started {
-                    at
+                entry.retry_at = if self.started {
+                    entry
+                        .failed_at
+                        .and_then(|failed_at| failed_at.checked_add(entry.retry_after))
+                        .map(|floor| at.max(floor))
                 } else {
-                    entry.retry_at.map_or(at, |old| old.max(at))
-                });
+                    Some(entry.retry_at.map_or(at, |old| old.max(at)))
+                };
             }
         }
         drop(entries);
@@ -691,10 +707,8 @@ async fn run_forced_renewals(
                                     info!(name = %request.domain, "maintenance: revoked certificate force-renewal finished");
                                 }
                                 Err(error) => {
-                                    if let Some(attempt) = attempt.as_mut()
-                                        && !crate::async_jobs::should_retry(&error)
-                                    {
-                                        attempt.permanent = true;
+                                    if let Some(attempt) = attempt.as_mut() {
+                                        attempt.failed(&error);
                                     }
                                     error!(name = %request.domain, %error, "maintenance: revoked certificate force-renewal failed");
                                 }
@@ -1345,11 +1359,7 @@ async fn check_renewals_with_backoff(
                         );
                     }
                     Err(e) => {
-                        if !crate::async_jobs::should_retry(&e) {
-                            // This flag is resolved against the latest interval
-                            // when the attempt completes, even after an await.
-                            attempt.permanent = true;
-                        }
+                        attempt.failed(&e);
                         error!(
                             domain = %domain,
                             error = %e,

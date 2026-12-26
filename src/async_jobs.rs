@@ -268,7 +268,7 @@ where
     }
 }
 
-fn retry_after_hint(err: &Error) -> Option<Duration> {
+pub(crate) fn retry_after_hint(err: &Error) -> Option<Duration> {
     match err {
         Error::Acme(AcmeError::RateLimited {
             retry_after: Some(delay),

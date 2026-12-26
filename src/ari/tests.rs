@@ -379,6 +379,49 @@ async fn ari_defers_ratio_renewal_and_disabled_manager_does_not_erase_shared_cho
 }
 
 #[tokio::test]
+async fn manage_uses_live_ari_for_early_and_deferred_renewals() {
+    for volatile in [false, true] {
+        let storage = Arc::new(Memory::default());
+        storage.fail_ari_store.store(volatile, Ordering::SeqCst);
+        let issuer = Arc::new(Issuer::new(Some(info(-120, -60))));
+        let manager = manager(storage.clone(), issuer.clone(), false, None);
+        let fresh = cached(&manager, &resource("early.example", 1, 90)).await;
+        assert!(!fresh.needs_renewal(1.0 / 3.0));
+        refresh(&manager, &fresh).await;
+        manager.manage(&["early.example".into()]).await.unwrap();
+        assert_eq!(issuer.issues.load(Ordering::SeqCst), 1);
+
+        *issuer.info.lock().unwrap() = Some(info(86400, 172800));
+        let due = cached(&manager, &resource("deferred.example", 80, 10)).await;
+        assert!(due.needs_renewal(1.0 / 3.0));
+        refresh(&manager, &due).await;
+        // A live future recommendation should take the fast path, even when
+        // re-reading the certificate from storage would fail.
+        storage.fail_marker.store(true, Ordering::SeqCst);
+        manager.manage(&["deferred.example".into()]).await.unwrap();
+        assert_eq!(issuer.issues.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn manage_rechecks_a_newer_stored_recommendation_before_renewal() {
+    let storage = Arc::new(Memory::default());
+    let issuer = Arc::new(Issuer::new(Some(info(-120, -60))));
+    let first = manager(storage.clone(), issuer.clone(), false, None);
+    let old = cached(&first, &resource("recheck.example", 1, 90)).await;
+    refresh(&first, &old).await;
+    expire_record(storage.as_ref(), &old).await;
+    *issuer.info.lock().unwrap() = Some(info(86400, 172800));
+    let second = manager(storage.clone(), issuer.clone(), false, None);
+    let other = second.cache_certificate("recheck.example").await.unwrap();
+    refresh(&second, &other).await;
+    let reads = storage.ari_reads.load(Ordering::SeqCst);
+    first.manage(&["recheck.example".into()]).await.unwrap();
+    assert!(storage.ari_reads.load(Ordering::SeqCst) > reads);
+    assert_eq!(issuer.issues.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn due_ari_reaches_actual_manager_renewal_even_when_ratio_is_fresh() {
     let storage = Arc::new(Memory::default());
     let issuer = Arc::new(Issuer::new(Some(info(-120, -60))));

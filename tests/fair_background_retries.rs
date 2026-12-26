@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -407,6 +408,196 @@ async fn full_retry_backlog_is_observable_and_a_shed_domain_can_be_resubmitted()
     })
     .await;
     assert_eq!(issuer.calls("renew.example.com"), 2);
+}
+
+#[tokio::test]
+async fn foreground_failure_keeps_serving_and_all_resubmissions_renew_the_due_leaf() {
+    for action in ["manage", "background", "renew"] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
+        let store = Arc::new(KeyValueCertStore::new(storage.clone()));
+        let issuer = Arc::new(Issuer::new());
+        let domain = "resubmit.example.com";
+        let domains = [domain.to_owned()];
+        let old = issuer.old_resource(&[domain]);
+        store.save(&issuer.issuer_key(), &old).await.unwrap();
+        issuer.fail(domain, 1);
+        let manager = CertManager::builder()
+            .storage(storage)
+            .certificates(store)
+            .issuers(vec![issuer.clone()])
+            .ocsp(OcspConfig {
+                disable_stapling: true,
+                ..Default::default()
+            })
+            .build();
+        manager.manage(&domains).await.unwrap_err();
+        assert_eq!(issuer.calls(domain), 1);
+        let due = manager.cache.get_by_name(domain).await.unwrap();
+        assert!(due.needs_renewal(1.0 / 3.0));
+        assert_eq!(
+            handshake(&manager, &issuer, domain).await,
+            due.cert_chain[0].as_ref()
+        );
+        match action {
+            "manage" => manager.manage(&domains).await.unwrap(),
+            "background" => {
+                manager.manage_in_background(&domains).await.unwrap();
+                until(|| async {
+                    manager
+                        .cache
+                        .get_by_name(domain)
+                        .await
+                        .is_some_and(|c| !c.needs_renewal(1.0 / 3.0))
+                })
+                .await;
+            }
+            _ => manager.renew(domain, false).await.unwrap(),
+        }
+        let fresh = manager.cache.get_by_name(domain).await.unwrap();
+        assert!(!fresh.needs_renewal(1.0 / 3.0));
+        assert_ne!(fresh.cert_chain[0], due.cert_chain[0]);
+        manager.manage(&domains).await.unwrap();
+        assert_eq!(issuer.calls(domain), 2);
+    }
+}
+
+struct FailingIssuer {
+    key: &'static str,
+    limited: bool,
+    calls: AtomicUsize,
+}
+
+impl FailingIssuer {
+    fn new(key: &'static str, limited: bool) -> Arc<Self> {
+        Arc::new(Self {
+            key,
+            limited,
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl CertIssuer for FailingIssuer {
+    fn issuer_key(&self) -> String {
+        self.key.into()
+    }
+    async fn issue(&self, _: &[u8], _: &[String]) -> Result<IssuedCertificate> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.limited {
+            Err(certon::error::AcmeError::RateLimited {
+                retry_after: Some(Duration::from_secs(3600)),
+                message: "wait for quota".into(),
+            }
+            .into())
+        } else {
+            Err(certon::Error::Config("issuer disabled".into()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_issuer_failures_retry_independently_of_order_for_obtain_and_renew() {
+    use certon::IssuerPolicy::{UseFirstIssuer, UseFirstRandomIssuer};
+    for (reverse, policy) in [
+        (false, UseFirstIssuer),
+        (true, UseFirstIssuer),
+        (false, UseFirstRandomIssuer),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
+        let store = Arc::new(KeyValueCertStore::new(storage.clone()));
+        let limited = FailingIssuer::new("limited", true);
+        let disabled = FailingIssuer::new("disabled", false);
+        let mut issuers: Vec<Arc<dyn CertIssuer>> = vec![limited.clone(), disabled.clone()];
+        if reverse {
+            issuers.reverse();
+        }
+        let mut old = Issuer::new().old_resource(&["renew.example.com"]);
+        old.issuer_key = limited.issuer_key();
+        store.save(&old.issuer_key, &old).await.unwrap();
+        let manager = CertManager::builder()
+            .storage(storage)
+            .certificates(store)
+            .issuers(issuers)
+            .issuer_policy(policy)
+            .background_retry_config(RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            })
+            .ocsp(OcspConfig {
+                disable_stapling: true,
+                ..Default::default()
+            })
+            .build();
+        for subject in ["renew.example.com", "RENEW.Example.com"] {
+            for error in [
+                manager.obtain("new.example.com").await.unwrap_err(),
+                manager.renew(subject, false).await.unwrap_err(),
+            ] {
+                assert!(certon::async_jobs::should_retry(&error), "{error}");
+                assert!(
+                    matches!(error, certon::Error::Acme(certon::error::AcmeError::RateLimited {
+                    retry_after: Some(delay), ..
+                }) if delay > Duration::from_secs(3500))
+                );
+            }
+        }
+        assert_eq!(limited.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(disabled.calls.load(Ordering::SeqCst), 4);
+        if !reverse && policy == UseFirstIssuer {
+            // The disabled fallback is called after checking the limited issuer.
+            manager
+                .renew_in_background("Renew.Example.COM", true)
+                .await
+                .unwrap();
+            until(|| async { disabled.calls.load(Ordering::SeqCst) == 5 }).await;
+            assert_eq!(limited.calls.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn available_fallback_can_recover_while_another_issuer_is_limited() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(directory.path()));
+    let limited = FailingIssuer::new("limited", true);
+    let fallback = Arc::new(Issuer::new());
+    let domain = "fallback.example.com";
+    fallback.fail(domain, 1);
+    let manager = CertManager::builder()
+        .storage(storage)
+        .issuers(vec![limited.clone(), fallback.clone()])
+        .ocsp(OcspConfig {
+            disable_stapling: true,
+            ..Default::default()
+        })
+        .background_retry_config(RetryConfig {
+            intervals: vec![Duration::from_millis(20)],
+            max_duration: Duration::from_secs(5),
+            max_retries: 2,
+        })
+        .build();
+    manager.obtain_in_background(domain).await.unwrap();
+    until(|| async { manager.cache.get_by_name(domain).await.is_some() }).await;
+    assert_eq!(limited.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback.calls(domain), 2);
+}
+
+#[tokio::test]
+async fn all_permanent_issuer_failures_remain_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = FailingIssuer::new("first", false);
+    let second = FailingIssuer::new("second", false);
+    let manager = CertManager::builder()
+        .storage(Arc::new(FileStorage::new(directory.path())))
+        .issuers(vec![first.clone(), second.clone()])
+        .build();
+    let error = manager.obtain("permanent.example.com").await.unwrap_err();
+    assert!(!certon::async_jobs::should_retry(&error));
+    assert_eq!(first.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(second.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
