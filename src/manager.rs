@@ -44,6 +44,9 @@ use crate::ocsp::{OcspConfig, OcspStatus, staple_ocsp};
 use crate::policy::{CertificateSelector, IssuerPolicy, Policy};
 use crate::storage::{CertificateResource, Storage, acquire};
 
+mod issuer_retries;
+use issuer_retries::{IssuerFailures, IssuerRetries};
+
 #[cfg(test)]
 mod replacement_recovery_tests;
 
@@ -193,6 +196,7 @@ pub struct CertManager {
     /// Background job queue for async certificate operations.
     job_queue: Arc<JobQueue>,
     background_retry: RetryConfig,
+    issuer_retries: Arc<IssuerRetries>,
 }
 
 impl std::fmt::Debug for CertManager {
@@ -457,6 +461,7 @@ impl CertManagerBuilder {
             certificate_managers: self.certificate_managers,
             job_queue: Arc::new(JobQueue::certificate_jobs("cert_management")),
             background_retry: self.background_retry,
+            issuer_retries: Arc::default(),
         })
     }
 }
@@ -732,7 +737,7 @@ impl CertManager {
     /// This is the primary entry point for certificate management. For each
     /// domain:
     ///
-    /// 1. Skip currently usable managed entries.
+    /// 1. Skip usable managed entries that are not due for renewal.
     /// 2. Load storage resources and cache only certificates currently valid.
     /// 3. If not found in storage -- obtain a new certificate from the configured issuers.
     /// 4. If loaded from storage, check if renewal is needed and renew if so.
@@ -741,7 +746,10 @@ impl CertManager {
     /// the foreground without background retries. Use [`CertManager::manage_in_background`]
     /// instead if you want background retry behaviour.
     ///
-    /// Returns on the first error encountered.
+    /// Returns on the first error encountered. A failed renewal can leave the
+    /// previous certificate available for serving. Calling this method again
+    /// rechecks the due certificate in storage. An issuer's Retry-After for
+    /// this domain is shared across manager clones and background attempts.
     pub async fn manage(&self, domains: &[String]) -> Result<()> {
         self.manage_all(domains, false).await
     }
@@ -766,16 +774,7 @@ impl CertManager {
 
             // A rejected retry may have left the old leaf managed in cache.
             // Explicit resubmission must still be able to renew that due leaf.
-            let already_managed = self
-                .cache
-                .has_usable_managed_certificate_where(&domain, |c| {
-                    !crate::ari::needs_renewal(
-                        c,
-                        self.policy.renewal_window_ratio,
-                        self.policy.disable_ari,
-                    )
-                });
-            if already_managed {
+            if self.managed_and_current(&domain) {
                 continue;
             }
 
@@ -835,9 +834,20 @@ impl CertManager {
         Ok(())
     }
 
+    fn managed_and_current(&self, domain: &str) -> bool {
+        self.cache
+            .has_usable_managed_certificate_where(domain, |cert| {
+                !crate::ari::needs_renewal(
+                    cert,
+                    self.policy.renewal_window_ratio,
+                    self.policy.disable_ari,
+                )
+            })
+    }
+
     /// Manage a single domain name.
     async fn manage_one(&self, domain: &str, r#async: bool) -> Result<()> {
-        if self.cache.has_usable_managed_certificate(domain) {
+        if self.managed_and_current(domain) {
             return Ok(());
         }
 
@@ -1399,7 +1409,7 @@ impl CertManager {
         }
 
         // Try each issuer in order.
-        let mut last_err: Option<Error> = None;
+        let mut failures = IssuerFailures::default();
         let mut issuer_keys = Vec::new();
         let mut issuer_errors = Vec::new();
 
@@ -1415,12 +1425,14 @@ impl CertManager {
                 "trying issuer"
             );
 
-            let result = async {
-                self.check_issuer(issuer.as_ref(), &domains, interactive)
-                    .await?;
-                issuer.issue(&csr_der, &domains).await
-            }
-            .await;
+            let result = self
+                .issuer_retries
+                .run(domain, &ik, async {
+                    self.check_issuer(issuer.as_ref(), &domains, interactive)
+                        .await?;
+                    issuer.issue(&csr_der, &domains).await
+                })
+                .await;
             match result {
                 Ok(mut issued) => {
                     // Success -- store the certificate resource.
@@ -1439,7 +1451,7 @@ impl CertManager {
                             issuer_errors.push(
                                 serde_json::json!({"issuer": ik, "error": error.to_string()}),
                             );
-                            last_err = Some(error);
+                            failures.record(error);
                             continue;
                         }
                     };
@@ -1476,7 +1488,7 @@ impl CertManager {
                         "could not get certificate from issuer"
                     );
                     issuer_errors.push(serde_json::json!({"issuer": ik, "error": e.to_string()}));
-                    last_err = Some(e);
+                    failures.record(e);
                 }
             }
         }
@@ -1492,7 +1504,8 @@ impl CertManager {
             }),
         );
 
-        Err(last_err
+        Err(failures
+            .finish()
             .unwrap_or_else(|| Error::Config(format!("[{domain}] obtain: all issuers failed"))))
     }
 
@@ -1922,7 +1935,7 @@ impl CertManager {
         }
 
         // Try each issuer.
-        let mut last_err: Option<Error> = None;
+        let mut failures = IssuerFailures::default();
         let mut issuer_keys = Vec::new();
         let mut issuer_errors = Vec::new();
 
@@ -1930,24 +1943,26 @@ impl CertManager {
             let ik = issuer.issuer_key();
             issuer_keys.push(ik.clone());
 
-            let result = async {
-                self.check_issuer(issuer.as_ref(), &domains, interactive)
-                    .await?;
-                issuer
-                    .issue_replacement(
-                        &csr_der,
-                        &domains,
-                        replaces
-                            .as_deref()
-                            .filter(|_| ik == cert_res.issuer_key)
-                            .map(|certificate_id| crate::acme_issuer::ReplacementHint {
-                                certificate_id,
-                                account_location: predecessor_account,
-                            }),
-                    )
-                    .await
-            }
-            .await;
+            let result = self
+                .issuer_retries
+                .run(domain, &ik, async {
+                    self.check_issuer(issuer.as_ref(), &domains, interactive)
+                        .await?;
+                    issuer
+                        .issue_replacement(
+                            &csr_der,
+                            &domains,
+                            replaces
+                                .as_deref()
+                                .filter(|_| ik == cert_res.issuer_key)
+                                .map(|certificate_id| crate::acme_issuer::ReplacementHint {
+                                    certificate_id,
+                                    account_location: predecessor_account,
+                                }),
+                        )
+                        .await
+                })
+                .await;
             match result {
                 Ok(mut issued) => {
                     let new_cert_res = CertificateResource {
@@ -1968,7 +1983,7 @@ impl CertManager {
                             issuer_errors.push(
                                 serde_json::json!({"issuer": ik, "error": error.to_string()}),
                             );
-                            last_err = Some(error);
+                            failures.record(error);
                             continue;
                         }
                     };
@@ -2002,7 +2017,7 @@ impl CertManager {
                         "could not renew certificate from issuer"
                     );
                     issuer_errors.push(serde_json::json!({"issuer": ik, "error": e.to_string()}));
-                    last_err = Some(e);
+                    failures.record(e);
                 }
             }
         }
@@ -2018,7 +2033,8 @@ impl CertManager {
             }),
         );
 
-        Err(last_err
+        Err(failures
+            .finish()
             .unwrap_or_else(|| Error::Config(format!("[{domain}] renew: all issuers failed"))))
     }
 }
@@ -3251,16 +3267,25 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn serving_due_leaves_keep_the_foreground_managed_shortcut() {
+        async fn foreground_shortcut_requires_a_serving_leaf_outside_the_renewal_window() {
             for must_staple in [false, true] {
-                let fixture = Fixture::new(true, must_staple.then_some(0), must_staple).await;
-                fixture.manager.cache_certificate(DOMAIN).await.unwrap();
-                fixture.manage(false).await.unwrap();
-                assert_eq!(fixture.issuer.calls.load(Ordering::SeqCst), 0);
-                assert_eq!(
-                    fixture.handshake().await.unwrap(),
-                    fixture.old.cert_chain[0].as_ref()
-                );
+                for due in [false, true] {
+                    let fixture = Fixture::new(due, must_staple.then_some(0), must_staple).await;
+                    fixture.manager.cache_certificate(DOMAIN).await.unwrap();
+                    assert_eq!(
+                        fixture.handshake().await.unwrap(),
+                        fixture.old.cert_chain[0].as_ref()
+                    );
+                    fixture.manage(false).await.unwrap();
+                    assert_eq!(
+                        fixture.issuer.calls.load(Ordering::SeqCst),
+                        usize::from(due)
+                    );
+                    assert_eq!(
+                        fixture.handshake().await.unwrap() != fixture.old.cert_chain[0].as_ref(),
+                        due
+                    );
+                }
             }
         }
     }

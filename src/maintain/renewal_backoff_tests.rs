@@ -628,6 +628,84 @@ async fn ari_moving_future_during_marker_wait_does_not_create_a_failure_penalty(
 }
 
 #[tokio::test(start_paused = true)]
+async fn retry_after_is_a_floor_for_ordinary_and_revoked_renewals() {
+    for revoked in [false, true] {
+        for (hint, delay) in [
+            (None, Some(60)),
+            (Some(Duration::from_secs(1)), Some(60)),
+            (Some(Duration::from_secs(3600)), Some(3600)),
+            (Some(Duration::MAX), None),
+        ] {
+            let cache = CertCache::new(Default::default());
+            let mut cert = certificate(20);
+            if revoked {
+                cert.ocsp_status = Some(ocsp::OcspStatus::Revoked);
+            }
+            cache.add(cert.clone()).await;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut policy = policy(Arc::new(Markers::default()), calls.clone());
+            let observed = calls.clone();
+            policy.renew = Arc::new(move |_, reason| {
+                assert_eq!(matches!(reason, RenewalReason::Revoked { .. }), revoked);
+                observed.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Err(crate::error::AcmeError::RateLimited {
+                        retry_after: hint,
+                        message: "controlled rate limit".into(),
+                    }
+                    .into())
+                })
+            });
+            let backoff = Arc::new(RenewalBackoff::with_intervals(IntervalSource::Cache(
+                cache.subscribe_maintenance_intervals(),
+            )));
+            let jobs = JobQueue::certificate_jobs("retry-after");
+            let scan = async || {
+                if revoked {
+                    let (queue, receiver) = ForcedRenewals::new();
+                    queue.try_submit(&cert, cert.names[0].clone());
+                    drop(queue);
+                    run_forced_renewals(
+                        &cache,
+                        policy.renew.as_ref(),
+                        None,
+                        Some((&cache, &backoff)),
+                        receiver,
+                    )
+                    .await;
+                } else {
+                    check_renewals_with_backoff(&cache, &policy, &jobs, &backoff).await;
+                    wait_for_renewal_jobs(&jobs).await;
+                }
+            };
+            scan().await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                backoff.deadline(),
+                delay.map(|s| tokio::time::Instant::now() + Duration::from_secs(s))
+            );
+            cache
+                .set_options(crate::cache::CacheOptions {
+                    renew_check_interval: Duration::from_secs(10),
+                    ..Default::default()
+                })
+                .await;
+            tokio::time::advance(Duration::from_secs(delay.unwrap_or(86400) - 1)).await;
+            cache.notify_ari();
+            scan().await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            scan().await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if delay.is_some() { 2 } else { 1 }
+            );
+            jobs.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn permanent_callback_errors_never_retry_more_often_than_the_renewal_interval() {
     // Include the structured errors supplied by the preceding ACME fix: the
     // maintenance policy must retain their permanent classification too.

@@ -2057,13 +2057,6 @@ impl CertCache {
         state.revoked_leaf_hashes.contains(leaf_hash) || state.has_ocsp_revoked_leaf(leaf_hash)
     }
 
-    /// Lifecycle shortcuts must not treat an unusable Must-Staple or revoked
-    /// entry as already managed successfully. Keep the same serving boundary
-    /// without parsing DER or cloning private keys.
-    pub(crate) fn has_usable_managed_certificate(&self, name: &str) -> bool {
-        self.has_usable_managed_certificate_where(name, |_| true)
-    }
-
     /// Apply lifecycle eligibility to the same candidate whose serving key is
     /// usable, rather than combining independent matches from sibling chains.
     pub(crate) fn has_usable_managed_certificate_where(
@@ -3159,7 +3152,7 @@ pub(crate) mod tests {
         usable.managed = true;
         usable.issuer_key = "due".into();
         cache.add(usable).await;
-        assert!(cache.has_usable_managed_certificate("ocsp.example.com"));
+        assert!(cache.has_usable_managed_certificate_where("ocsp.example.com", |_| true));
         assert!(
             !cache.has_usable_managed_certificate_where("ocsp.example.com", |cert| cert.issuer_key
                 == "not-due")
