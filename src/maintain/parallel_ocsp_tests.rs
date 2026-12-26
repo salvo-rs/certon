@@ -511,9 +511,52 @@ async fn queued_force_renewals_skip_removed_or_retagged_certificates() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+// One waiter observes both worker admission and cache publications. notify_one
+// retains a permit across the gap between checking state and awaiting a change.
+async fn wait_for_saturation_progress(
+    progress: &Notify,
+    phase: &str,
+    ready: impl Fn() -> bool,
+    diagnostics: impl FnOnce() -> String,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready() {
+            progress.notified().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "OCSP saturation timed out during {phase}: {}",
+            diagnostics()
+        )
+    });
+}
+
+#[tokio::test(start_paused = true)]
+#[should_panic(expected = "OCSP saturation timed out during worker admission: active=0")]
+async fn stalled_saturation_reports_the_phase_and_state() {
+    wait_for_saturation_progress(
+        &Notify::new(),
+        "worker admission",
+        || false,
+        || "active=0".into(),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn saturated_force_renewals_never_hold_ocsp_admission_or_spin_the_due_index() {
-    let cache = CertCache::new(CacheOptions::default());
+    let progress = Arc::new(Notify::new());
+    let published = progress.clone();
+    let cache = CertCache::new(CacheOptions {
+        on_event: Some(Arc::new(move |event| {
+            if matches!(event, crate::cache::CacheEvent::Updated { .. }) {
+                published.notify_one();
+            }
+        })),
+        ..Default::default()
+    });
     let directory = tempfile::tempdir().unwrap();
     let storage = Arc::new(crate::FileStorage::new(directory.path()));
     let mut hashes = Vec::new();
@@ -532,11 +575,14 @@ async fn saturated_force_renewals_never_hold_ocsp_admission_or_spin_the_due_inde
     }
     let active = Arc::new(AtomicUsize::new(0));
     let count = active.clone();
+    let admitted = progress.clone();
     let renew: Arc<RenewFn> = Arc::new(move |_| {
         let count = count.clone();
+        let admitted = admitted.clone();
         Box::pin(async move {
             count.fetch_add(1, Ordering::SeqCst);
             let _active = ActiveRead(&count);
+            admitted.notify_one();
             std::future::pending().await
         })
     });
@@ -550,18 +596,46 @@ async fn saturated_force_renewals_never_hold_ocsp_admission_or_spin_the_due_inde
     let mut settings = config(storage, ocsp);
     settings.ocsp_check_interval = Duration::from_millis(20);
     let maintenance = start_maintenance(cache.clone(), settings, renew);
-    wait_for(|| {
-        active.load(Ordering::SeqCst) == FORCED_RENEWAL_CONCURRENCY
-            && hashes.iter().all(|hash| !cache.ocsp_refresh_due(hash))
-    })
+    let healthy_state = || match cache.resolve(&healthy.names[0]) {
+        None => "unavailable",
+        Some(entry) if entry.key.ocsp.as_ref() == Some(&fresh) => "fresh",
+        Some(entry) if entry.key.ocsp.is_some() => "stale",
+        Some(_) => "unstapled",
+    };
+    let diagnostics = || {
+        format!(
+            "active={}/{FORCED_RENEWAL_CONCURRENCY}, remaining_due={}/{}, next_deadline={:?}, healthy={}, healthy_due={}, responder_finished={}, maintenance_finished={}",
+            active.load(Ordering::SeqCst),
+            hashes
+                .iter()
+                .filter(|hash| cache.ocsp_refresh_due(hash))
+                .count(),
+            hashes.len(),
+            cache.next_ocsp_deadline(),
+            healthy_state(),
+            cache.ocsp_refresh_due(&healthy.hash),
+            responder.task.is_finished(),
+            maintenance.is_finished(),
+        )
+    };
+    wait_for_saturation_progress(
+        &progress,
+        "worker admission and revoked deadline updates",
+        || {
+            active.load(Ordering::SeqCst) == FORCED_RENEWAL_CONCURRENCY
+                && hashes.iter().all(|hash| !cache.ocsp_refresh_due(hash))
+        },
+        diagnostics,
+    )
     .await;
     assert!(cache.next_ocsp_deadline().unwrap() > Timestamp::now());
     cache.add(healthy.clone()).await;
-    wait_for(|| {
-        cache
-            .resolve(&healthy.names[0])
-            .is_some_and(|entry| entry.key.ocsp.as_ref() == Some(&fresh))
-    })
+    wait_for_saturation_progress(
+        &progress,
+        "healthy Must-Staple refresh",
+        || healthy_state() == "fresh",
+        diagnostics,
+    )
     .await;
     assert_eq!(active.load(Ordering::SeqCst), FORCED_RENEWAL_CONCURRENCY);
     assert_eq!(
@@ -570,7 +644,12 @@ async fn saturated_force_renewals_never_hold_ocsp_admission_or_spin_the_due_inde
     );
     tokio::time::timeout(Duration::from_secs(5), cache.stop_and_wait())
         .await
-        .unwrap();
+        .unwrap_or_else(|_| {
+            panic!(
+                "OCSP saturation timed out during shutdown: {}",
+                diagnostics()
+            )
+        });
     maintenance.await.unwrap();
     assert_eq!(active.load(Ordering::SeqCst), 0);
 }
