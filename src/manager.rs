@@ -836,9 +836,10 @@ impl CertManager {
 
     fn managed_and_current(&self, domain: &str) -> bool {
         self.cache
-            .has_usable_managed_certificate_where(domain, |cert| {
-                !crate::ari::needs_renewal(
+            .has_usable_managed_certificate_where(domain, |cert, ari| {
+                !crate::ari::needs_renewal_with_ari(
                     cert,
+                    ari,
                     self.policy.renewal_window_ratio,
                     self.policy.disable_ari,
                 )

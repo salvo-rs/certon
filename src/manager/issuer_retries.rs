@@ -37,7 +37,9 @@ impl IssuerRetries {
         issuer: &str,
         operation: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let key = (domain.to_owned(), issuer.to_owned());
+        // Direct renewals accept the original spelling. Match the canonical
+        // subject used by obtain without applying a subject transformer twice.
+        let key = (domain.to_lowercase(), issuer.to_owned());
         {
             let mut schedule = self.0.lock().unwrap_or_else(|e| e.into_inner());
             // Avoid a full scan per failure when many domains hit a limit at once.

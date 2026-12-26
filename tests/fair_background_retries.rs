@@ -522,15 +522,19 @@ async fn mixed_issuer_failures_retry_independently_of_order_for_obtain_and_renew
             .certificates(store)
             .issuers(issuers)
             .issuer_policy(policy)
+            .background_retry_config(RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            })
             .ocsp(OcspConfig {
                 disable_stapling: true,
                 ..Default::default()
             })
             .build();
-        for _ in 0..2 {
+        for subject in ["renew.example.com", "RENEW.Example.com"] {
             for error in [
                 manager.obtain("new.example.com").await.unwrap_err(),
-                manager.renew("renew.example.com", false).await.unwrap_err(),
+                manager.renew(subject, false).await.unwrap_err(),
             ] {
                 assert!(certon::async_jobs::should_retry(&error), "{error}");
                 assert!(
@@ -542,6 +546,15 @@ async fn mixed_issuer_failures_retry_independently_of_order_for_obtain_and_renew
         }
         assert_eq!(limited.calls.load(Ordering::SeqCst), 2);
         assert_eq!(disabled.calls.load(Ordering::SeqCst), 4);
+        if !reverse && policy == UseFirstIssuer {
+            // The disabled fallback is called after checking the limited issuer.
+            manager
+                .renew_in_background("Renew.Example.COM", true)
+                .await
+                .unwrap();
+            until(|| async { disabled.calls.load(Ordering::SeqCst) == 5 }).await;
+            assert_eq!(limited.calls.load(Ordering::SeqCst), 2);
+        }
     }
 }
 
