@@ -382,7 +382,7 @@ impl CertResolver {
 
     /// Register a TLS-ALPN-01 challenge certificate for the given domain.
     ///
-    /// When a ClientHello arrives with ALPN containing `"acme-tls/1"` and
+    /// When a ClientHello arrives with ALPN offering only `"acme-tls/1"` and
     /// a matching SNI, this challenge certificate will be returned instead
     /// of the normal certificate.
     /// IP identifiers are registered under the RFC 8738 reverse-map SNI;
@@ -794,9 +794,9 @@ impl ResolvesServerCert for CertResolver {
 }
 
 fn is_acme_alpn(hello: &ClientHello<'_>) -> bool {
-    hello
-        .alpn()
-        .is_some_and(|mut protocols| protocols.any(|protocol| protocol == b"acme-tls/1"))
+    hello.alpn().is_some_and(|mut protocols| {
+        protocols.next() == Some(b"acme-tls/1".as_slice()) && protocols.next().is_none()
+    })
 }
 
 fn ascii_lower(s: &str) -> Cow<'_, str> {
@@ -927,10 +927,13 @@ impl Drop for BackgroundWork {
 
 /// Create a rustls signing key from a [`PrivateKeyDer`].
 ///
-/// Uses the crypto provider selected by the `aws-lc-rs` or `ring` feature.
+/// Use the host provider when installed, otherwise use the configured backend.
 pub fn signing_key_from_der(
     key_der: &PrivateKeyDer<'_>,
 ) -> std::result::Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
+    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+        return provider.key_provider.load_private_key(key_der.clone_key());
+    }
     #[cfg(feature = "aws-lc-rs")]
     {
         rustls::crypto::aws_lc_rs::sign::any_supported_type(key_der)

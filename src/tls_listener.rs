@@ -111,7 +111,13 @@ impl BoundTlsListener {
             tokio::select! {
                 completed = handshakes.join_next(), if !handshakes.is_empty() => {
                     match completed {
-                        Some(Ok(Ok(connection))) => return Ok(connection),
+                        Some(Ok(Ok(connection))) => {
+                            // The handshake itself completes a TLS-ALPN-01 challenge.
+                            if connection.0.get_ref().1.alpn_protocol() == Some(b"acme-tls/1") {
+                                continue;
+                            }
+                            return Ok(connection);
+                        }
                         Some(Ok(Err(error))) => tracing::debug!(%error, "TLS handshake rejected"),
                         Some(Err(error)) => tracing::debug!(%error, "TLS handshake worker stopped"),
                         None => {}

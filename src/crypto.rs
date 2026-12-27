@@ -82,6 +82,7 @@ use crate::error::{CryptoError, Result};
 ///
 /// The default is [`KeyType::EcdsaP256`] (P-256 ECDSA).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[non_exhaustive]
 pub enum KeyType {
     /// ECDSA using the NIST P-256 curve (a.k.a. `secp256r1` / `prime256v1`).
     #[default]

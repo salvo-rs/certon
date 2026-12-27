@@ -23,6 +23,15 @@ jobs:
         run: |
           if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
 
+      - name: Verify tag and release inputs
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "$GITHUB_REF_NAME" = "v$version"
+          cargo test --locked --all-features
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo install cargo-deny --version 0.20.2 --locked
+          cargo deny --locked --all-features check advisories licenses bans sources
+
       - name: Publish
         run: cargo publish --locked --token "${CRATES_TOKEN}"
         env:

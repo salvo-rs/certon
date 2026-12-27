@@ -317,7 +317,7 @@ async fn refresh_inner(manager: &CertManager, cert: &Certificate, leaf: &str) ->
         leaf_not_after: Some(leaf_not_after),
     };
     match response {
-        Ok(Some(mut info)) if window(&info).is_some() && info.retry_after.is_some() => {
+        Ok(Some(mut info)) if window(&info).is_some() => {
             // Ignore any selected_time supplied by an issuer; it is local state.
             info.selected_time = None;
             let selected = previous
@@ -348,7 +348,11 @@ async fn refresh_inner(manager: &CertManager, cert: &Certificate, leaf: &str) ->
             warn!(%error, "ARI request failed; retaining the last valid renewal point");
             // Timeout/server failures use capped exponential retry. Other
             // protocol failures use the RFC's long-term/default interval.
-            if matches!(
+            if let Error::Acme(crate::error::AcmeError::RateLimited { retry_after, .. }) = &error {
+                record.next_check = after(retry_seconds(
+                    retry_after.map(|duration| duration.as_secs()),
+                ));
+            } else if matches!(
                 error,
                 Error::Timeout(_) | Error::Acme(crate::error::AcmeError::RenewalInfoTemporary(_))
             ) {

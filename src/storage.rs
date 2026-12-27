@@ -237,7 +237,9 @@ impl Drop for LockGuard {
 /// The lock is held until the returned guard is dropped or
 /// [`released`](LockGuard::release).
 pub async fn acquire(storage: Arc<dyn Storage>, name: &str) -> Result<LockGuard> {
-    let runtime = tokio::runtime::Handle::current();
+    let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
+        StorageError::LockFailed(format!("acquiring a lock requires a Tokio runtime: {e}"))
+    })?;
     let name = name.to_owned();
     let (send, receive) = tokio::sync::oneshot::channel();
     runtime.clone().spawn(async move {
@@ -264,7 +266,9 @@ pub async fn try_acquire(
     name: &str,
     timeout: Duration,
 ) -> Result<Option<LockGuard>> {
-    let runtime = tokio::runtime::Handle::current();
+    let runtime = tokio::runtime::Handle::try_current().map_err(|e| {
+        StorageError::LockFailed(format!("acquiring a lock requires a Tokio runtime: {e}"))
+    })?;
     let name = name.to_owned();
     let (send, receive) = tokio::sync::oneshot::channel();
     runtime.clone().spawn(async move {
@@ -362,6 +366,21 @@ pub fn safe_key(s: &str) -> String {
         if ch.is_alphanumeric() || ch == '_' || ch == '@' || ch == '.' || ch == '-' {
             out.push(ch);
         }
+    }
+    // Filtering can bring two dots together. Use a deterministic component
+    // for degenerate and Windows device names on every platform.
+    let out = out.replace("..", "");
+    let base = out.split('.').next().unwrap_or_default();
+    if out.is_empty()
+        || out == "."
+        || out.ends_with('.')
+        || matches!(base, "con" | "prn" | "aux" | "nul")
+        || matches!(
+            base.as_bytes(),
+            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+        )
+    {
+        return format!("_certon-key-{}", storage_identity_hash(&s));
     }
     out
 }
@@ -1078,6 +1097,18 @@ mod tests {
     }
 
     #[test]
+    fn safe_key_is_a_stable_nonempty_component() {
+        for input in [
+            "", ".", "./.", "A./.B", "con", "aux.json", "NUL", "LPT1", "com2.pem",
+        ] {
+            let key = safe_key(input);
+            assert!(!key.is_empty() && !key.contains("..") && !key.ends_with('.'));
+            assert_ne!(key, input.to_lowercase());
+            assert_eq!(key, safe_key(&key));
+        }
+    }
+
+    #[test]
     fn safe_key_idempotent() {
         let once = safe_key("*.Example.COM");
         let twice = safe_key(&once);
@@ -1332,6 +1363,22 @@ mod lock_guard_tests {
         let directory = tempfile::tempdir().expect("a temporary directory");
         let storage = Arc::new(FileStorage::new(directory.path()));
         (directory, storage)
+    }
+
+    #[test]
+    fn missing_runtime_is_a_lock_error() {
+        let (_directory, storage) = storage();
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut lock = std::pin::pin!(acquire(storage.clone(), "lock"));
+        assert!(matches!(
+            lock.as_mut().poll(&mut context),
+            std::task::Poll::Ready(Err(Error::Storage(StorageError::LockFailed(_))))
+        ));
+        let mut probe = std::pin::pin!(try_acquire(storage, "lock", Duration::ZERO));
+        assert!(matches!(
+            probe.as_mut().poll(&mut context),
+            std::task::Poll::Ready(Err(Error::Storage(StorageError::LockFailed(_))))
+        ));
     }
 
     /// Wait for a lock to become free, so a test does not race the spawned

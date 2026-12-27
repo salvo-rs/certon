@@ -948,6 +948,41 @@ async fn real_acme_ari_get_runs_after_issue_without_account_or_tos_and_parses_re
     .unwrap();
     assert_eq!(record.failures, 1);
     assert!(record.info.is_some());
+
+    expire_record(storage.as_ref(), &cert).await;
+    server.responses.lock().unwrap().push_back((
+        200,
+        None,
+        serde_json::to_string(&info(3600, 7200)).unwrap(),
+    ));
+    refresh(&manager, &cert).await;
+    let leaf = certificate_leaf_hash(&cert).unwrap();
+    let accepted = load(storage.as_ref(), &cert.issuer_key, &leaf)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(accepted.selected_time.is_some());
+    assert_eq!(accepted.info.unwrap().retry_after, None);
+    expire_record(storage.as_ref(), &cert).await;
+    server
+        .responses
+        .lock()
+        .unwrap()
+        .push_back((429, Some("600".into()), String::new()));
+    refresh(&manager, &cert).await;
+    let limited = load(storage.as_ref(), &cert.issuer_key, &leaf)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(limited.selected_time, accepted.selected_time);
+    assert!(
+        (598..=600).contains(
+            &limited
+                .next_check
+                .duration_since(Timestamp::now())
+                .as_secs()
+        )
+    );
 }
 
 #[tokio::test]

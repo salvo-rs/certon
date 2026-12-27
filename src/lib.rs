@@ -35,6 +35,8 @@
 //! - [`PreChecker`] validates domains before ACME issuance is attempted.
 //! - [`HttpsRedirectHandler`] redirects HTTP traffic to HTTPS.
 
+#![forbid(unsafe_code)]
+
 #[cfg(not(any(feature = "aws-lc-rs", feature = "ring")))]
 compile_error!("Either the `aws-lc-rs` (default) or `ring` feature must be enabled");
 

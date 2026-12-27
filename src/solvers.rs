@@ -504,41 +504,40 @@ impl Http01Solver {
     /// Start the challenge HTTP server if it is not already running.
     ///
     /// If binding the TCP listener fails with "address already in use", the
-    /// method retries once after 100ms. If binding still fails, a warning is
-    /// logged and `Ok(())` is returned under the assumption that an existing
-    /// listener (e.g. from a previous solver or external process) can handle
-    /// the challenge requests.
+    /// method retries once after 100ms. Use [`EmbeddedHttp01Solver`] to serve
+    /// challenges through an application listener.
     async fn ensure_server_running(&self, handle: &mut Option<ChallengeServer>) -> Result<()> {
         if handle.is_some() {
             return Ok(());
         }
 
-        let (listeners, addr) =
-            match bind_challenge_listeners(self.listen_host.as_deref(), self.port).await {
-                Ok(bound) => bound,
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                    debug!(port = self.port, "address in use, retrying after 100ms");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    match bind_challenge_listeners(self.listen_host.as_deref(), self.port).await {
-                        Ok(bound) => bound,
-                        Err(e2) => {
-                            warn!(
-                                port = self.port,
-                                error = %e2,
-                                "failed to bind HTTP-01 challenge server after retry; \
-                                 assuming an existing listener can handle it"
-                            );
-                            return Ok(());
-                        }
+        let (listeners, addr) = match bind_challenge_listeners(
+            self.listen_host.as_deref(),
+            self.port,
+        )
+        .await
+        {
+            Ok(bound) => bound,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                debug!(port = self.port, "address in use, retrying after 100ms");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                match bind_challenge_listeners(self.listen_host.as_deref(), self.port).await {
+                    Ok(bound) => bound,
+                    Err(e2) => {
+                        return Err(Error::Other(format!(
+                            "failed to bind HTTP-01 challenge server on port {} after retry: {e2}",
+                            self.port
+                        )));
                     }
                 }
-                Err(e) => {
-                    return Err(Error::Other(format!(
-                        "failed to bind HTTP-01 challenge server on port {}: {e}",
-                        self.port
-                    )));
-                }
-            };
+            }
+            Err(e) => {
+                return Err(Error::Other(format!(
+                    "failed to bind HTTP-01 challenge server on port {}: {e}",
+                    self.port
+                )));
+            }
+        };
 
         debug!(addr = %addr, "HTTP-01 challenge server started");
 
@@ -2243,6 +2242,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http01_must_bind_before_presenting_a_challenge() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let solver =
+            Http01Solver::new(occupied.local_addr().unwrap().port()).with_listen_host("127.0.0.1");
+        assert!(
+            solver
+                .present("example.org", "busy-http", "key")
+                .await
+                .is_err()
+        );
+        assert!(solver.challenges.read().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn embedded_tls_alpn01_solver_acme_tls_handshake() {
         crate::install_default_crypto_provider();
         let cache = crate::CertCache::new(crate::CacheOptions::default());
@@ -2282,6 +2295,20 @@ mod tests {
             Some(b"acme-tls/1".as_slice())
         );
         assert!(client_tls.get_ref().1.peer_certificates().is_some());
+
+        let mut mixed = crate::crypto::tls_client_builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        mixed.alpn_protocols = vec![b"h2".to_vec(), b"acme-tls/1".to_vec()];
+        let mixed = tokio_rustls::TlsConnector::from(Arc::new(mixed));
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let name = rustls::pki_types::ServerName::try_from("embedded.example.com").unwrap();
+        let (server, _) = tokio::join!(acceptor.accept(server_io), mixed.connect(name, client_io));
+        assert!(
+            server.is_err(),
+            "mixed offer matched the challenge certificate"
+        );
 
         solver
             .cleanup("embedded.example.com", "tok1", "tok1.thumb")

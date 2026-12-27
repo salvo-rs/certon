@@ -165,8 +165,8 @@ impl Drop for TemporaryWrite {
 /// directories or links beneath the root. Do not use an attacker-writable tree
 /// or allow untrusted uploads in the storage directory.
 ///
-/// Unix writes create restricted files and attempt to restrict the immediate
-/// parent directory. This does not verify ownership or all ancestor permissions;
+/// Unix writes create restricted files and directories, and attempt to restrict
+/// the immediate parent directory. Existing ancestors retain their permissions;
 /// Windows ACLs must be configured by the operator before use.
 ///
 /// # Locking
@@ -390,7 +390,11 @@ impl FileStorage {
         locks: Vec<Arc<std::fs::File>>,
     ) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
-            tokio::fs::create_dir_all(dir).await?;
+            let mut builder = tokio::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder.create(dir).await?;
             #[cfg(unix)]
             {
                 Self::set_dir_permissions(dir, 0o700).await.ok();
@@ -438,7 +442,14 @@ impl FileStorage {
         let filename = self.lock_filename(name);
         let mut file = tokio::task::spawn_blocking(move || {
             if let Some(parent) = filename.parent() {
-                std::fs::create_dir_all(parent)?;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(parent)?;
             }
             let mut options = std::fs::OpenOptions::new();
             options.read(true).write(true).create(true).truncate(false);
@@ -1070,6 +1081,29 @@ mod tests {
                 b"complete new resource"
             );
         });
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn new_storage_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("store");
+        let storage = FileStorage::new(&root);
+        storage.store("site/inner/a.key", b"secret").await.unwrap();
+        let token = storage.lock("first").await.unwrap();
+        for path in [
+            &root,
+            &root.join("site"),
+            &root.join("site/inner"),
+            &storage.lock_dir(),
+        ] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        storage.unlock("first", &token).await.unwrap();
     }
 
     #[tokio::test]
