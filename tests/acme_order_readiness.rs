@@ -23,6 +23,7 @@ struct Plan {
     stalled_order: bool,
     authorization_status: &'static str,
     finalized_status: &'static str,
+    retry_after: Option<(&'static str, &'static str)>,
 }
 impl Plan {
     fn ready() -> Self {
@@ -35,6 +36,7 @@ impl Plan {
             stalled_order: false,
             authorization_status: "pending",
             finalized_status: "valid",
+            retry_after: None,
         }
     }
     fn recovery(statuses: &[&'static str]) -> Self {
@@ -216,6 +218,12 @@ impl Server {
                     "/certificate" => certificate.clone(),
                     _ => { status = 404; String::new() }
                 };
+                if let Some((target, value)) = plan.retry_after
+                    && path == target
+                    && status == 200
+                {
+                    extra.push_str(&format!("Retry-After: {value}\r\n"));
+                }
                 let reply = format!(
                     "HTTP/1.1 {status} Test\r\nReplay-Nonce: bm9uY2U\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -673,4 +681,116 @@ async fn oversized_not_ready_problem_retains_http_status_without_recovery() {
     assert_eq!(server.count("/order"), 0);
     assert_eq!(server.count("/finalize"), 1);
     once(&server, &probe);
+}
+
+#[tokio::test]
+async fn public_polls_reject_delays_outside_the_budget_and_back_off_on_invalid_values() {
+    for target in ["/authz", "/order"] {
+        for (value, seconds) in [
+            ("18446744073709551615", 10),
+            ("Wed, 21 Oct 2099 07:28:00 GMT", 10),
+            ("bad", 1),
+            ("0", 1),
+            ("Wed, 21 Oct 2015 07:28:00 GMT", 1),
+        ] {
+            let server = Server::new(Plan {
+                statuses: ["processing", "valid"].into(),
+                retry_after: Some((target, value)),
+                ..Plan::ready()
+            })
+            .await;
+            let client = AcmeClient::new(&format!("{}/directory", server.url))
+                .await
+                .unwrap();
+            let key = certon::crypto::generate_private_key(certon::KeyType::EcdsaP256).unwrap();
+            let account = format!("{}/registered", server.url);
+            let url = format!("{}{target}", server.url);
+            let budget = Duration::from_secs(seconds);
+            let result = tokio::time::timeout(Duration::from_secs(4), async {
+                if target == "/authz" {
+                    client
+                        .poll_authorization(&key, &account, &url, budget)
+                        .await
+                        .map(|_| ())
+                } else {
+                    client
+                        .poll_order(&key, &account, &url, budget)
+                        .await
+                        .map(|_| ())
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(result, Err(certon::Error::Timeout(_))),
+                "{target} {value} {result:?}"
+            );
+            assert_eq!(server.count(target), 1, "{target} {value}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn positive_hint_replaces_local_backoff_but_terminal_response_does_not_wait() {
+    let server = Server::new(Plan {
+        statuses: ["processing", "valid"].into(),
+        retry_after: Some(("/order", "1")),
+        ..Plan::ready()
+    })
+    .await;
+    let client = AcmeClient::new(&format!("{}/directory", server.url))
+        .await
+        .unwrap();
+    let key = certon::crypto::generate_private_key(certon::KeyType::EcdsaP256).unwrap();
+    let started = tokio::time::Instant::now();
+    let order = client
+        .poll_order(
+            &key,
+            &format!("{}/registered", server.url),
+            &format!("{}/order", server.url),
+            Duration::from_millis(1950),
+        )
+        .await
+        .unwrap();
+    assert_eq!(order.status, "valid");
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert_eq!(server.count("/order"), 2);
+}
+
+#[tokio::test]
+async fn issuance_checks_delays_before_the_first_and_each_subsequent_poll() {
+    for target in ["/authz", "/challenge", "/finalize", "/order"] {
+        let server = Server::new(Plan {
+            finalized_status: "processing",
+            statuses: ["processing", "valid"].into(),
+            retry_after: Some((target, "3600")),
+            ..Plan::ready()
+        })
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let probe = Arc::new(Probe::default());
+        let issuer = issuer(
+            &server,
+            Arc::new(FileStorage::new(directory.path())),
+            probe.clone(),
+            Duration::from_secs(10),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            issuer.issue_for_domains(&["order.example.com".into()]),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(certon::Error::Timeout(_))), "{target}");
+        assert_eq!(
+            server.count("/authz"),
+            if matches!(target, "/authz" | "/challenge") {
+                1
+            } else {
+                2
+            }
+        );
+        assert_eq!(server.count("/order"), usize::from(target == "/order"));
+        once(&server, &probe);
+    }
 }

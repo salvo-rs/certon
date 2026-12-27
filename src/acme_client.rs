@@ -474,14 +474,32 @@ const ACCOUNT_DOES_NOT_EXIST: &str = "urn:ietf:params:acme:error:accountDoesNotE
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     let value = headers.get("retry-after")?.to_str().ok()?.trim();
-    if let Ok(secs) = value.parse::<u64>() {
+    if value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(secs) = value.parse::<u64>()
+    {
         return Some(Duration::from_secs(secs));
     }
     let date = jiff::fmt::rfc2822::DateTimeParser::new()
         .parse_timestamp(value)
         .ok()?;
-    let secs = date.duration_since(Timestamp::now()).as_secs().max(0) as u64;
-    Some(Duration::from_secs(secs))
+    Some(Duration::try_from(date.duration_since(Timestamp::now())).unwrap_or_default())
+}
+
+struct AcmeResponseHeaders {
+    location: Option<String>,
+    retry_after: Option<Duration>,
+}
+
+/// The local backoff bounds only the fallback. Shortening a CA's requested
+/// delay would poll early. Fail before sleeping if no poll can fit.
+async fn wait_for_poll(delay: Duration, remaining: Duration, operation: &str) -> Result<()> {
+    if delay >= remaining || Instant::now().checked_add(delay).is_none() {
+        return Err(crate::Error::Timeout(format!(
+            "{operation} polling timed out before the next retry"
+        )));
+    }
+    tokio::time::sleep(delay).await;
+    Ok(())
 }
 
 fn http_response_error(
@@ -1163,14 +1181,14 @@ impl AcmeClient {
     }
 
     /// Send a signed ACME POST and parse the JSON response. Also returns
-    /// the `Location` header if present.
+    /// the location and positive polling delay when supplied.
     async fn acme_post_json<T: serde::de::DeserializeOwned>(
         &self,
         account_key: &PrivateKey,
         kid: Option<&str>,
         url: &str,
         payload: Option<&str>,
-    ) -> Result<(T, Option<String>)> {
+    ) -> Result<(T, AcmeResponseHeaders)> {
         self.acme_post_json_accepting_problem(account_key, kid, url, payload, None)
             .await?
             .ok_or_else(|| AcmeError::Order("unexpected accepted ACME problem".into()).into())
@@ -1185,7 +1203,7 @@ impl AcmeClient {
         url: &str,
         payload: Option<&str>,
         accepted_problem: Option<(u16, &str)>,
-    ) -> Result<Option<(T, Option<String>)>> {
+    ) -> Result<Option<(T, AcmeResponseHeaders)>> {
         let Some(resp) = self
             .acme_post_accepting_problem(account_key, kid, url, payload, accepted_problem)
             .await?
@@ -1193,6 +1211,7 @@ impl AcmeClient {
             return Ok(None);
         };
 
+        let retry_after = parse_retry_after(resp.headers()).filter(|delay| !delay.is_zero());
         let location = resp
             .headers()
             .get("location")
@@ -1206,7 +1225,13 @@ impl AcmeClient {
         let parsed: T = serde_json::from_slice(&body)
             .map_err(|e| AcmeError::Order(format!("failed to parse response JSON: {e}")))?;
 
-        Ok(Some((parsed, location)))
+        Ok(Some((
+            parsed,
+            AcmeResponseHeaders {
+                location,
+                retry_after,
+            },
+        )))
     }
 
     // -----------------------------------------------------------------------
@@ -1253,7 +1278,7 @@ impl AcmeClient {
         let payload = serde_json::to_string(&req)
             .map_err(|e| AcmeError::Account(format!("failed to serialize account request: {e}")))?;
 
-        let (acct_resp, location): (AccountResponse, _) = self
+        let (acct_resp, headers): (AccountResponse, _) = self
             .acme_post_json(
                 account_key,
                 None,
@@ -1262,7 +1287,7 @@ impl AcmeClient {
             )
             .await?;
 
-        let account_url = location.ok_or_else(|| {
+        let account_url = headers.location.ok_or_else(|| {
             AcmeError::Account("no Location header in account creation response".into())
         })?;
 
@@ -1314,11 +1339,11 @@ impl AcmeClient {
                     AcmeError::Account(error.to_string()).into()
                 }
             })?;
-        let Some((acct_resp, account_url)) = response else {
+        let Some((acct_resp, headers)) = response else {
             return Ok(None);
         };
 
-        match account_url {
+        match headers.location {
             Some(url) => Ok(Some((acct_resp, url))),
             None => Err(
                 AcmeError::Account("no Location header in account lookup response".into()).into(),
@@ -1427,11 +1452,11 @@ impl AcmeClient {
                 recognize_missing_account.then_some((400, ACCOUNT_DOES_NOT_EXIST)),
             )
             .await?;
-        let Some((order, location)) = response else {
+        let Some((order, headers)) = response else {
             return Ok(NewOrderOutcome::AccountDoesNotExist);
         };
 
-        let order_url = location.ok_or_else(|| {
+        let order_url = headers.location.ok_or_else(|| {
             AcmeError::Order("no Location header in order creation response".into())
         })?;
 
@@ -1455,10 +1480,21 @@ impl AcmeClient {
         account_url: &str,
         authz_url: &str,
     ) -> Result<AcmeAuthorization> {
+        self.get_authorization_with_retry(account_key, account_url, authz_url)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    pub(crate) async fn get_authorization_with_retry(
+        &self,
+        account_key: &PrivateKey,
+        account_url: &str,
+        authz_url: &str,
+    ) -> Result<(AcmeAuthorization, Option<Duration>)> {
         debug!(authz_url = %diagnostic_endpoint(authz_url), "fetching authorization");
 
         // POST-as-GET (empty payload).
-        let (authz, _): (AcmeAuthorization, _) = self
+        let (authz, headers): (AcmeAuthorization, _) = self
             .acme_post_json(account_key, Some(account_url), authz_url, None)
             .await?;
 
@@ -1468,7 +1504,7 @@ impl AcmeClient {
             "authorization fetched"
         );
 
-        Ok(authz)
+        Ok((authz, headers.retry_after))
     }
 
     /// Tell the CA that we are ready for it to validate a challenge.
@@ -1480,11 +1516,22 @@ impl AcmeClient {
         account_url: &str,
         challenge_url: &str,
     ) -> Result<AcmeChallenge> {
+        self.accept_challenge_with_retry(account_key, account_url, challenge_url)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    pub(crate) async fn accept_challenge_with_retry(
+        &self,
+        account_key: &PrivateKey,
+        account_url: &str,
+        challenge_url: &str,
+    ) -> Result<(AcmeChallenge, Option<Duration>)> {
         debug!(challenge_url = %diagnostic_endpoint(challenge_url), "accepting challenge");
 
         // POST an empty JSON object `{}` to signal readiness.
         let payload = "{}";
-        let (challenge, _): (AcmeChallenge, _) = self
+        let (challenge, headers): (AcmeChallenge, _) = self
             .acme_post_json(account_key, Some(account_url), challenge_url, Some(payload))
             .await?;
 
@@ -1494,12 +1541,14 @@ impl AcmeClient {
             "challenge accepted"
         );
 
-        Ok(challenge)
+        Ok((challenge, headers.retry_after))
     }
 
     /// Poll an authorization URL until its status is `valid`, `invalid`, or
     /// the timeout expires. The total budget includes HTTP requests, nonce
-    /// retries, response bodies and backoff waits.
+    /// retries, response bodies and backoff waits. A positive `Retry-After`
+    /// on a nonterminal response replaces the next local backoff. If the
+    /// requested delay consumes the remaining budget, return a timeout.
     pub async fn poll_authorization(
         &self,
         account_key: &PrivateKey,
@@ -1507,9 +1556,27 @@ impl AcmeClient {
         authz_url: &str,
         timeout: Duration,
     ) -> Result<AcmeAuthorization> {
+        self.poll_authorization_after(account_key, account_url, authz_url, timeout, None)
+            .await
+    }
+
+    pub(crate) async fn poll_authorization_after(
+        &self,
+        account_key: &PrivateKey,
+        account_url: &str,
+        authz_url: &str,
+        timeout: Duration,
+        initial_delay: Option<Duration>,
+    ) -> Result<AcmeAuthorization> {
         tokio::time::timeout(
             timeout,
-            self.poll_authorization_until_terminal(account_key, account_url, authz_url, timeout),
+            self.poll_authorization_until_terminal(
+                account_key,
+                account_url,
+                authz_url,
+                timeout,
+                initial_delay,
+            ),
         )
         .await
         .map_err(|_| {
@@ -1525,6 +1592,7 @@ impl AcmeClient {
         account_url: &str,
         authz_url: &str,
         timeout: Duration,
+        initial_delay: Option<Duration>,
     ) -> Result<AcmeAuthorization> {
         debug!(authz_url = %diagnostic_endpoint(authz_url), ?timeout, "polling authorization");
 
@@ -1532,9 +1600,12 @@ impl AcmeClient {
         let mut interval = Duration::from_secs(2);
         let max_interval = Duration::from_secs(30);
 
+        if let Some(delay) = initial_delay {
+            wait_for_poll(delay, timeout, "authorization").await?;
+        }
         loop {
-            let authz = self
-                .get_authorization(account_key, account_url, authz_url)
+            let (authz, retry_after) = self
+                .get_authorization_with_retry(account_key, account_url, authz_url)
                 .await?;
 
             match authz.status.as_str() {
@@ -1567,14 +1638,12 @@ impl AcmeClient {
                 }
             }
 
-            if started.elapsed().saturating_add(interval) > timeout {
-                return Err(crate::error::Error::Timeout(format!(
-                    "authorization polling timed out after {timeout:?} (last status: {})",
-                    authz.status
-                )));
-            }
-
-            tokio::time::sleep(interval).await;
+            wait_for_poll(
+                retry_after.unwrap_or(interval),
+                timeout.saturating_sub(started.elapsed()),
+                "authorization",
+            )
+            .await?;
             interval = std::cmp::min(interval * 2, max_interval);
         }
     }
@@ -1595,6 +1664,7 @@ impl AcmeClient {
     ) -> Result<AcmeOrder> {
         self.finalize_order_inner(account_key, account_url, finalize_url, csr_der, false)
             .await?
+            .map(|(order, _)| order)
             .ok_or_else(|| AcmeError::Order("unexpected accepted ACME problem".into()).into())
     }
 
@@ -1605,7 +1675,7 @@ impl AcmeClient {
         finalize_url: &str,
         csr_der: &[u8],
         recognize_not_ready: bool,
-    ) -> Result<Option<AcmeOrder>> {
+    ) -> Result<Option<(AcmeOrder, AcmeResponseHeaders)>> {
         debug!(finalize_url = %diagnostic_endpoint(finalize_url), "finalizing order");
 
         #[derive(Serialize)]
@@ -1628,7 +1698,7 @@ impl AcmeClient {
                 recognize_not_ready.then_some((403, "urn:ietf:params:acme:error:orderNotReady")),
             )
             .await?;
-        Ok(response.map(|(order, _)| order))
+        Ok(response)
     }
 
     /// Continue one issuer order without registering again or replaying its
@@ -1649,12 +1719,13 @@ impl AcmeClient {
             let mut interval = Duration::from_secs(1);
             let mut polled = false;
             loop {
-                match order.as_ref().map(|order| order.status.as_str()) {
-                    Some("valid") => return Ok(order.expect("valid order")),
+                let retry_after = order.as_ref().and_then(|(_, headers)| headers.retry_after);
+                match order.as_ref().map(|(order, _)| order.status.as_str()) {
+                    Some("valid") => return Ok(order.expect("valid order").0),
                     Some("invalid") => {
                         let detail = order
                             .as_ref()
-                            .and_then(|order| order.error.as_ref())
+                            .and_then(|(order, _)| order.error.as_ref())
                             .map(ToString::to_string)
                             .unwrap_or_else(|| "unknown".into());
                         return Err(AcmeError::Order(format!("order failed: {detail}")).into());
@@ -1662,7 +1733,12 @@ impl AcmeClient {
                     Some("ready") => {
                         // Even an advertised-ready order may reject finalization
                         // again. Back off before every repeated CSR submission.
-                        tokio::time::sleep(interval).await;
+                        wait_for_poll(
+                            retry_after.unwrap_or(interval),
+                            deadline.saturating_duration_since(Instant::now()),
+                            "order",
+                        )
+                        .await?;
                         interval = (interval * 2).min(Duration::from_secs(30));
                         order = self
                             .finalize_order_inner(
@@ -1675,8 +1751,13 @@ impl AcmeClient {
                             .await?;
                         continue;
                     }
-                    Some("pending" | "processing") if polled => {
-                        tokio::time::sleep(interval).await;
+                    Some("pending" | "processing") if polled || retry_after.is_some() => {
+                        wait_for_poll(
+                            retry_after.unwrap_or(interval),
+                            deadline.saturating_duration_since(Instant::now()),
+                            "order",
+                        )
+                        .await?;
                         interval = (interval * 2).min(Duration::from_secs(30));
                     }
                     Some("pending" | "processing") => {}
@@ -1684,7 +1765,7 @@ impl AcmeClient {
                     Some(status) => {
                         let detail = order
                             .as_ref()
-                            .and_then(|order| order.error.as_ref())
+                            .and_then(|(order, _)| order.error.as_ref())
                             .map(ToString::to_string)
                             .unwrap_or_else(|| "unknown".into());
                         return Err(AcmeError::Order(format!(
@@ -1693,7 +1774,7 @@ impl AcmeClient {
                         .into());
                     }
                 }
-                let (current, _): (AcmeOrder, _) = self
+                let current: (AcmeOrder, _) = self
                     .acme_post_json(account_key, Some(account_url), order_url, None)
                     .await?;
                 order = Some(current);
@@ -1710,7 +1791,9 @@ impl AcmeClient {
 
     /// Poll an order URL until its status is `valid`, `invalid`, or the
     /// timeout expires. The total budget includes HTTP requests, nonce
-    /// retries, response bodies and backoff waits.
+    /// retries, response bodies and backoff waits. A positive `Retry-After`
+    /// on a nonterminal response replaces the next local backoff. If the
+    /// requested delay consumes the remaining budget, return a timeout.
     pub async fn poll_order(
         &self,
         account_key: &PrivateKey,
@@ -1743,7 +1826,7 @@ impl AcmeClient {
 
         loop {
             // POST-as-GET to the order URL.
-            let (order, _): (AcmeOrder, _) = self
+            let (order, headers): (AcmeOrder, _) = self
                 .acme_post_json(account_key, Some(account_url), order_url, None)
                 .await?;
 
@@ -1765,14 +1848,12 @@ impl AcmeClient {
                 }
             }
 
-            if started.elapsed().saturating_add(interval) > timeout {
-                return Err(crate::error::Error::Timeout(format!(
-                    "order polling timed out after {timeout:?} (last status: {})",
-                    order.status
-                )));
-            }
-
-            tokio::time::sleep(interval).await;
+            wait_for_poll(
+                headers.retry_after.unwrap_or(interval),
+                timeout.saturating_sub(started.elapsed()),
+                "order",
+            )
+            .await?;
             interval = std::cmp::min(interval * 2, max_interval);
         }
     }

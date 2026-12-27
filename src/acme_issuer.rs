@@ -1180,9 +1180,10 @@ impl AcmeIssuer {
 
         // Step 4: process each authorization.
         for authz_url in &order.authorizations {
-            let authz = client
-                .get_authorization(&account_key, &acct.location, authz_url)
+            let (authz, retry_after) = client
+                .get_authorization_with_retry(&account_key, &acct.location, authz_url)
                 .await?;
+            let fetched_at = Instant::now();
 
             // Skip already-valid authorizations (e.g. from cached validations).
             if authz.status == "valid" {
@@ -1260,15 +1261,23 @@ impl AcmeIssuer {
 
             // Tell the CA we are ready.
             let poll_result = async {
-                client
-                    .accept_challenge(&account_key, &acct.location, &challenge.url)
+                let (accepted, challenge_delay) = client
+                    .accept_challenge_with_retry(&account_key, &acct.location, &challenge.url)
                     .await?;
+                // Solver presentation and propagation already consumed some
+                // or all of the delay requested by the authorization URL.
+                let mut delay = retry_after.and_then(|d| d.checked_sub(fetched_at.elapsed()));
+                if matches!(accepted.status.as_str(), "pending" | "processing") {
+                    delay = delay.max(challenge_delay);
+                }
                 client
-                    .poll_authorization(
+                    .poll_authorization_after(
                         &account_key,
                         &acct.location,
                         authz_url,
-                        DEFAULT_AUTHZ_POLL_TIMEOUT,
+                        DEFAULT_AUTHZ_POLL_TIMEOUT
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                        delay,
                     )
                     .await
             }
