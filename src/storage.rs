@@ -363,6 +363,21 @@ pub fn safe_key(s: &str) -> String {
             out.push(ch);
         }
     }
+    // Filtering can bring two dots together. Use a deterministic component
+    // for degenerate and Windows device names on every platform.
+    let out = out.replace("..", "");
+    let base = out.split('.').next().unwrap_or_default();
+    if out.is_empty()
+        || out == "."
+        || out.ends_with('.')
+        || matches!(base, "con" | "prn" | "aux" | "nul")
+        || matches!(
+            base.as_bytes(),
+            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+        )
+    {
+        return format!("_certon-key-{}", storage_identity_hash(&s));
+    }
     out
 }
 
@@ -1075,6 +1090,18 @@ mod tests {
     fn safe_key_strips_slashes() {
         // Forward slashes are not word chars, so they get removed.
         assert_eq!(safe_key("c/foo"), "cfoo");
+    }
+
+    #[test]
+    fn safe_key_is_a_stable_nonempty_component() {
+        for input in [
+            "", ".", "./.", "A./.B", "con", "aux.json", "NUL", "LPT1", "com2.pem",
+        ] {
+            let key = safe_key(input);
+            assert!(!key.is_empty() && !key.contains("..") && !key.ends_with('.'));
+            assert_ne!(key, input.to_lowercase());
+            assert_eq!(key, safe_key(&key));
+        }
     }
 
     #[test]

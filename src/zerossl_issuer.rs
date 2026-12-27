@@ -422,21 +422,17 @@ impl ZeroSslIssuerBuilder {
     /// This method is `async` because it fetches EAB credentials from the
     /// ZeroSSL API using the provided API key.
     ///
-    /// # Panics
-    ///
-    /// Panics if `api_key` is empty or `storage` has not been provided.
-    ///
     /// # Errors
     ///
-    /// Returns an error if EAB credentials cannot be obtained from ZeroSSL.
+    /// Returns a configuration error for missing credentials or storage,
+    /// or an error if EAB credentials cannot be obtained from ZeroSSL.
     pub async fn build(self) -> Result<ZeroSslIssuer> {
-        assert!(
-            !self.api_key.is_empty(),
-            "ZeroSslIssuer requires an API key — call .api_key() on the builder"
-        );
-        let storage = self.storage.expect(
-            "ZeroSslIssuer requires a Storage implementation — call .storage() on the builder",
-        );
+        if self.api_key.trim().is_empty() {
+            return Err(Error::Config("ZeroSslIssuer requires an API key".into()));
+        }
+        let storage = self
+            .storage
+            .ok_or_else(|| Error::Config("ZeroSslIssuer requires storage".into()))?;
 
         // Fetch EAB credentials from ZeroSSL.
         let eab = fetch_eab_credentials(
@@ -616,6 +612,16 @@ mod tests {
         assert!(resp.eab_kid.is_none());
         assert!(resp.eab_hmac_key.is_none());
         assert!(resp.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn missing_builder_inputs_are_configuration_errors() {
+        for builder in [
+            ZeroSslIssuer::builder(),
+            ZeroSslIssuer::builder().api_key("key"),
+        ] {
+            assert!(matches!(builder.build().await, Err(Error::Config(_))));
+        }
     }
 
     #[test]
@@ -1455,6 +1461,9 @@ impl ZeroSslApiIssuer {
 
             let status = resp.status();
             if !status.is_success() {
+                if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
+                    return Err(self.validation_error(status, &serde_json::Value::Null));
+                }
                 // Provider bodies may echo credentials with arbitrary escaping.
                 // Only expose the status and structured error codes.
                 warn!(
@@ -1467,6 +1476,16 @@ impl ZeroSslApiIssuer {
 
             let cert_resp: ZeroSslCertResponse = zerossl_json(resp, "ZeroSSL status").await?;
 
+            if let Some(error) = &cert_resp.error {
+                return Err(self.validation_error(status, error));
+            }
+            if cert_resp
+                .success
+                .as_ref()
+                .is_some_and(|v| v.as_bool() != Some(true) && v.as_u64() != Some(1))
+            {
+                return Err(self.validation_error(status, &serde_json::Value::Null));
+            }
             match cert_resp.status.as_str() {
                 "issued" => {
                     info!(cert_id = cert_id, "ZeroSSL certificate has been issued");

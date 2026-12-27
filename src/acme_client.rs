@@ -849,7 +849,7 @@ pub struct AcmeClient {
     /// A cached replay nonce. The ACME server provides a new nonce with every
     /// response; we cache it here so we don't have to do a HEAD request
     /// before every POST.
-    nonce: Mutex<Option<String>>,
+    nonce: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Debug for AcmeClient {
@@ -953,7 +953,7 @@ impl AcmeClient {
             http,
             transport,
             directory,
-            nonce: Mutex::new(Some(nonce)),
+            nonce: Mutex::new(vec![nonce]),
         })
     }
 
@@ -967,12 +967,12 @@ impl AcmeClient {
     // -----------------------------------------------------------------------
 
     /// Obtain a fresh replay nonce. If a cached nonce is available, it is
-    /// returned (and the cache is cleared). Otherwise, a HEAD request is
+    /// removed and returned. Otherwise, a HEAD request is
     /// made to the `newNonce` URL.
     async fn get_nonce(&self) -> Result<String> {
         {
             let mut guard = self.nonce.lock().await;
-            if let Some(nonce) = guard.take() {
+            if let Some(nonce) = guard.pop() {
                 return Ok(nonce);
             }
         }
@@ -994,6 +994,16 @@ impl AcmeClient {
                 AcmeError::Nonce(format!("HEAD newNonce failed: {}", e.without_url()))
             })?;
 
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(AcmeError::RateLimited {
+                retry_after: parse_retry_after(resp.headers()),
+                message: "newNonce endpoint rate limited".into(),
+            }
+            .into());
+        }
+        if !resp.status().is_success() {
+            return Err(AcmeError::Nonce(format!("newNonce returned {}", resp.status())).into());
+        }
         extract_nonce(&resp).ok_or_else(|| {
             AcmeError::Nonce("no Replay-Nonce header in HEAD response".into()).into()
         })
@@ -1002,8 +1012,14 @@ impl AcmeClient {
     /// Store a nonce from a response for later reuse.
     async fn cache_nonce(&self, resp: &reqwest::Response) {
         if let Some(nonce) = extract_nonce(resp) {
-            let mut guard = self.nonce.lock().await;
-            *guard = Some(nonce);
+            self.remember_nonce(nonce).await;
+        }
+    }
+
+    async fn remember_nonce(&self, nonce: String) {
+        let mut nonces = self.nonce.lock().await;
+        if nonces.len() < 16 && !nonces.contains(&nonce) {
+            nonces.push(nonce);
         }
     }
 
@@ -1105,7 +1121,7 @@ impl AcmeClient {
                     && status.as_u16() == 400
                     && let Some(nonce) = response_nonce
                 {
-                    *self.nonce.lock().await = Some(nonce);
+                    self.remember_nonce(nonce).await;
                 }
 
                 if problem.as_ref().is_some_and(|problem| {
@@ -2013,6 +2029,13 @@ impl AcmeClient {
 
         let status = resp.status();
         if !status.is_success() {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err(AcmeError::RateLimited {
+                    retry_after: parse_retry_after(resp.headers()),
+                    message: "ARI endpoint rate limited".into(),
+                }
+                .into());
+            }
             let _body = read_body_limited(resp, MAX_ERROR_BODY_BYTES, "ACME ARI error")
                 .await
                 .map_err(|e| AcmeError::Certificate(e.to_string()))?;
@@ -2165,6 +2188,11 @@ fn extract_nonce(resp: &reqwest::Response) -> Option<String> {
     resp.headers()
         .get("replay-nonce")
         .and_then(|v: &HeaderValue| v.to_str().ok())
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
         .map(|s| s.to_owned())
 }
 

@@ -200,8 +200,8 @@ struct DerTlv<'a> {
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Maximum OCSP response size we are willing to accept (10 MiB).
-const MAX_OCSP_RESPONSE_SIZE: usize = 10 * 1024 * 1024;
+/// Leave space for status framing and other TLS certificate extensions.
+const MAX_OCSP_RESPONSE_SIZE: usize = 60 * 1024;
 
 /// Content-Type header value for OCSP requests.
 const OCSP_REQUEST_CONTENT_TYPE: &str = "application/ocsp-request";
@@ -690,6 +690,9 @@ pub(crate) async fn parse_ocsp_response_for_cert_chain(
     data: &[u8],
     chain: &[rustls::pki_types::CertificateDer<'static>],
 ) -> Result<OcspResponse> {
+    if data.len() > MAX_OCSP_RESPONSE_SIZE {
+        return Err(CertError::OcspFailed("OCSP response exceeds staple size limit".into()).into());
+    }
     if chain.is_empty() {
         return Err(CertError::OcspFailed("certificate chain is empty".into()).into());
     }
