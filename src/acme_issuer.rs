@@ -5,7 +5,7 @@
 //! to obtain TLS certificates from an ACME-compatible Certificate Authority
 //! such as Let's Encrypt.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,22 +19,63 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::rate_limiter::RateLimiter;
 
-/// Per-CA rate limiters, keyed by `"{ca_url},{email}"`.
-///
-/// Each unique CA+email pair gets its own rate limiter so that issuance
-/// requests are throttled per account without different accounts blocking
-/// each other.
-static CA_RATE_LIMITERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<RateLimiter>>>> =
-    std::sync::OnceLock::new();
+const CA_RATE_WINDOW: Duration = Duration::from_secs(10);
+const CA_REAP_BATCH: usize = 8;
 
-/// Return (or create) the per-CA rate limiter for the given key.
+/// One queue record per CA/account, regardless of how often it is used.
+/// Recheck in insertion order, at most once per window per entry. A burst
+/// of new accounts cannot turn the next lookup into a full registry scan.
+#[derive(Default)]
+struct CaRateLimiters {
+    limiters: HashMap<Arc<str>, Arc<RateLimiter>>,
+    checks: VecDeque<(Instant, Arc<str>)>,
+}
+
+impl CaRateLimiters {
+    fn get(&mut self, ca_url: &str, email: &str) -> Arc<RateLimiter> {
+        let now = Instant::now();
+        for _ in 0..CA_REAP_BATCH {
+            let Some((_, key)) = self.checks.pop_front_if(|(checked, _)| {
+                now.saturating_duration_since(*checked) >= CA_RATE_WINDOW
+            }) else {
+                break;
+            };
+            // A caller may still be waiting, or may record a new event
+            // long after its lookup. Only inspect an exclusively owned
+            // limiter, and use its actual event history for the cutoff.
+            if self
+                .limiters
+                .get_mut(&key)
+                .and_then(Arc::get_mut)
+                .is_some_and(|limiter| limiter.window_is_empty(now))
+            {
+                self.limiters.remove(&key);
+            } else {
+                self.checks.push_back((now, key));
+            }
+        }
+
+        let key = format!("{ca_url},{email}");
+        if let Some(limiter) = self.limiters.get(key.as_str()) {
+            return Arc::clone(limiter);
+        }
+
+        let key: Arc<str> = key.into();
+        let limiter = Arc::new(RateLimiter::new(10, CA_RATE_WINDOW));
+        self.checks.push_back((now, Arc::clone(&key)));
+        self.limiters.insert(key, Arc::clone(&limiter));
+        limiter
+    }
+}
+
+/// Throttle issuance independently for each CA and account.
 fn get_ca_rate_limiter(ca_url: &str, email: &str) -> Arc<RateLimiter> {
-    let map_mutex = CA_RATE_LIMITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let key = format!("{},{}", ca_url, email);
-    let mut map = map_mutex.lock().unwrap_or_else(|error| error.into_inner());
-    map.entry(key)
-        .or_insert_with(|| Arc::new(RateLimiter::new(10, Duration::from_secs(10))))
-        .clone()
+    static LIMITERS: std::sync::LazyLock<std::sync::Mutex<CaRateLimiters>> =
+        std::sync::LazyLock::new(Default::default);
+    LIMITERS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(ca_url, email)
 }
 
 use crate::account::{
@@ -1648,6 +1689,64 @@ mod account_identity_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ca_limiter_preserves_events_recorded_after_lookup() {
+        let mut registry = CaRateLimiters::default();
+        let limiter = registry.get("ca", "late");
+        tokio::time::advance(Duration::from_secs(9)).await;
+        for _ in 0..10 {
+            assert!(limiter.try_allow_sync());
+        }
+        drop(limiter);
+
+        // The entry is old enough for inspection, but the events are not.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!registry.get("ca", "late").try_allow_sync());
+        assert!(registry.get("other", "late").try_allow_sync());
+        assert!(registry.get("ca", "other").try_allow_sync());
+        tokio::time::advance(CA_RATE_WINDOW).await;
+        registry.get("ca", "fresh");
+        assert_eq!(registry.limiters.len(), 1);
+        assert_eq!(registry.checks.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ca_limiter_keeps_active_handles_and_waiters_after_expiry() {
+        let mut registry = CaRateLimiters::default();
+        let active = registry.get("ca", "active");
+        let full = registry.get("ca", "waiting");
+        for _ in 0..10 {
+            assert!(full.try_allow_sync());
+        }
+        // Keep only the suspended waiter and the registry's reference.
+        let mut waiting = std::pin::pin!(async move { full.wait().await });
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut context).is_pending());
+
+        tokio::time::advance(CA_RATE_WINDOW).await;
+        assert!(Arc::ptr_eq(&active, &registry.get("ca", "active")));
+        let same = registry.get("ca", "waiting");
+        assert_eq!(waiting.await, CA_RATE_WINDOW);
+        for _ in 0..9 {
+            assert!(same.try_allow_sync());
+        }
+        assert!(!same.try_allow_sync());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ca_limiter_reclaims_churn_in_bounded_batches() {
+        let mut registry = CaRateLimiters::default();
+        for i in 0..3 * CA_REAP_BATCH {
+            registry.get("ca", &i.to_string());
+        }
+        tokio::time::advance(CA_RATE_WINDOW).await;
+        for remaining in [2, 1, 0] {
+            registry.get("ca", "current");
+            assert_eq!(registry.limiters.len(), remaining * CA_REAP_BATCH + 1);
+            assert_eq!(registry.checks.len(), registry.limiters.len());
+        }
+    }
 
     #[test]
     fn test_issuer_key_lets_encrypt() {

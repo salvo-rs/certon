@@ -116,6 +116,16 @@ impl RateLimiter {
         self.changed.send_replace(());
     }
 
+    /// An exclusively owned limiter can be discarded once even its most
+    /// recent event has fallen outside the current sliding window.
+    pub(crate) fn window_is_empty(&mut self, now: Instant) -> bool {
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        inner
+            .events
+            .back()
+            .is_none_or(|last| now.saturating_duration_since(*last) >= inner.window)
+    }
+
     /// Wait until the rate limit permits the next event.
     ///
     /// If the sliding window already contains `max_events` events, this
