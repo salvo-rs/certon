@@ -911,6 +911,7 @@ impl TlsAlpn01Solver {
         if handle.is_some() {
             return Ok(());
         }
+        let builder = crate::crypto::try_tls_server_builder()?;
         let (listeners, addr) = bind_challenge_listeners(self.listen_host.as_deref(), self.port)
             .await
             .map_err(|e| {
@@ -919,11 +920,10 @@ impl TlsAlpn01Solver {
                     self.port
                 ))
             })?;
-        crate::install_default_crypto_provider();
         let resolver = ChallengeCertResolver {
             challenges: Arc::clone(&self.challenges),
         };
-        let mut config = crate::crypto::tls_server_builder()
+        let mut config = builder
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(resolver));
         config.alpn_protocols = vec![ACME_TLS_ALPN_PROTOCOL.to_vec()];
