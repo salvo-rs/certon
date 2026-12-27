@@ -703,7 +703,21 @@ pub(crate) async fn migrate_contact_account(
 /// An empty normalized email produces no contact. The literal `"default"` is
 /// an explicit value, not a placeholder for no email; use an empty string for
 /// that case. Callers must choose an address supported by their CA.
+///
+/// Only [`KeyType::EcdsaP256`] is supported for ACME account signatures
+/// (ES256). The key type of the certificate being issued is independent.
+///
+/// # Errors
+///
+/// Returns an account error before generating a key if the requested type
+/// cannot be used for ACME signing. Key generation and encoding can also fail.
 pub fn new_account(email: &str, key_type: KeyType) -> Result<AcmeAccount> {
+    if key_type != KeyType::EcdsaP256 {
+        return Err(AcmeError::Account(format!(
+            "ACME account signing requires ECDSA P-256 (ES256), requested {key_type}"
+        ))
+        .into());
+    }
     let private_key = generate_private_key(key_type)?;
     let private_key_pem = encode_private_key_pem(&private_key)?;
 
@@ -728,6 +742,8 @@ pub fn new_account(email: &str, key_type: KeyType) -> Result<AcmeAccount> {
 /// Returns a tuple of `(account, is_new)` where `is_new` is `true` when a
 /// fresh account was created (the caller is responsible for registering it
 /// with the CA and then saving it via [`save_account`]).
+/// The key type is used only when creating an account, subject to the
+/// signing restriction in [`new_account`].
 pub async fn get_or_create_account(
     storage: &dyn Storage,
     ca_url: &str,
@@ -1516,6 +1532,24 @@ mod tests {
     }
 
     // -- new_account -------------------------------------------------------
+
+    #[test]
+    fn new_account_rejects_unsupported_signing_keys() {
+        for key_type in [
+            KeyType::EcdsaP384,
+            KeyType::EcdsaP521,
+            KeyType::Ed25519,
+            #[cfg(any(feature = "rsa-keys", feature = "aws-lc-rsa-keys"))]
+            KeyType::Rsa2048,
+        ] {
+            let err = new_account("user@example.com", key_type).unwrap_err();
+            assert!(matches!(
+                err,
+                crate::Error::Acme(AcmeError::Account(message))
+                    if message.contains("P-256") && message.contains(&key_type.to_string())
+            ));
+        }
+    }
 
     #[test]
     fn new_account_with_email() {
