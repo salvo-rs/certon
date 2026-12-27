@@ -43,6 +43,16 @@ fn create_response() -> serde_json::Value {
 
 impl Api {
     async fn start(create: String, status: u16, challenge: String, chunked: bool) -> Self {
+        Self::start_with_stall(create, status, challenge, chunked, None).await
+    }
+
+    async fn start_with_stall(
+        create: String,
+        status: u16,
+        challenge: String,
+        chunked: bool,
+        stall_at: Option<&'static str>,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -106,6 +116,19 @@ impl Api {
                     path: path.clone(),
                     form: form.clone(),
                 });
+                if stall_at == Some(path.as_str()) {
+                    // Pause only once the request has reached the loopback server.
+                    // Tokio can now advance to the first outstanding timeout.
+                    tokio::time::pause();
+                    let _ = stopped.await;
+                    break;
+                }
+                if stall_at.is_some() && path == "/certificates" {
+                    // Spend part of the shared budget before validation begins.
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(10)).await;
+                    tokio::time::resume();
+                }
                 let (status, body) = match path.as_str() {
                     "/certificates" => {
                         let csr = pem::parse(&form["certificate_csr"]).unwrap();
@@ -217,6 +240,62 @@ fn assert_email_form(requests: &[Request]) {
     assert_eq!(requests[1].form.len(), 2);
     assert_eq!(requests[1].form["validation_method"], "EMAIL");
     assert_eq!(requests[1].form["validation_email"], EMAILS.join(","));
+}
+
+#[tokio::test]
+async fn zero_issuance_timeout_sends_no_requests() {
+    let api = Api::start(create_response().to_string(), 200, String::new(), false).await;
+    let directory = tempfile::tempdir().unwrap();
+    let result = api
+        .issuer(directory.path())
+        .with_cert_obtain_timeout(Duration::ZERO)
+        .issue(&[], &domains())
+        .await;
+    assert!(matches!(result, Err(Error::Timeout(_))));
+    assert!(api.finish().await.is_empty());
+}
+
+#[tokio::test]
+async fn issuance_deadline_and_request_timeout_apply_whichever_expires_first() {
+    for (path, seconds, expected, count) in [
+        ("/certificates", 5, "issuance exceeded", 1),
+        (
+            "/certificates",
+            60,
+            "create ZeroSSL certificate timed out",
+            1,
+        ),
+        // Creation takes 10 seconds. The remaining 25 seconds must expire
+        // before the download's independent 30-second request timeout.
+        (
+            "/certificates/certificate-id/download/return",
+            35,
+            "issuance exceeded",
+            4,
+        ),
+    ] {
+        let api = Api::start_with_stall(
+            create_response().to_string(),
+            200,
+            serde_json::json!({"success": true}).to_string(),
+            false,
+            Some(path),
+        )
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let result = api
+            .issuer(directory.path())
+            .with_cert_obtain_timeout(Duration::from_secs(seconds))
+            .issue(&[], &domains())
+            .await;
+        tokio::time::resume();
+        let Err(Error::Timeout(message)) = result else {
+            panic!("expected a timeout at {path}");
+        };
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains(API_KEY));
+        assert_eq!(api.finish().await.len(), count);
+    }
 }
 
 #[tokio::test]

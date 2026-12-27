@@ -294,6 +294,25 @@ let manager = CertManager::builder()
     .build();
 ```
 
+For email validation through the ZeroSSL REST API, configure a recipient for
+each domain and choose an overall time limit that allows for manual approval.
+
+```rust
+use certon::{FileStorage, ZeroSslApiIssuer};
+use std::{sync::Arc, time::Duration};
+
+let issuer = ZeroSslApiIssuer::new("your-zerossl-api-key", Arc::new(FileStorage::default()))
+    .with_validation_email("example.com", "admin@example.com")?
+    .with_poll_interval(Duration::from_secs(10))
+    .with_cert_obtain_timeout(Duration::from_secs(900));
+```
+
+The 15-minute limit in this example covers key and CSR generation, certificate
+creation, email validation, polling and download together. By default there is
+no overall deadline. Each HTTP request still has a 30-second timeout, and the
+issuer polls at most 120 times with a default interval of 5 seconds. A local
+timeout does not cancel a pending order at ZeroSSL.
+
 ### Custom Storage Backend
 
 Implement the `Storage` trait to use databases, Redis, S3, or any other persistence layer. All instances sharing the same storage are considered part of the same cluster.
