@@ -96,7 +96,7 @@ fn zerossl_request_error(action: &str, e: reqwest::Error) -> Error {
 // ---------------------------------------------------------------------------
 
 /// Response from the ZeroSSL EAB credentials API.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct EabCredentialsResponse {
     /// Whether the request succeeded.
     #[serde(default, deserialize_with = "deserialize_eab_success")]
@@ -274,14 +274,16 @@ async fn fetch_eab_credentials(
         ));
     }
 
-    let body =
+    let body = Zeroizing::new(
         crate::http::read_body_limited(resp, crate::http::MAX_JSON_BODY_BYTES, "ZeroSSL EAB")
-            .await?;
+            .await?,
+    );
     // Serde diagnostics can quote a malformed field value. Never echo an EAB
     // response: it can contain both the account binding and the API key.
-    let eab_resp: EabCredentialsResponse = serde_json::from_slice(&body)
+    let mut eab_resp: EabCredentialsResponse = serde_json::from_slice(&body)
         .map_err(|_| Error::Other("failed to parse ZeroSSL EAB JSON response".into()))?;
 
+    let encoded = eab_resp.eab_hmac_key.take().map(Zeroizing::new);
     if !eab_resp.success || eab_resp.error.is_some() {
         return Err(zerossl_failure(
             "ZeroSSL EAB request failed",
@@ -293,8 +295,7 @@ async fn fetch_eab_credentials(
         .eab_kid
         .filter(|kid| !kid.is_empty())
         .ok_or_else(|| Error::Other("ZeroSSL EAB response missing eab_kid".to_owned()))?;
-    let hmac_key_b64 = eab_resp
-        .eab_hmac_key
+    let hmac_key_b64 = encoded
         .ok_or_else(|| Error::Other("ZeroSSL EAB response missing eab_hmac_key".to_owned()))?;
 
     // The HMAC key from ZeroSSL is Base64URL-encoded.
@@ -302,7 +303,7 @@ async fn fetch_eab_credentials(
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     let hmac_key = URL_SAFE_NO_PAD
-        .decode(&hmac_key_b64)
+        .decode(hmac_key_b64.as_bytes())
         .map_err(|e| Error::Other(format!("failed to decode ZeroSSL HMAC key: {e}")))?;
     if hmac_key.is_empty() {
         return Err(Error::Other(

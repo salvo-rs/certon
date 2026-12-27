@@ -21,6 +21,7 @@ struct Plan {
     bad_nonce: bool,
     stalled: bool,
     stalled_order: bool,
+    authorization_status: &'static str,
     finalized_status: &'static str,
 }
 impl Plan {
@@ -32,6 +33,7 @@ impl Plan {
             bad_nonce: false,
             stalled: false,
             stalled_order: false,
+            authorization_status: "pending",
             finalized_status: "valid",
         }
     }
@@ -163,7 +165,7 @@ impl Server {
                         if challenged {
                             json!({"status": "valid", "identifier": {"type": "dns", "value": "order.example.com"}})
                         } else {
-                            json!({"status": "pending", "identifier": {"type": "dns", "value": "order.example.com"}, "challenges": [{"type": "http-01", "url": format!("{base}/challenge"), "token": "validtoken"}]})
+                            json!({"status": plan.authorization_status, "identifier": {"type": "dns", "value": "order.example.com"}, "challenges": [{"type": "http-01", "url": format!("{base}/challenge"), "token": "validtoken"}]})
                         }.to_string()
                     }
                     "/challenge" => {
@@ -307,6 +309,35 @@ fn once(server: &Server, probe: &Probe) {
             .skip(1)
             .all(|header| header["kid"] == account)
     );
+}
+
+#[tokio::test]
+async fn expired_authorization_never_reaches_the_challenge_solver() {
+    let server = Server::new(Plan {
+        authorization_status: "expired",
+        ..Plan::ready()
+    })
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Probe::default());
+    let issuer = issuer(
+        &server,
+        Arc::new(FileStorage::new(directory.path())),
+        probe.clone(),
+        Duration::from_secs(10),
+    );
+    let result = issuer
+        .issue_for_domains(&["order.example.com".into()])
+        .await;
+    assert!(matches!(
+        result,
+        Err(certon::Error::Acme(
+            certon::error::AcmeError::Authorization(_)
+        ))
+    ));
+    assert_eq!(server.count("/authz"), 1);
+    assert_eq!(probe.present.load(Ordering::SeqCst), 0);
+    assert_eq!(server.count("/challenge"), 0);
 }
 
 #[tokio::test]

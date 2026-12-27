@@ -31,7 +31,7 @@ static CA_RATE_LIMITERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Ar
 fn get_ca_rate_limiter(ca_url: &str, email: &str) -> Arc<RateLimiter> {
     let map_mutex = CA_RATE_LIMITERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     let key = format!("{},{}", ca_url, email);
-    let mut map = map_mutex.lock().unwrap();
+    let mut map = map_mutex.lock().unwrap_or_else(|error| error.into_inner());
     map.entry(key)
         .or_insert_with(|| Arc::new(RateLimiter::new(10, Duration::from_secs(10))))
         .clone()
@@ -659,9 +659,15 @@ impl AcmeIssuerBuilder {
     ///
     /// Panics if no `storage` has been provided.
     pub fn build(self) -> AcmeIssuer {
-        let storage = self.storage.expect(
-            "AcmeIssuer requires a Storage implementation — call .storage() on the builder",
-        );
+        self.try_build()
+            .expect("AcmeIssuer requires a Storage implementation — call .storage() on the builder")
+    }
+
+    /// Build an issuer, reporting missing storage as a configuration error.
+    pub fn try_build(self) -> Result<AcmeIssuer> {
+        let storage = self
+            .storage
+            .ok_or_else(|| Error::Config("AcmeIssuer requires storage".into()))?;
 
         let http01_solver = self.http01_solver.or_else(|| {
             if !self.disable_http_challenge
@@ -693,7 +699,7 @@ impl AcmeIssuerBuilder {
             }
         });
 
-        AcmeIssuer {
+        Ok(AcmeIssuer {
             test_ca: self.test_ca.unwrap_or_else(|| {
                 if self.ca == DEFAULT_CA && self.external_account.is_none() {
                     DEFAULT_TEST_CA.to_owned()
@@ -729,7 +735,7 @@ impl AcmeIssuerBuilder {
             test_client: Mutex::new(None),
             account: Mutex::new(None),
             test_account: Mutex::new(None),
-        }
+        })
     }
 }
 
@@ -1144,6 +1150,14 @@ impl AcmeIssuer {
                     "authorization already valid, skipping"
                 );
                 continue;
+            }
+
+            if authz.status != "pending" {
+                return Err(AcmeError::Authorization(format!(
+                    "cannot present a challenge for an authorization with status {}",
+                    authz.status
+                ))
+                .into());
             }
 
             // Select challenge.
@@ -1685,7 +1699,20 @@ mod tests {
 
     #[test]
     fn custom_ca_fallback_requires_explicit_configuration() {
+        assert!(matches!(
+            AcmeIssuer::builder().try_build(),
+            Err(Error::Config(_))
+        ));
         let storage = Arc::new(crate::FileStorage::new("unused"));
+        let bound = AcmeIssuer::builder()
+            .external_account(ExternalAccountBinding {
+                kid: "account".into(),
+                hmac_key: vec![42],
+            })
+            .storage(storage.clone())
+            .try_build()
+            .unwrap();
+        assert_eq!(bound.test_ca, bound.ca);
         let issuer = AcmeIssuer::builder()
             .storage(storage.clone())
             .ca("https://private.example")

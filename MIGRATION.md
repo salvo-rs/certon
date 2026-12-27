@@ -1,5 +1,17 @@
 # Upgrading certon
 
+## Issuer and storage changes
+
+- Include a wildcard arm when matching `KeyType`. Its RSA variants depend on
+  the features selected across the dependency graph.
+- Only the default CA without external account binding implicitly uses
+  Let's Encrypt staging. Use `.test_ca(...)` to opt into a trusted alternative.
+- Use `AcmeIssuer::builder().try_build()` for fallible configuration.
+  Applications that already serve HTTP challenges should use
+  `EmbeddedHttp01Solver`. The standalone solver reports bind failures.
+- Empty, trailing-dot and reserved device components now use a hashed storage
+  name. Check any custom keys using these spellings before upgrading.
+
 ## Timestamps and durations use `jiff`
 
 Public certificate, OCSP, ARI, and storage metadata timestamps (`Certificate::not_before`,
