@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.0 — 2026-12-27
+
+### Breaking changes
+
+- `KeyType` is now non-exhaustive. Add a wildcard arm when matching it.
+  Unsupported ACME account keys are rejected before generation. (#130)
+
+### Added and fixed
+
+- Add fallible issuer and TLS configuration builders and an optional timeout
+  for the entire ZeroSSL REST issuance operation. (#125, #128, #132)
+- Preserve forced renewal requests, respect issuer retry windows and ACME
+  Retry-After hints, and report stalled OCSP work. (#122–#125, #129)
+- Distinguish long SAN sets and verify certificate identities when reading
+  legacy storage entries. (#126)
+- Reclaim idle ACME account rate limiters in bounded batches. (#131)
+
 ## 0.7.0 — 2026-12-18
 
 ### Breaking changes
