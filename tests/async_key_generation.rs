@@ -47,22 +47,36 @@ async fn async_manager_obtain_prepares_a_real_rsa_csr() {
 }
 
 #[tokio::test]
-async fn async_account_creation_prepares_and_reloads_a_real_rsa_key() {
+async fn account_creation_rejects_rsa_and_reloads_the_existing_p256_key() {
     let directory = tempfile::tempdir().unwrap();
     let storage = FileStorage::new(directory.path());
     let ca = "https://ca.example/directory";
-    let (mut account, created) =
+    let error =
         certon::account::get_or_create_account(&storage, ca, "user@example.com", KeyType::Rsa2048)
             .await
-            .unwrap();
+            .unwrap_err();
+    assert!(matches!(
+        error,
+        certon::Error::Acme(certon::error::AcmeError::Account(_))
+    ));
+
+    let (mut account, created) = certon::account::get_or_create_account(
+        &storage,
+        ca,
+        "user@example.com",
+        KeyType::EcdsaP256,
+    )
+    .await
+    .unwrap();
     assert!(created);
     let key = certon::crypto::decode_private_key_pem(&account.private_key_pem).unwrap();
-    assert_eq!(key.key_type(), KeyType::Rsa2048);
+    assert_eq!(key.key_type(), KeyType::EcdsaP256);
     account.status = "valid".into();
     account.location = "https://ca.example/account/1".into();
     certon::account::save_account(&storage, ca, &account)
         .await
         .unwrap();
+    // A creation preference must never replace an existing account key.
     let (reloaded, created) =
         certon::account::get_or_create_account(&storage, ca, "user@example.com", KeyType::Rsa2048)
             .await
