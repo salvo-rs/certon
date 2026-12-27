@@ -49,6 +49,9 @@ jobs:
       - name: check release build
         run: cargo check --locked --all --bins --examples --tests --release
 
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
       - name: Cargo test
         timeout-minutes: 40
         run: cargo test --locked --all --all-features --no-fail-fast -- --nocapture

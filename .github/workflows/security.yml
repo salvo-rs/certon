@@ -12,7 +12,6 @@ on:
       - 'deny*.toml'
       - 'SECURITY.md'
       - '.github/workflows/security.yml'
-      - '.github/scripts/check-rsa-exception.py'
   push:
     branches: [main]
     paths:
@@ -22,7 +21,6 @@ on:
       - 'deny*.toml'
       - 'SECURITY.md'
       - '.github/workflows/security.yml'
-      - '.github/scripts/check-rsa-exception.py'
   schedule:
     - cron: '23 3 * * 1'
   workflow_dispatch:
