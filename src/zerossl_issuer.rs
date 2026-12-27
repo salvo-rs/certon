@@ -647,6 +647,7 @@ mod tests {
         assert_eq!(issuer.validity_days, 90);
         assert_eq!(issuer.key_type, KeyType::EcdsaP256);
         assert_eq!(issuer.poll_interval, Duration::from_secs(5));
+        assert_eq!(issuer.cert_obtain_timeout, None);
     }
 
     #[test]
@@ -655,10 +656,12 @@ mod tests {
         let issuer = ZeroSslApiIssuer::new("test_key", storage)
             .with_validity_days(365)
             .with_key_type(KeyType::EcdsaP384)
-            .with_poll_interval(Duration::from_secs(10));
+            .with_poll_interval(Duration::from_secs(10))
+            .with_cert_obtain_timeout(Duration::from_secs(900));
         assert_eq!(issuer.validity_days, 365);
         assert_eq!(issuer.key_type, KeyType::EcdsaP384);
         assert_eq!(issuer.poll_interval, Duration::from_secs(10));
+        assert_eq!(issuer.cert_obtain_timeout, Some(Duration::from_secs(900)));
     }
 
     #[test]
@@ -1036,6 +1039,7 @@ struct ZeroSslDownloadResponse {
 /// let issuer = ZeroSslApiIssuer::new("your-api-key", storage)
 ///     .with_validity_days(90)
 ///     .with_key_type(KeyType::EcdsaP256)
+///     .with_cert_obtain_timeout(std::time::Duration::from_secs(600))
 ///     .with_validation_email("example.com", "admin@example.com")?;
 /// # Ok::<(), certon::Error>(())
 /// ```
@@ -1050,6 +1054,8 @@ pub struct ZeroSslApiIssuer {
     key_type: KeyType,
     /// Interval between status polls.
     poll_interval: Duration,
+    /// Optional budget shared by all issuance steps.
+    cert_obtain_timeout: Option<Duration>,
     /// Explicit per-domain recipients; never inferred from administrative names.
     validation_emails: BTreeMap<String, String>,
     #[cfg(test)]
@@ -1063,6 +1069,7 @@ impl std::fmt::Debug for ZeroSslApiIssuer {
             .field("validity_days", &self.validity_days)
             .field("key_type", &self.key_type)
             .field("poll_interval", &self.poll_interval)
+            .field("cert_obtain_timeout", &self.cert_obtain_timeout)
             .finish()
     }
 }
@@ -1077,6 +1084,7 @@ impl ZeroSslApiIssuer {
             storage,
             key_type: KeyType::EcdsaP256,
             poll_interval: DEFAULT_POLL_INTERVAL,
+            cert_obtain_timeout: None,
             validation_emails: BTreeMap::new(),
             #[cfg(test)]
             revocation_origin: None,
@@ -1098,6 +1106,19 @@ impl ZeroSslApiIssuer {
     /// Set the poll interval for checking certificate status (default 5s).
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
+        self
+    }
+
+    /// Limit each call to [`CertIssuer::issue`] from key and CSR generation
+    /// through certificate creation, email approval, polling and download.
+    ///
+    /// By default there is no overall deadline. The 30-second HTTP request
+    /// timeout and 120-poll limit still apply independently. Allow enough time
+    /// for email approval and adjust [`Self::with_poll_interval`] if needed.
+    /// Zero returns [`Error::Timeout`] before sending a request. Timing out
+    /// stops waiting locally and does not cancel an order at ZeroSSL.
+    pub fn with_cert_obtain_timeout(mut self, timeout: Duration) -> Self {
+        self.cert_obtain_timeout = Some(timeout);
         self
     }
 
@@ -1540,27 +1561,8 @@ impl ZeroSslApiIssuer {
         info!(cert_id = cert_id, "downloaded ZeroSSL certificate");
         Ok(full_chain)
     }
-}
 
-// ---------------------------------------------------------------------------
-// CertIssuer trait for ZeroSslApiIssuer
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-#[path = "zerossl_issuer/email_validation_tests.rs"]
-mod email_validation_tests;
-
-#[async_trait]
-impl CertIssuer for ZeroSslApiIssuer {
-    /// Issue a certificate using ZeroSSL's REST API.
-    ///
-    /// The flow is:
-    /// 1. Generate a private key and CSR (if `csr_der` is empty) or use the provided CSR.
-    /// 2. Create the certificate via the ZeroSSL API.
-    /// 3. Initiate email-based domain validation.
-    /// 4. Poll until the certificate is issued.
-    /// 5. Download and return the certificate chain.
-    async fn issue(&self, csr_der: &[u8], domains: &[String]) -> Result<IssuedCertificate> {
+    async fn issue_inner(&self, csr_der: &[u8], domains: &[String]) -> Result<IssuedCertificate> {
         if domains.is_empty() {
             return Err(Error::Other("at least one domain is required".to_owned()));
         }
@@ -1603,6 +1605,34 @@ impl CertIssuer for ZeroSslApiIssuer {
             private_key_pem,
             metadata,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CertIssuer trait for ZeroSslApiIssuer
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "zerossl_issuer/email_validation_tests.rs"]
+mod email_validation_tests;
+
+#[async_trait]
+impl CertIssuer for ZeroSslApiIssuer {
+    /// Issue a certificate using ZeroSSL's REST API, generating a key and CSR
+    /// if `csr_der` is empty. See [`Self::with_cert_obtain_timeout`].
+    async fn issue(&self, csr_der: &[u8], domains: &[String]) -> Result<IssuedCertificate> {
+        let issuance = self.issue_inner(csr_der, domains);
+        let Some(timeout) = self.cert_obtain_timeout else {
+            return issuance.await;
+        };
+        let elapsed =
+            || Error::Timeout(format!("ZeroSSL certificate issuance exceeded {timeout:?}"));
+        if timeout.is_zero() {
+            return Err(elapsed());
+        }
+        tokio::time::timeout(timeout, issuance)
+            .await
+            .map_err(|_| elapsed())?
     }
 
     fn issuer_key(&self) -> String {
