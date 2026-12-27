@@ -1777,6 +1777,7 @@ pub async fn clean_storage(
         let Some((issuer, folder)) = crate::storage::certificate_site_parts(&physical_site) else {
             continue;
         };
+        let mut full_name = None;
         let safe_name = match crate::storage::load_certificate_snapshot_from_site(
             storage,
             &physical_site,
@@ -1785,16 +1786,23 @@ pub async fn clean_storage(
         .await
         {
             Ok(resource) => {
-                let safe_name = crate::storage::safe_key(&resource.names_key());
-                let canonical =
-                    crate::storage::certificate_site_prefix_from_safe_name(&issuer, &safe_name);
-                if physical_site != canonical && folder != safe_name {
+                let name = resource.names_key();
+                let safe_name = crate::storage::safe_key(&name);
+                let previous = crate::storage::truncated_names_key(&name);
+                if !crate::storage::certificate_sites(&issuer, &name).contains(&physical_site)
+                    && !previous.is_some_and(|old| {
+                        crate::storage::certificate_sites(&issuer, old).contains(&physical_site)
+                    })
+                {
                     continue;
+                }
+                if previous.is_some() {
+                    full_name = Some(name);
                 }
                 safe_name
             }
             Err(crate::Error::Storage(crate::error::StorageError::NotFound(_)))
-                if !folder.contains('/') =>
+                if !folder.contains('/') && !folder.ends_with("_trunc") =>
             {
                 folder.to_owned()
             }
@@ -1805,22 +1813,24 @@ pub async fn clean_storage(
         let canonical = crate::storage::certificate_site_prefix_from_safe_name(&issuer, &safe_name);
         groups
             .entry(canonical)
-            .or_insert_with(|| (issuer.to_owned(), safe_name));
+            .or_insert_with(|| (issuer.to_owned(), full_name.unwrap_or(safe_name)));
     }
 
-    for (site, (issuer, domain)) in groups {
-        let physical_sites = crate::storage::certificate_sites(&issuer, &domain);
+    for (site, (issuer, lookup)) in groups {
+        let physical_sites = crate::storage::certificate_sites(&issuer, &lookup);
+        let domain = crate::storage::safe_key(&lookup);
         let snapshots: Vec<_> = physical_sites
             .iter()
             .map(|site| crate::storage::site_snapshot_key_from_prefix(site))
             .collect();
-        let cert_pem = match crate::storage::load_certificate(storage, &issuer, &domain).await {
+        let cert_pem = match crate::storage::load_certificate(storage, &issuer, &lookup).await {
             Ok(mut resource) => {
                 if crate::storage::safe_key(&resource.names_key()) != domain {
                     continue;
                 }
                 std::mem::take(&mut resource.certificate_pem)
             }
+            Err(_) if crate::storage::truncated_names_key(&lookup).is_some() => continue,
             Err(_) => {
                 // A prior cleanup may have removed the legacy sidecars before
                 // .crt deletion failed. Retry from that cert only after proving
@@ -1889,6 +1899,15 @@ pub async fn clean_storage(
         };
 
         if !retention_has_elapsed(not_after, options.expired_cert_grace_period, now) {
+            continue;
+        }
+
+        if let Err(error) = crate::storage::remove_truncated_assets(storage, &issuer, &lookup).await
+        {
+            warn!(site, error = %error, "clean_storage: failed to remove old SAN assets");
+            continue;
+        }
+        if lookup.ends_with("_trunc") {
             continue;
         }
 
