@@ -134,6 +134,10 @@ impl CertStore for KeyValueCertStore {
     async fn remove(&self, issuer: &str, domain: &str) -> Result<()> {
         // Delete legacy entries first so a failed removal cannot resurrect an
         // older resource when the current snapshot disappears.
+        crate::storage::remove_truncated_assets(self.storage.as_ref(), issuer, domain).await?;
+        if domain.ends_with("_trunc") {
+            return Ok(());
+        }
         for key in certificate_storage_keys(issuer, domain) {
             match self.storage.delete(&key).await {
                 Ok(()) | Err(Error::Storage(StorageError::NotFound(_))) => {}

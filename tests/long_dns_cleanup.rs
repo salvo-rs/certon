@@ -402,3 +402,36 @@ async fn an_old_ocsp_namespace_never_removes_a_fresh_nested_staple() {
     assert!(!storage.exists(&old).await.unwrap());
     assert!(storage.exists(namespace).await.unwrap());
 }
+
+#[tokio::test]
+async fn cleanup_keeps_other_san_sets_and_prevents_legacy_resurrection() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = certon::FileStorage::new(directory.path());
+    let mut expired = resource("x.example.com", true);
+    let mut fresh = resource("y.example.com", false);
+    for cert in [&mut expired, &mut fresh] {
+        cert.sans
+            .extend((0..60).map(|i| format!("domain-{i:02}.example.com")));
+    }
+    let old = &expired.names_key()[..1024];
+    let legacy_key = snapshot_key(&certon::storage::certs_site_prefix("long-ca", old));
+    for cert in [&fresh, &expired] {
+        storage.store(&legacy_key, &snapshot(cert)).await.unwrap();
+        certon::storage::store_certificate(&storage, "long-ca", &expired)
+            .await
+            .unwrap();
+        let result = clean_storage(&storage, &CleanStorageOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.deleted_certs, 1);
+        assert_eq!(
+            storage.exists(&legacy_key).await.unwrap(),
+            cert.sans == fresh.sans
+        );
+        assert!(
+            certon::storage::load_certificate(&storage, "long-ca", &expired.names_key())
+                .await
+                .is_err()
+        );
+    }
+}

@@ -523,6 +523,56 @@ pub(crate) fn certificate_storage_keys(issuer: &str, domain: &str) -> Vec<String
     keys
 }
 
+/// Legacy prefixes can be shared by several SAN sets. Check every
+/// generation independently before removing anything, and remove each
+/// triplet's metadata last so an interrupted deletion can be retried.
+pub(crate) async fn remove_truncated_assets(
+    storage: &dyn Storage,
+    issuer: &str,
+    name: &str,
+) -> Result<()> {
+    let Some(previous) =
+        truncated_names_key(name).or_else(|| name.ends_with("_trunc").then_some(name))
+    else {
+        return Ok(());
+    };
+    let mut owned = Vec::new();
+    for key in certificate_storage_keys(issuer, previous) {
+        let resource = if let Some(stem) = key.strip_suffix(".json") {
+            let bytes = match storage.load(&key).await {
+                Ok(bytes) => bytes,
+                Err(Error::Storage(StorageError::NotFound(_))) => continue,
+                Err(error) => return Err(error),
+            };
+            let metadata: CertificateResource = serde_json::from_slice(&bytes).map_err(|e| {
+                StorageError::Deserialize(format!("decoding certificate metadata: {e}"))
+            })?;
+            if metadata.names_key() == name {
+                owned.extend([format!("{stem}.key"), format!("{stem}.crt"), key]);
+            }
+            continue;
+        } else if let Some(site) = key.strip_suffix("/_certon/resource.v1.key") {
+            match load_certificate_snapshot_from_site(storage, site, issuer).await {
+                Ok(resource) => resource,
+                Err(Error::Storage(StorageError::NotFound(_))) => continue,
+                Err(error) => return Err(error),
+            }
+        } else {
+            continue;
+        };
+        if resource.names_key() == name {
+            owned.push(key);
+        }
+    }
+    for key in owned {
+        match storage.delete(&key).await {
+            Ok(()) | Err(Error::Storage(StorageError::NotFound(_))) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Return the bounded legacy certificate PEM key. Ordinary paths are unchanged.
 pub fn site_cert_key(issuer_key: &str, domain: &str) -> String {
     certificate_keys_for_site(&certs_site_prefix(issuer_key, domain), &safe_key(domain))[0].clone()
@@ -759,18 +809,21 @@ impl CertificateResource {
     /// Produce a single string that identifies the set of SANs on this
     /// resource, suitable for use as a storage key component.
     ///
-    /// The SANs are sorted, joined by commas, and truncated to 1024 characters
-    /// to keep the key bounded in length.
+    /// Sort and join the SANs. Above 1024 bytes, retain the old lookup
+    /// prefix and append a digest of the complete set (1092 bytes maximum).
+    /// Recompute from the original SANs when opening an older store.
     pub fn names_key(&self) -> String {
         let mut names = self.sans.clone();
         names.sort();
         let mut result = names.join(",");
         const MAX_LEN: usize = 1024;
         if result.len() > MAX_LEN {
-            // Preserve the persisted name for existing ASCII SAN sets.
+            let digest = storage_identity_hash(&result);
             const SUFFIX: &str = "_trunc";
             result.truncate(result.floor_char_boundary(MAX_LEN - SUFFIX.len()));
             result.push_str(SUFFIX);
+            result.push_str("_v2_");
+            result.push_str(&digest);
         }
         result
     }
@@ -779,6 +832,16 @@ impl CertificateResource {
 // ---------------------------------------------------------------------------
 // Transactional store / load helpers
 // ---------------------------------------------------------------------------
+
+/// Reconstruct the previous key without guessing where a UTF-8 cut fell.
+pub(crate) fn truncated_names_key(name: &str) -> Option<&str> {
+    let (prefix, digest) = name.rsplit_once("_v2_")?;
+    (prefix.ends_with("_trunc")
+        && (1021..=1024).contains(&prefix.len())
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    .then_some(prefix)
+}
 
 /// The complete resource is published as one value. The `.key` suffix tells
 /// file backends that this JSON contains a secret and needs private permissions.
@@ -844,6 +907,35 @@ pub async fn load_certificate(
     issuer_key: &str,
     domain: &str,
 ) -> Result<CertificateResource> {
+    let previous = truncated_names_key(domain);
+    match load_at_name(storage, issuer_key, domain).await {
+        Ok(resource) => {
+            if (previous.is_some() || domain.ends_with("_trunc")) && resource.names_key() != domain
+            {
+                return Err(
+                    StorageError::Deserialize("certificate SAN identity mismatch".into()).into(),
+                );
+            }
+            Ok(resource)
+        }
+        Err(Error::Storage(StorageError::NotFound(_))) if previous.is_some() => {
+            let resource = load_at_name(storage, issuer_key, previous.unwrap()).await?;
+            // Two different sets may share the same legacy prefix. Never
+            // return the certificate or private key of the other set.
+            if resource.names_key() != domain {
+                return Err(StorageError::NotFound(site_snapshot_key(issuer_key, domain)).into());
+            }
+            Ok(resource)
+        }
+        other => other,
+    }
+}
+
+async fn load_at_name(
+    storage: &dyn Storage,
+    issuer_key: &str,
+    domain: &str,
+) -> Result<CertificateResource> {
     let sites = certificate_sites(issuer_key, domain);
     if let Some(snapshot) = load_snapshot(storage, issuer_key, &sites).await? {
         return Ok(snapshot);
@@ -905,7 +997,7 @@ pub async fn migrate_certificate_snapshot(
     if load_snapshot(storage, issuer_key, &sites).await?.is_some() {
         return Ok(false);
     }
-    let resource = load_legacy_certificate(storage, issuer_key, names_key, &sites).await?;
+    let resource = load_certificate(storage, issuer_key, names_key).await?;
     if resource.names_key() != names_key || resource.sans.is_empty() {
         return Err(Error::Config(
             "legacy certificate names do not match the storage key".into(),
@@ -1277,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn names_key_truncation() {
+    fn names_key_retains_legacy_lookup_prefix() {
         // Build a names list that exceeds 1024 chars
         let long_name = "x".repeat(200);
         let sans: Vec<String> = (0..10).map(|i| format!("{long_name}{i}")).collect();
@@ -1289,10 +1381,8 @@ mod tests {
             issuer_key: String::new(),
         };
         let key = cr.names_key();
-        assert!(key.len() <= 1024);
-        assert!(key.contains('_'));
-
-        assert!(key.ends_with("_trunc"));
+        assert_eq!(key.len(), 1092);
+        assert_eq!(truncated_names_key(&key).unwrap().len(), 1024);
     }
 
     #[test]
@@ -1305,7 +1395,10 @@ mod tests {
             issuer_data: None,
             issuer_key: String::new(),
         };
-        assert_eq!(cr.names_key(), format!("{}_trunc", "测".repeat(339)));
+        assert_eq!(
+            truncated_names_key(&cr.names_key()).unwrap(),
+            format!("{}_trunc", "测".repeat(339))
+        );
     }
 
     // -- ocsp_key ----------------------------------------------------------

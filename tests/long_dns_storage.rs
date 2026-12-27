@@ -355,3 +355,82 @@ async fn bounded_long_legacy_assets_can_be_loaded_and_removed_on_file_storage() 
         assert!(store.load("ca", &name).await.unwrap().is_none());
     }
 }
+
+fn many_names(suffix: &str, generation: u8) -> CertificateResource {
+    let mut cert = resource(suffix, generation);
+    cert.sans
+        .extend((0..60).map(|i| format!("domain-{i:02}.example.com")));
+    cert
+}
+
+#[tokio::test]
+async fn same_prefix_san_sets_round_trip_independently() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = KeyValueCertStore::new(Arc::new(FileStorage::new(directory.path())));
+    let mut first = many_names("x.example.com", 1);
+    let second = many_names("y.example.com", 2);
+    let a = first.names_key();
+    let b = second.names_key();
+    assert_eq!(a[..1024], b[..1024]);
+    assert_ne!(a, b);
+    first.sans.reverse();
+    assert_eq!(first.names_key(), a);
+    store.save("ca", &first).await.unwrap();
+    store.save("ca", &second).await.unwrap();
+    assert_eq!(
+        store.load("ca", &a).await.unwrap().unwrap().private_key_pem,
+        first.private_key_pem
+    );
+    store.remove("ca", &a).await.unwrap();
+    assert!(!store.has("ca", &a).await.unwrap());
+    assert_eq!(
+        store.load("ca", &b).await.unwrap().unwrap().private_key_pem,
+        second.private_key_pem
+    );
+}
+
+#[tokio::test]
+async fn truncated_assets_only_belong_to_the_original_san_set() {
+    let first = many_names("x.example.com", 1);
+    let second = many_names("y.example.com", 2);
+    let a = first.names_key();
+    let b = second.names_key();
+    let previous = &a[..1024];
+    for raw in [true, false] {
+        let memory = Arc::new(Memory::default());
+        let store = KeyValueCertStore::new(memory.clone());
+        let site = if raw {
+            raw_site(previous)
+        } else {
+            certs_site_prefix("ca", previous)
+        };
+        legacy(&memory, &site, previous, raw, &first).await;
+        assert!(store.has("ca", &a).await.unwrap());
+        assert!(!store.has("ca", &b).await.unwrap());
+        store.save("ca", &first).await.unwrap();
+        let canonical = snapshot(&certs_site_prefix("ca", &a));
+        let original = memory.load(&canonical).await.unwrap();
+        memory.store(&snapshot(&site), &original).await.unwrap();
+        memory.delete(&canonical).await.unwrap();
+        assert!(store.has("ca", &a).await.unwrap());
+        assert!(!store.has("ca", &b).await.unwrap());
+        store.save("ca", &second).await.unwrap();
+        store.remove("ca", &b).await.unwrap();
+        assert_eq!(memory.load(&snapshot(&site)).await.unwrap(), original);
+        assert!(!store.has("ca", &b).await.unwrap());
+        store
+            .save("ca", &many_names("x.example.com", 3))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load("ca", &a).await.unwrap().unwrap().private_key_pem[0],
+            3
+        );
+        memory.store(&canonical, b"broken").await.unwrap();
+        assert!(store.load("ca", &a).await.is_err());
+        memory.store(&canonical, &original).await.unwrap();
+        store.remove("ca", &a).await.unwrap();
+        assert!(!store.has("ca", &a).await.unwrap());
+        assert!(memory.values.lock().unwrap().is_empty());
+    }
+}

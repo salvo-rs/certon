@@ -895,8 +895,21 @@ Legacy `.crt`, `.key` and `.json` basenames longer than 250 bytes use
 `_certon-long-v1-<sha256(sanitized-name)>`; private snapshots still end in
 `_certon/resource.v1.key`. OCSP filenames longer than 255 bytes use
 `ocsp/_certon-long-v1/<sha256(original-OCSP-filename)>`. Digests cover the full
-previously derived identity, with no truncation of DNS names. The existing
-`CertificateResource::names_key` normalization remains unchanged.
+previously derived identity, with no truncation of DNS names.
+
+### SAN lists longer than 1024 bytes
+
+Recompute `CertificateResource::names_key()` from the original SANs. For sorted,
+comma-joined names over 1024 bytes, the logical key now appends `_v2_` and a
+SHA-256 digest of the full list to the former truncated key. Allow up to 1092
+bytes for this logical key in custom stores. Physical filesystem components
+remain bounded. Shorter lists keep their existing keys.
+
+Upgrade all writers together. The key-value adapter reads an older snapshot
+or triplet only if its metadata reproduces the requested key. Saving publishes
+to a distinct location and leaves the old data intact. A bare truncated key
+cannot identify the original list. Existing resources overwritten before the
+upgrade can only be recovered from a backup.
 
 Readers prefer the canonical complete snapshot, then the old long-path snapshot,
 then compatible legacy assets. Generic storage backends can still read their old
