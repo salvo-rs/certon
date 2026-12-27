@@ -133,6 +133,21 @@ time, in API surface, and in the dependency tree somebody has to audit.
 To build without RSA key generation or decoding, disable default features and
 select a crypto provider, for example `features = ["ring"]`.
 
+### Custom rustls providers
+
+Install your process-wide rustls provider before calling Certon's HTTP or TLS
+APIs. Certon keeps an existing provider and installs its default if needed.
+Use `CertManager::try_server_config()`, `crypto::try_tls_server_builder()`
+or `crypto::try_tls_client_builder()` to handle incompatible provider settings
+as `certon::Error::Config`. A provider restricted to TLS 1.3 can work with the
+default protocol versions if it supplies compatible cipher suites and key
+exchange groups.
+
+The existing `server_config()`, `tls_server_builder()` and `tls_client_builder()`
+retain their signatures and panic on incompatible settings. The fallible
+listener, mTLS client and standalone TLS-ALPN-01 setup paths propagate the
+configuration error to the caller.
+
 ## Quick Start
 
 Review the CA terms before passing `true` to `manage_with_agreement`. The

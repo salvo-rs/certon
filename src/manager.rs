@@ -2284,8 +2284,21 @@ impl CertManager {
     /// On-demand issuance and custom certificate selection are also applied.
     /// Without an explicit on-demand obtain callback, this manager performs
     /// issuance in the background; the first handshake may still fail.
+    ///
+    /// # Panics
+    ///
+    /// Panics if rustls rejects the process provider for its default protocol
+    /// versions. Use [`Self::try_server_config`] to handle that error.
     pub fn server_config(&self) -> rustls::ServerConfig {
-        self.build_server_config(None, true).0
+        self.try_server_config()
+            .expect("provider must support the default TLS versions")
+    }
+
+    /// Build the same configuration as [`Self::server_config`], returning
+    /// [`Error::Config`] if rustls rejects the process provider.
+    pub fn try_server_config(&self) -> Result<rustls::ServerConfig> {
+        let builder = crate::crypto::try_tls_server_builder()?;
+        Ok(self.build_server_config(builder, None, true).0)
     }
 
     /// Bind a TLS listener that can wait for an authorized on-demand certificate.
@@ -2295,12 +2308,14 @@ impl CertManager {
     /// decision callback and rate limit apply. When acquisition finishes,
     /// the resolver uses its usual certificate selection and fallback rules.
     /// This behavior is provided by [`crate::BoundTlsListener::accept`].
+    /// An incompatible rustls provider returns [`Error::Config`] before binding.
     pub async fn bind_tls(
         &self,
         addr: &str,
         limits: crate::TlsListenerLimits,
     ) -> Result<crate::BoundTlsListener> {
-        let (config, resolver) = self.build_server_config(None, false);
+        let builder = crate::crypto::try_tls_server_builder()?;
+        let (config, resolver) = self.build_server_config(builder, None, false);
         let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
             Error::Other(format!("failed to bind TLS listener on {addr}: {error}"))
         })?;
@@ -2312,17 +2327,18 @@ impl CertManager {
 
     pub(crate) fn server_config_with_maintenance(
         &self,
+        builder: rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>,
         maintenance: tokio::task::JoinHandle<()>,
     ) -> rustls::ServerConfig {
-        self.build_server_config(Some(maintenance), true).0
+        self.build_server_config(builder, Some(maintenance), true).0
     }
 
     fn build_server_config(
         &self,
+        builder: rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>,
         maintenance: Option<tokio::task::JoinHandle<()>>,
         background_on_demand: bool,
     ) -> (rustls::ServerConfig, Arc<CertResolver>) {
-        crate::install_default_crypto_provider();
         let mut resolver = if let Some(on_demand) = &self.on_demand {
             let configured = if on_demand.obtain_func.is_some() {
                 Arc::clone(on_demand)
@@ -2365,7 +2381,7 @@ impl CertManager {
             );
         }
         let resolver = Arc::new(resolver);
-        let mut tls_config = crate::crypto::tls_server_builder()
+        let mut tls_config = builder
             .with_no_client_auth()
             .with_cert_resolver(resolver.clone());
 
@@ -2581,10 +2597,9 @@ impl CertManager {
         domain: &str,
         roots: impl Into<Arc<rustls::RootCertStore>>,
     ) -> Result<rustls::ClientConfig> {
+        let builder = crate::crypto::try_tls_client_builder()?;
         let (cert_chain, pk_der) = self.client_credentials(domain).await?;
-
-        crate::install_default_crypto_provider();
-        let config = crate::crypto::tls_client_builder()
+        let config = builder
             .with_root_certificates(roots)
             .with_client_auth_cert(cert_chain, pk_der)
             .map_err(|e| Error::Config(format!("failed to build client TLS config: {e}")))?;

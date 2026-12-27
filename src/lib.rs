@@ -140,7 +140,8 @@ pub use zerossl_issuer::{ZeroSslApiIssuer, ZeroSslIssuer};
 ///
 /// # Errors
 ///
-/// Returns an error if certificate management fails (e.g. no ACME issuers
+/// Returns an error if rustls rejects the process provider for the default
+/// protocol versions or certificate management fails (e.g. no ACME issuers
 /// configured, network errors during issuance, storage errors). New default
 /// accounts require explicit consent via [`manage_with_agreement`].
 /// This function obtains/loads certificates; use a [`CertManager`] and
@@ -167,13 +168,14 @@ pub async fn manage_with_agreement(
     domains: &[String],
     agreed: bool,
 ) -> Result<rustls::ServerConfig> {
-    install_default_crypto_provider();
+    // Validate TLS before issuing certificates or spawning maintenance.
+    let builder = crypto::try_tls_server_builder()?;
     let config = default_manager(agreed);
     ensure_default_agreement(&config, domains, agreed).await?;
     config.manage(domains).await?;
 
     let maintenance = start_maintenance(&config);
-    Ok(config.server_config_with_maintenance(maintenance))
+    Ok(config.server_config_with_maintenance(builder, maintenance))
 }
 
 /// Obtain/load certificates for `domains` and bind a TLS listener on `addr`.
@@ -184,7 +186,7 @@ pub async fn manage_with_agreement(
 ///
 /// # Errors
 ///
-/// Returns an error if certificate management or address binding fails.
+/// Returns an error if TLS configuration, certificate management or address binding fails.
 pub async fn listen(domains: &[String], addr: &str) -> Result<BoundTlsListener> {
     listen_with_agreement(domains, addr, false).await
 }

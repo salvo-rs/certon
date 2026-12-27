@@ -44,6 +44,7 @@ use rcgen::{
 #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
 use ring as crypto_provider;
 use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -72,7 +73,7 @@ pub(crate) fn ecdsa_from_pkcs8(
     }
 }
 
-use crate::error::{CryptoError, Result};
+use crate::error::{CryptoError, Error, Result};
 
 // ---------------------------------------------------------------------------
 // Key types
@@ -1068,14 +1069,25 @@ pub fn normalize_domain(domain: &str) -> Result<String> {
         .map_err(|_| CryptoError::Signing(format!("IDNA conversion failed for '{domain}'")).into())
 }
 
-fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+fn tls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>> {
     use rustls::crypto::CryptoProvider;
 
-    if let Some(provider) = CryptoProvider::get_default() {
-        return Arc::clone(provider);
+    if CryptoProvider::get_default().is_none() {
+        crate::install_default_crypto_provider();
     }
-    crate::install_default_crypto_provider();
-    Arc::clone(CryptoProvider::get_default().expect("certon requires a rustls provider"))
+    CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| Error::Config("missing rustls crypto provider".into()))
+}
+
+/// Start a server configuration with the process provider and rustls defaults.
+///
+/// Installs certon's provider if none has been selected. Returns [`Error::Config`]
+/// if rustls cannot use the provider with its default protocol versions.
+pub fn try_tls_server_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>> {
+    ServerConfig::builder_with_provider(tls_provider()?)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| Error::Config(format!("failed to configure server TLS versions: {error}")))
 }
 
 /// Start a server configuration using the host's provider and rustls defaults.
@@ -1085,10 +1097,19 @@ fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// # Panics
 ///
 /// Panics if the provider cannot support the default TLS versions.
-pub fn tls_server_builder() -> rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier> {
-    rustls::ServerConfig::builder_with_provider(tls_provider())
+/// Use [`try_tls_server_builder`] to handle this error.
+pub fn tls_server_builder() -> ConfigBuilder<ServerConfig, WantsVerifier> {
+    try_tls_server_builder().expect("provider must support the default TLS versions")
+}
+
+/// Start a client configuration with the process provider and rustls defaults.
+///
+/// Installs certon's provider if none has been selected. Returns [`Error::Config`]
+/// if rustls cannot use the provider with its default protocol versions.
+pub fn try_tls_client_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+    ClientConfig::builder_with_provider(tls_provider()?)
         .with_safe_default_protocol_versions()
-        .expect("provider must support the default TLS versions")
+        .map_err(|error| Error::Config(format!("failed to configure client TLS versions: {error}")))
 }
 
 /// Start a client configuration using the host's provider and rustls defaults.
@@ -1098,10 +1119,9 @@ pub fn tls_server_builder() -> rustls::ConfigBuilder<rustls::ServerConfig, rustl
 /// # Panics
 ///
 /// Panics if the provider cannot support the default TLS versions.
-pub fn tls_client_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
-    rustls::ClientConfig::builder_with_provider(tls_provider())
-        .with_safe_default_protocol_versions()
-        .expect("provider must support the default TLS versions")
+/// Use [`try_tls_client_builder`] to handle this error.
+pub fn tls_client_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    try_tls_client_builder().expect("provider must support the default TLS versions")
 }
 
 // ---------------------------------------------------------------------------
