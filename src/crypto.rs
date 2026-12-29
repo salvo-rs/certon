@@ -47,7 +47,7 @@ use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 // ---------------------------------------------------------------------------
 // Crypto-provider compatibility wrappers
@@ -176,7 +176,7 @@ impl PrivateKey {
     /// Converts this key into an [`rcgen::KeyPair`] suitable for CSR
     /// generation and certificate signing.
     fn to_rcgen_key_pair(&self) -> Result<RcgenKeyPair> {
-        let pkcs8 = PrivatePkcs8KeyDer::from(self.pkcs8_der.clone());
+        let pkcs8 = PrivatePkcs8KeyDer::from(self.pkcs8_der.as_slice());
 
         match self.key_type {
             KeyType::EcdsaP256 => {
@@ -447,7 +447,9 @@ pub fn encode_private_key_pem(key: &PrivateKey) -> Result<String> {
     };
 
     let pem_obj = ::pem::Pem::new(tag, der_bytes);
-    Ok(::pem::encode(&pem_obj))
+    let encoded = ::pem::encode(&pem_obj);
+    pem_obj.into_contents().zeroize();
+    Ok(encoded)
 }
 
 /// Extracts the inner SEC 1 `ECPrivateKey` from a PKCS#8 wrapper.
@@ -508,7 +510,7 @@ pub fn decode_private_key_pem(pem_data: &str) -> Result<PrivateKey> {
         .map_err(|e| CryptoError::PemDecode(format!("failed to parse PEM: {e}")))?;
 
     let tag = parsed.tag().to_owned();
-    let der = parsed.into_contents();
+    let der = Zeroizing::new(parsed.into_contents());
 
     if !tag.ends_with("PRIVATE KEY") {
         return Err(CryptoError::PemDecode(format!("unknown PEM header: {tag}")).into());
@@ -544,14 +546,14 @@ fn decode_ec_private_key(sec1_der: &[u8]) -> Result<PrivateKey> {
     let key_type = detect_ec_curve_from_sec1(sec1_der);
 
     // Wrap SEC 1 DER into PKCS#8 for internal storage.
-    let pkcs8_der = wrap_ec_sec1_in_pkcs8(sec1_der, key_type)?;
+    let mut pkcs8_der = Zeroizing::new(wrap_ec_sec1_in_pkcs8(sec1_der, key_type)?);
 
     // Validate by attempting to parse with the crypto provider.
     validate_ec_key(&pkcs8_der, key_type)?;
 
     Ok(PrivateKey {
         key_type,
-        pkcs8_der,
+        pkcs8_der: std::mem::take(&mut *pkcs8_der),
     })
 }
 
@@ -633,9 +635,9 @@ fn wrap_ec_sec1_in_pkcs8(sec1_der: &[u8], key_type: KeyType) -> Result<Vec<u8>> 
     let algo_seq = der_wrap(0x30, &algo_seq_content);
 
     let version = der_wrap(0x02, &[0x00]); // INTEGER 0
-    let octet_string = der_wrap(0x04, sec1_der);
+    let octet_string = Zeroizing::new(der_wrap(0x04, sec1_der));
 
-    let mut outer_content = Vec::new();
+    let mut outer_content = Zeroizing::new(Vec::new());
     outer_content.extend_from_slice(&version);
     outer_content.extend_from_slice(&algo_seq);
     outer_content.extend_from_slice(&octet_string);

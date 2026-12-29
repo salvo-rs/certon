@@ -1569,13 +1569,13 @@ impl ZeroSslApiIssuer {
         let validation_emails = self.selected_validation_emails(domains)?;
 
         // Generate a key + CSR if none was provided.
-        let (private_key_pem, csr_der_owned) = if csr_der.is_empty() {
+        let (mut private_key_pem, csr_der_owned) = if csr_der.is_empty() {
             let key = generate_private_key_async(self.key_type).await?;
-            let pem = encode_private_key_pem(&key)?;
+            let mut pem = Zeroizing::new(encode_private_key_pem(&key)?);
             let csr = generate_csr(&key, domains, false)?;
-            (pem.into_bytes(), csr)
+            (Zeroizing::new(std::mem::take(&mut *pem).into_bytes()), csr)
         } else {
-            (Vec::new(), csr_der.to_vec())
+            (Zeroizing::new(Vec::new()), csr_der.to_vec())
         };
 
         let csr_pem = Self::encode_csr_pem(&csr_der_owned);
@@ -1602,7 +1602,7 @@ impl ZeroSslApiIssuer {
 
         Ok(IssuedCertificate {
             certificate_pem: cert_chain_pem.into_bytes(),
-            private_key_pem,
+            private_key_pem: std::mem::take(&mut *private_key_pem),
             metadata,
         })
     }

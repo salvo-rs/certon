@@ -6,16 +6,19 @@
 //! such as Let's Encrypt.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use x509_parser::prelude::FromDer;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::rate_limiter::RateLimiter;
 
@@ -166,6 +169,41 @@ const DEFAULT_AUTHZ_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Default timeout for polling the order after finalization.
 const DEFAULT_ORDER_POLL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum number of independent authorization groups processed concurrently
+/// within a single ACME order.
+const MAX_CONCURRENT_AUTHZ: usize = 8;
+
+/// Compute the coordination group key for an ACME identifier so that
+/// authorizations sharing a validation target (such as `example.com` and
+/// `*.example.com` sharing `_acme-challenge.example.com`) execute sequentially
+/// within one group while distinct domains execute concurrently across groups.
+fn authz_coordination_key(identifier: &crate::acme_client::AcmeIdentifier) -> String {
+    if identifier.id_type == "ip" {
+        return identifier.value.parse::<std::net::IpAddr>().map_or_else(
+            |_| format!("ip:{}", identifier.value.to_ascii_lowercase()),
+            |ip| format!("ip:{ip}"),
+        );
+    }
+    let clean = identifier.value.trim_end_matches('.');
+    let clean = clean.strip_prefix("*.").unwrap_or(clean);
+    let normalized = idna::domain_to_ascii_strict(clean)
+        .unwrap_or_else(|_| clean.to_ascii_lowercase())
+        .to_ascii_lowercase();
+    format!("dns:{normalized}")
+}
+
+async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
 
 // ---------------------------------------------------------------------------
 // CertIssuer / Revoker traits
@@ -525,7 +563,7 @@ pub struct AcmeIssuerBuilder {
     alt_tlsalpn_port: Option<u16>,
     listen_host: Option<String>,
     disable_distributed_solvers: bool,
-    account_key_pem: Option<String>,
+    account_key_pem: Option<Zeroizing<String>>,
     trusted_roots: Option<Vec<u8>>,
     cert_key_type: KeyType,
     preferred_chains: Option<ChainPreference>,
@@ -627,7 +665,7 @@ impl AcmeIssuerBuilder {
 
     /// Set a pre-existing account key PEM.
     pub fn account_key_pem(mut self, pem: impl Into<String>) -> Self {
-        self.account_key_pem = Some(pem.into());
+        self.account_key_pem = Some(Zeroizing::new(pem.into()));
         self
     }
 
@@ -761,7 +799,9 @@ impl AcmeIssuerBuilder {
             alt_tlsalpn_port: self.alt_tlsalpn_port,
             listen_host: self.listen_host,
             disable_distributed_solvers: self.disable_distributed_solvers,
-            account_key_pem: self.account_key_pem,
+            account_key_pem: self
+                .account_key_pem
+                .map(|mut pem| std::mem::take(&mut *pem)),
             trusted_roots: self.trusted_roots,
             cert_key_type: self.cert_key_type,
             preferred_chains: self.preferred_chains,
@@ -1178,127 +1218,301 @@ impl AcmeIssuer {
             "ACME order created"
         );
 
-        // Step 4: process each authorization.
-        for authz_url in &order.authorizations {
-            let (authz, retry_after) = client
-                .get_authorization_with_retry(&account_key, &acct.location, authz_url)
-                .await?;
-            let fetched_at = Instant::now();
+        // Step 4: process authorizations with bounded concurrency across
+        // distinct challenge coordination groups while serializing
+        // authorizations that share a validation record (e.g. `example.com`
+        // and `*.example.com`).
+        struct PreparedAuthz {
+            authz_url: String,
+            authz: crate::acme_client::AcmeAuthorization,
+            retry_after: Option<Duration>,
+            fetched_at: Instant,
+            challenge: crate::acme_client::AcmeChallenge,
+            key_auth: String,
+            solver: Arc<dyn Solver>,
+        }
 
-            // Skip already-valid authorizations (e.g. from cached validations).
-            if authz.status == "valid" {
+        if !order.authorizations.is_empty() {
+            let fetch_semaphore = Semaphore::new(MAX_CONCURRENT_AUTHZ);
+            type FetchFuture<'a> = Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<(
+                                usize,
+                                String,
+                                crate::acme_client::AcmeAuthorization,
+                                Option<Duration>,
+                                Instant,
+                            )>,
+                        > + Send
+                        + 'a,
+                >,
+            >;
+            let mut fetches: Vec<FetchFuture<'_>> = order
+                .authorizations
+                .iter()
+                .enumerate()
+                .map(|(idx, authz_url)| {
+                    let authz_url = authz_url.clone();
+                    let semaphore = &fetch_semaphore;
+                    let client = &client;
+                    let account_key = &account_key;
+                    let account_location = acct.location.as_str();
+                    Box::pin(async move {
+                        let _permit = semaphore
+                            .acquire()
+                            .await
+                            .map_err(|_| Error::Other("authorization semaphore closed".into()))?;
+                        let (authz, retry_after) = client
+                            .get_authorization_with_retry(account_key, account_location, &authz_url)
+                            .await?;
+                        Ok((idx, authz_url, authz, retry_after, Instant::now()))
+                    }) as FetchFuture<'_>
+                })
+                .collect();
+
+            let mut fetched = Vec::with_capacity(fetches.len());
+            while !fetches.is_empty() {
+                let (completed_idx, outcome) = poll_fn(|cx| {
+                    for (i, fut) in fetches.iter_mut().enumerate() {
+                        if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                            return Poll::Ready((i, res));
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await;
+                drop(fetches.swap_remove(completed_idx));
+                fetched.push(outcome?);
+            }
+            fetched.sort_by_key(|(idx, ..)| *idx);
+
+            let mut groups: Vec<Vec<PreparedAuthz>> = Vec::new();
+            let mut group_indices: HashMap<String, usize> = HashMap::new();
+
+            for (_, authz_url, authz, retry_after, fetched_at) in fetched {
+                if authz.status == "valid" {
+                    debug!(
+                        identifier = %authz.identifier.value,
+                        "authorization already valid, skipping"
+                    );
+                    continue;
+                }
+
+                if authz.status != "pending" {
+                    return Err(AcmeError::Authorization(format!(
+                        "cannot present a challenge for an authorization with status {}",
+                        authz.status
+                    ))
+                    .into());
+                }
+
+                let challenge = self
+                    .select_challenge(&authz.challenges, authz.identifier.id_type == "ip")?
+                    .clone();
+
                 debug!(
                     identifier = %authz.identifier.value,
-                    "authorization already valid, skipping"
+                    challenge_type = %challenge.challenge_type,
+                    "selected challenge"
                 );
-                continue;
-            }
 
-            if authz.status != "pending" {
-                return Err(AcmeError::Authorization(format!(
-                    "cannot present a challenge for an authorization with status {}",
-                    authz.status
-                ))
-                .into());
-            }
+                let key_auth =
+                    crate::acme_client::key_authorization(&challenge.token, &account_key)?;
 
-            // Select challenge.
-            let challenge =
-                self.select_challenge(&authz.challenges, authz.identifier.id_type == "ip")?;
+                let solver = self.solver_for(&challenge.challenge_type)?;
+                let solver: Arc<dyn Solver> = if !self.disable_distributed_solvers {
+                    let prefix = issuer_key(ca_url);
+                    Arc::new(DistributedSolver::with_prefix(
+                        Box::new(SolverWrapper(solver)),
+                        self.storage.clone(),
+                        prefix,
+                    ))
+                } else {
+                    solver
+                };
 
-            debug!(
-                identifier = %authz.identifier.value,
-                challenge_type = %challenge.challenge_type,
-                "selected challenge"
-            );
-
-            // Compute key authorization.
-            let key_auth = crate::acme_client::key_authorization(&challenge.token, &account_key)?;
-
-            // Get the solver, optionally wrapping in DistributedSolver.
-            let solver = self.solver_for(&challenge.challenge_type)?;
-            let solver: Arc<dyn Solver> = if !self.disable_distributed_solvers {
-                let prefix = issuer_key(ca_url);
-                Arc::new(DistributedSolver::with_prefix(
-                    Box::new(SolverWrapper(solver)),
-                    self.storage.clone(),
-                    prefix,
-                ))
-            } else {
-                solver
-            };
-
-            let presented = PresentedChallenge {
-                solver: Arc::clone(&solver),
-                domain: authz.identifier.value.clone(),
-                token: challenge.token.clone(),
-                key_auth: key_auth.clone(),
-                armed: true,
-            };
-
-            // Present the challenge.
-            solver
-                .present(&authz.identifier.value, &challenge.token, &key_auth)
-                .await
-                .map_err(|e| AcmeError::Challenge {
-                    challenge_type: challenge.challenge_type.clone(),
-                    message: format!("failed to present challenge: {e}"),
-                })?;
-
-            // Wait for the solver to be ready (e.g. DNS propagation).
-            if let Err(e) = solver
-                .wait(&authz.identifier.value, &challenge.token, &key_auth)
-                .await
-            {
-                // Cleanup on wait failure.
-                let _ = presented.cleanup().await;
-                return Err(AcmeError::Challenge {
-                    challenge_type: challenge.challenge_type.clone(),
-                    message: format!("solver wait failed: {e}"),
+                let coord_key = solver
+                    .coordination_key(&authz.identifier.value)
+                    .unwrap_or_else(|| authz_coordination_key(&authz.identifier));
+                let prepared_authz = PreparedAuthz {
+                    authz_url,
+                    authz,
+                    retry_after,
+                    fetched_at,
+                    challenge,
+                    key_auth,
+                    solver,
+                };
+                if let Some(&group_idx) = group_indices.get(&coord_key) {
+                    groups[group_idx].push(prepared_authz);
+                } else {
+                    let group_idx = groups.len();
+                    group_indices.insert(coord_key, group_idx);
+                    groups.push(vec![prepared_authz]);
                 }
-                .into());
             }
 
-            // Tell the CA we are ready.
-            let poll_result = async {
-                let (accepted, challenge_delay) = client
-                    .accept_challenge_with_retry(&account_key, &acct.location, &challenge.url)
-                    .await?;
-                // Solver presentation and propagation already consumed some
-                // or all of the delay requested by the authorization URL.
-                let mut delay = retry_after.and_then(|d| d.checked_sub(fetched_at.elapsed()));
-                if matches!(accepted.status.as_str(), "pending" | "processing") {
-                    delay = delay.max(challenge_delay);
+            if !groups.is_empty() {
+                let group_semaphore = Semaphore::new(MAX_CONCURRENT_AUTHZ);
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                type GroupFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+                let mut active_groups: Vec<GroupFuture<'_>> = groups
+                    .into_iter()
+                    .map(|group| {
+                        let semaphore = &group_semaphore;
+                        let cancel_tx = &cancel_tx;
+                        let mut cancel_rx = cancel_rx.clone();
+                        let client = &client;
+                        let account_key = &account_key;
+                        let account_location = acct.location.as_str();
+                        Box::pin(async move {
+                            let permit = tokio::select! {
+                                biased;
+                                _ = wait_for_cancel(&mut cancel_rx) => return Ok(()),
+                                permit = semaphore.acquire() => {
+                                    permit.map_err(|_| Error::Other("authorization semaphore closed".into()))?
+                                }
+                            };
+                            let _permit = permit;
+
+                            for item in group {
+                                if *cancel_rx.borrow() {
+                                    return Ok(());
+                                }
+
+                                let presented = PresentedChallenge {
+                                    solver: Arc::clone(&item.solver),
+                                    domain: item.authz.identifier.value.clone(),
+                                    token: item.challenge.token.clone(),
+                                    key_auth: item.key_auth.clone(),
+                                    armed: true,
+                                };
+
+                                if let Err(e) = item
+                                    .solver
+                                    .present(
+                                        &item.authz.identifier.value,
+                                        &item.challenge.token,
+                                        &item.key_auth,
+                                    )
+                                    .await
+                                {
+                                    let _ = cancel_tx.send(true);
+                                    let _ = presented.cleanup().await;
+                                    return Err(AcmeError::Challenge {
+                                        challenge_type: item.challenge.challenge_type,
+                                        message: format!("failed to present challenge: {e}"),
+                                    }
+                                    .into());
+                                }
+
+                                let wait_and_poll = async {
+                                    item.solver
+                                        .wait(
+                                            &item.authz.identifier.value,
+                                            &item.challenge.token,
+                                            &item.key_auth,
+                                        )
+                                        .await
+                                        .map_err(|e| {
+                                            Error::from(AcmeError::Challenge {
+                                                challenge_type: item
+                                                    .challenge
+                                                    .challenge_type
+                                                    .clone(),
+                                                message: format!("solver wait failed: {e}"),
+                                            })
+                                        })?;
+
+                                    let (accepted, challenge_delay) = client
+                                        .accept_challenge_with_retry(
+                                            account_key,
+                                            account_location,
+                                            &item.challenge.url,
+                                        )
+                                        .await?;
+                                    // Solver presentation and propagation already consumed some
+                                    // or all of the delay requested by the authorization URL.
+                                    let mut delay = item
+                                        .retry_after
+                                        .and_then(|d| d.checked_sub(item.fetched_at.elapsed()));
+                                    if matches!(accepted.status.as_str(), "pending" | "processing")
+                                    {
+                                        delay = delay.max(challenge_delay);
+                                    }
+                                    client
+                                        .poll_authorization_after(
+                                            account_key,
+                                            account_location,
+                                            &item.authz_url,
+                                            DEFAULT_AUTHZ_POLL_TIMEOUT.min(
+                                                deadline.saturating_duration_since(Instant::now()),
+                                            ),
+                                            delay,
+                                        )
+                                        .await?;
+                                    Ok::<(), Error>(())
+                                };
+
+                                let outcome = tokio::select! {
+                                    biased;
+                                    _ = wait_for_cancel(&mut cancel_rx) => None,
+                                    res = wait_and_poll => Some(res),
+                                };
+
+                                // Cleanup the challenge deterministically before returning.
+                                if let Err(cleanup_err) = presented.cleanup().await {
+                                    warn!(
+                                        identifier = %item.authz.identifier.value,
+                                        error = %cleanup_err,
+                                        "failed to clean up challenge solver"
+                                    );
+                                }
+
+                                match outcome {
+                                    Some(Ok(())) => {
+                                        debug!(
+                                            identifier = %item.authz.identifier.value,
+                                            "authorization validated"
+                                        );
+                                    }
+                                    Some(Err(err)) => {
+                                        let _ = cancel_tx.send(true);
+                                        return Err(err);
+                                    }
+                                    None => return Ok(()),
+                                }
+                            }
+
+                            Ok(())
+                        }) as GroupFuture<'_>
+                    })
+                    .collect();
+
+                let mut first_error: Option<Error> = None;
+                while !active_groups.is_empty() {
+                    let (completed_idx, res) = poll_fn(|cx| {
+                        for (i, fut) in active_groups.iter_mut().enumerate() {
+                            if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                                return Poll::Ready((i, res));
+                            }
+                        }
+                        Poll::Pending
+                    })
+                    .await;
+                    drop(active_groups.swap_remove(completed_idx));
+                    if let Err(err) = res
+                        && first_error.is_none()
+                    {
+                        first_error = Some(err);
+                    }
                 }
-                client
-                    .poll_authorization_after(
-                        &account_key,
-                        &acct.location,
-                        authz_url,
-                        DEFAULT_AUTHZ_POLL_TIMEOUT
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                        delay,
-                    )
-                    .await
+
+                if let Some(err) = first_error {
+                    return Err(err);
+                }
             }
-            .await;
-
-            // Cleanup the challenge regardless of poll result.
-            if let Err(cleanup_err) = presented.cleanup().await {
-                warn!(
-                    identifier = %authz.identifier.value,
-                    error = %cleanup_err,
-                    "failed to clean up challenge solver"
-                );
-            }
-
-            // Check the poll result.
-            poll_result?;
-
-            debug!(
-                identifier = %authz.identifier.value,
-                "authorization validated"
-            );
         }
 
         // Finalization and polling share one budget, including same-order
@@ -1650,7 +1864,7 @@ impl AcmeIssuer {
 
         // Generate a private key for the certificate.
         let private_key = generate_private_key_async(self.cert_key_type).await?;
-        let private_key_pem = encode_private_key_pem(&private_key)?;
+        let mut private_key_pem = Zeroizing::new(encode_private_key_pem(&private_key)?);
 
         // Generate CSR.
         let csr_der = generate_csr(&private_key, domains, false)?;
@@ -1659,7 +1873,7 @@ impl AcmeIssuer {
         let mut issued = self.issue(&csr_der, domains).await?;
 
         // Attach the generated private key.
-        issued.private_key_pem = private_key_pem.into_bytes();
+        issued.private_key_pem = std::mem::take(&mut *private_key_pem).into_bytes();
 
         Ok(issued)
     }
@@ -1685,6 +1899,10 @@ impl Solver for SolverWrapper {
 
     async fn cleanup(&self, domain: &str, token: &str, key_auth: &str) -> Result<()> {
         self.0.cleanup(domain, token, key_auth).await
+    }
+
+    fn coordination_key(&self, domain: &str) -> Option<String> {
+        self.0.coordination_key(domain)
     }
 }
 
@@ -1842,5 +2060,41 @@ mod tests {
     fn test_default_ca_urls() {
         assert_eq!(DEFAULT_CA, LETS_ENCRYPT_PRODUCTION);
         assert_eq!(DEFAULT_TEST_CA, LETS_ENCRYPT_STAGING);
+    }
+
+    #[test]
+    fn authz_coordination_key_groups_apex_and_wildcard_and_normalizes_ips() {
+        let dns = |value: &str| crate::acme_client::AcmeIdentifier {
+            id_type: "dns".into(),
+            value: value.into(),
+        };
+        let ip = |value: &str| crate::acme_client::AcmeIdentifier {
+            id_type: "ip".into(),
+            value: value.into(),
+        };
+
+        let base = authz_coordination_key(&dns("example.com"));
+        assert_eq!(base, authz_coordination_key(&dns("*.example.com")));
+        assert_eq!(base, authz_coordination_key(&dns("EXAMPLE.COM.")));
+        assert_eq!(base, authz_coordination_key(&dns("*.Example.Com.")));
+
+        assert_ne!(base, authz_coordination_key(&dns("a.example.com")));
+        assert_ne!(
+            authz_coordination_key(&dns("a.example.com")),
+            authz_coordination_key(&dns("b.example.com"))
+        );
+        assert_eq!(
+            authz_coordination_key(&dns("a.example.com")),
+            authz_coordination_key(&dns("*.a.example.com"))
+        );
+
+        assert_eq!(
+            authz_coordination_key(&ip("2001:0db8:0:0::1")),
+            authz_coordination_key(&ip("2001:db8::1"))
+        );
+        assert_ne!(
+            authz_coordination_key(&ip("192.0.2.1")),
+            authz_coordination_key(&ip("192.0.2.2"))
+        );
     }
 }

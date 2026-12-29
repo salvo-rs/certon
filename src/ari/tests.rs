@@ -1263,3 +1263,50 @@ async fn alternate_chains_emit_one_metadata_event_and_do_not_bypass_failed_write
     manager.cache.stop();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn refresh_clamps_ari_window_end_to_leaf_not_after_and_rejects_post_expiry_windows() {
+    let storage = Arc::new(Memory::default());
+    // Certificate expires in 5 days; CA suggests a window starting in 6 days (past not_after).
+    let post_expiry = info(6 * 86400, 10 * 86400);
+    let issuer = Arc::new(Issuer::new(Some(post_expiry)));
+    let manager = manager(storage.clone(), issuer.clone(), false, None);
+    let cert = cached(&manager, &resource("clamped-ari.example", 1, 5)).await;
+    refresh(&manager, &cert).await;
+    let leaf = certificate_leaf_hash(&cert).unwrap();
+    let stored = load(storage.as_ref(), &cert.issuer_key, &leaf)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.info.is_none() && stored.selected_time.is_none(),
+        "post-expiry ARI window must be rejected"
+    );
+
+    // Now CA suggests a window starting in 4 days and ending in 30 days (straddling 5-day expiry).
+    // Allow immediate refresh by expiring next_check.
+    let mut expired_check = stored;
+    expired_check.next_check = after(-60);
+    storage
+        .store(
+            &key(&cert.issuer_key, &leaf),
+            &serde_json::to_vec(&expired_check).unwrap(),
+        )
+        .await
+        .unwrap();
+    *issuer.info.lock().unwrap() = Some(info(4 * 86400, 30 * 86400));
+    refresh(&manager, &cert).await;
+
+    let clamped = load(storage.as_ref(), &cert.issuer_key, &leaf)
+        .await
+        .unwrap()
+        .unwrap();
+    let selected = clamped
+        .selected_time
+        .expect("straddling ARI window should be clamped");
+    let leaf_expiry = clamped.leaf_not_after.unwrap();
+    assert!(
+        selected < leaf_expiry,
+        "selected_time ({selected}) must be strictly before leaf_not_after ({leaf_expiry})"
+    );
+}

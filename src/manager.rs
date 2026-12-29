@@ -27,7 +27,8 @@
 
 use std::sync::Arc;
 
-use tracing::{debug, error, info, warn};
+use tracing::{Instrument, debug, error, info, warn};
+use zeroize::Zeroizing;
 
 use crate::acme_issuer::CertIssuer;
 use crate::async_jobs::{JobQueue, RenewalIntent, RetryConfig, do_with_retry};
@@ -1354,13 +1355,21 @@ impl CertManager {
     /// Acquire the distributed domain lock for a single obtain attempt and
     /// release it before any retry backoff sleep.
     async fn obtain_once(&self, domain: &str, interactive: bool) -> Result<()> {
-        info!(domain = %domain, "acquiring lock for certificate obtain");
+        async move {
+            info!(domain = %domain, "acquiring lock for certificate obtain");
 
-        let lock_key = Self::lock_key(CERT_ISSUE_LOCK_OP, domain);
-        // Held until this guard is dropped, which happens on every path out of
-        // here including a panic and a cancelled future.
-        let _lock = acquire(Arc::clone(&self.storage), &lock_key).await?;
-        self.do_obtain(domain, interactive).await
+            let lock_key = Self::lock_key(CERT_ISSUE_LOCK_OP, domain);
+            // Held until this guard is dropped, which happens on every path out of
+            // here including a panic and a cancelled future.
+            let _lock = acquire(Arc::clone(&self.storage), &lock_key).await?;
+            self.do_obtain(domain, interactive).await
+        }
+        .instrument(tracing::debug_span!(
+            "obtain_once",
+            domain = %domain,
+            interactive
+        ))
+        .await
     }
 
     /// The inner obtain logic, called once per attempt (with or without
@@ -1529,10 +1538,12 @@ impl CertManager {
     async fn load_or_generate_private_key(
         &self,
         domain: &str,
-    ) -> Result<(crate::crypto::PrivateKey, String)> {
+    ) -> Result<(crate::crypto::PrivateKey, Zeroizing<String>)> {
         for issuer in &self.issuers {
             if let Some(mut resource) = self.load_issuer_resource(issuer.as_ref(), domain).await? {
-                let pem = String::from_utf8(std::mem::take(&mut resource.private_key_pem))
+                let raw = Zeroizing::new(std::mem::take(&mut resource.private_key_pem));
+                let pem = std::str::from_utf8(&raw)
+                    .map(|s| Zeroizing::new(s.to_owned()))
                     .map_err(|e| Error::Config(format!("invalid private key PEM: {e}")))?;
                 let key = decode_private_key_pem(&pem)?;
                 return Ok((key, pem));
@@ -1545,12 +1556,12 @@ impl CertManager {
     async fn generate_certificate_key(
         &self,
         domains: &[String],
-    ) -> Result<(crate::PrivateKey, String)> {
+    ) -> Result<(crate::PrivateKey, Zeroizing<String>)> {
         let key = match &self.key_source {
             Some(source) => source.generate_key(domains, self.policy.key_type).await?,
             None => generate_private_key_async(self.policy.key_type).await?,
         };
-        let pem = encode_private_key_pem(&key)?;
+        let pem = Zeroizing::new(encode_private_key_pem(&key)?);
         Ok((key, pem))
     }
 }
@@ -1663,13 +1674,23 @@ impl CertManager {
         intent: &RenewalIntent,
         interactive: bool,
     ) -> Result<()> {
-        info!(domain = %domain, "acquiring lock for certificate renewal");
+        let forced = intent.forced();
+        async move {
+            info!(domain = %domain, "acquiring lock for certificate renewal");
 
-        let lock_key = Self::lock_key(CERT_ISSUE_LOCK_OP, domain);
-        let _lock = acquire(Arc::clone(&self.storage), &lock_key).await?;
+            let lock_key = Self::lock_key(CERT_ISSUE_LOCK_OP, domain);
+            let _lock = acquire(Arc::clone(&self.storage), &lock_key).await?;
 
-        self.renew_with_domain_lock(domain, intent, interactive)
-            .await
+            self.renew_with_domain_lock(domain, intent, interactive)
+                .await
+        }
+        .instrument(tracing::debug_span!(
+            "renew_once",
+            domain = %domain,
+            forced,
+            interactive
+        ))
+        .await
     }
 
     /// Re-evaluate the current resource for a delayed OCSP recovery request.
@@ -1900,7 +1921,7 @@ impl CertManager {
             let pem = std::str::from_utf8(&cert_res.private_key_pem)
                 .map_err(|error| Error::Config(format!("invalid private key PEM: {error}")))?;
             let key = decode_private_key_pem(pem)?;
-            (key, pem.to_owned())
+            (key, Zeroizing::new(pem.to_owned()))
         } else {
             self.generate_certificate_key(&domains).await?
         };
@@ -3851,7 +3872,7 @@ mod tests {
             .load_or_generate_private_key("example.com")
             .await
             .unwrap();
-        assert_eq!(reused, pem);
+        assert_eq!(reused.as_str(), pem);
     }
 
     #[tokio::test]

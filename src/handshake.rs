@@ -41,7 +41,7 @@ type ObtainFunc =
 /// Async callback that triggers a background OCSP staple refresh for a domain.
 type OcspRefreshFunc =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 use crate::cache::CertCache;
 use crate::certificates::{Certificate, PrivateKeyKind};
@@ -728,17 +728,21 @@ impl CertResolver {
         };
         let on_demand = Arc::clone(on_demand);
         let domain = name.to_owned();
-        runtime.spawn(async move {
-            let _work = work;
-            let obtain = Self::do_on_demand_obtain(&on_demand, &domain);
-            if let Some(timeout) = job_timeout {
-                if tokio::time::timeout(timeout, obtain).await.is_err() {
-                    debug!(sni = %domain, "on-demand certificate obtain timed out");
+        let span = tracing::debug_span!("on_demand_obtain", sni = %domain);
+        runtime.spawn(
+            async move {
+                let _work = work;
+                let obtain = Self::do_on_demand_obtain(&on_demand, &domain);
+                if let Some(timeout) = job_timeout {
+                    if tokio::time::timeout(timeout, obtain).await.is_err() {
+                        debug!(sni = %domain, "on-demand certificate obtain timed out");
+                    }
+                } else {
+                    obtain.await;
                 }
-            } else {
-                obtain.await;
             }
-        });
+            .instrument(span),
+        );
     }
 
     /// Execute the on-demand obtain (rate limit already checked synchronously).
