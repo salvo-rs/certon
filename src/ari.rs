@@ -55,14 +55,30 @@ fn window(info: &RenewalInfo) -> Option<(Timestamp, Timestamp)> {
     (start < end).then_some((start, end))
 }
 
+/// Clamp an ARI `suggestedWindow` against the certificate's `not_after` bound.
+/// Windows that start at or after `not_after` are invalid and ignored so renewal
+/// falls back to the standard lifetime ratio instead of waiting until emergency.
+fn clamped_window(
+    info: &RenewalInfo,
+    not_after: Option<Timestamp>,
+) -> Option<(Timestamp, Timestamp)> {
+    let (start, end) = window(info)?;
+    let clamped_end = not_after.map_or(end, |limit| end.min(limit));
+    (start < clamped_end).then_some((start, clamped_end))
+}
+
 /// A deterministic fallback also makes manually attached, unprepared ARI pure.
 pub(crate) fn selected_time(cert: &Certificate, info: &RenewalInfo) -> Option<Timestamp> {
     let leaf = certificate_leaf_hash(cert)?;
-    selected_time_for_leaf(&leaf, info)
+    selected_time_for_leaf(&leaf, info, Some(cert.not_after))
 }
 
-pub(crate) fn selected_time_for_leaf(leaf: &str, info: &RenewalInfo) -> Option<Timestamp> {
-    let (start, end) = window(info)?;
+pub(crate) fn selected_time_for_leaf(
+    leaf: &str,
+    info: &RenewalInfo,
+    not_after: Option<Timestamp>,
+) -> Option<Timestamp> {
+    let (start, end) = clamped_window(info, not_after)?;
     if let Some(selected) = info
         .selected_time
         .filter(|selected| *selected >= start && *selected < end)
@@ -317,14 +333,23 @@ async fn refresh_inner(manager: &CertManager, cert: &Certificate, leaf: &str) ->
         leaf_not_after: Some(leaf_not_after),
     };
     match response {
-        Ok(Some(mut info)) if window(&info).is_some() => {
+        Ok(Some(mut info)) if clamped_window(&info, Some(leaf_not_after)).is_some() => {
             // Ignore any selected_time supplied by an issuer; it is local state.
             info.selected_time = None;
+            let current_window = clamped_window(&info, Some(leaf_not_after));
             let selected = previous
                 .as_ref()
-                .filter(|old| old.info.as_ref().and_then(window) == window(&info))
+                .filter(|old| {
+                    old.info
+                        .as_ref()
+                        .and_then(|old_info| clamped_window(old_info, Some(leaf_not_after)))
+                        == current_window
+                })
                 .and_then(|old| old.selected_time)
-                .or_else(|| selected_time(cert, &info));
+                .filter(|selected| {
+                    current_window.is_some_and(|(start, end)| *selected >= start && *selected < end)
+                })
+                .or_else(|| selected_time_for_leaf(leaf, &info, Some(leaf_not_after)));
             info.selected_time = selected;
             record.next_check = after(retry_seconds(info.retry_after));
             record.selected_time = selected;
@@ -493,6 +518,7 @@ struct Scheduled {
     notified: Option<Timestamp>,
     queued: bool,
     refresh_requested: bool,
+    last_seen_scan: u64,
 }
 
 impl Scheduled {
@@ -501,7 +527,13 @@ impl Scheduled {
             .snapshot
             .ari
             .as_ref()
-            .and_then(|info| selected_time_for_leaf(&self.snapshot.leaf_hash, info))
+            .and_then(|info| {
+                selected_time_for_leaf(
+                    &self.snapshot.leaf_hash,
+                    info,
+                    Some(self.snapshot.not_after),
+                )
+            })
             .filter(|time| self.notified != Some(*time));
         (!self.queued)
             .then_some(self.next_check)
@@ -539,6 +571,8 @@ pub(crate) async fn run(manager: &CertManager) {
     type Work<'a> = Pin<Box<dyn Future<Output = (String, Timestamp)> + Send + 'a>>;
     let mut work: Vec<Work<'_>> = Vec::new();
     let mut entries = HashMap::<String, Scheduled>::new();
+    let mut id_by_hash = HashMap::<String, String>::new();
+    let mut scan_generation: u64 = 0;
     let mut timers = Timers::new();
     let mut ready = VecDeque::new();
     let mut scan = tokio::time::interval(Duration::from_secs(60));
@@ -576,32 +610,99 @@ pub(crate) async fn run(manager: &CertManager) {
         });
         tokio::select! {
             _ = scan.tick() => {
-                let mut live = HashSet::new();
+                scan_generation = scan_generation.wrapping_add(1);
                 let now = Timestamp::now();
-                for snapshot in manager.cache.ari_snapshot() {
-                    if snapshot.not_after <= now { continue; }
-                    let id = identity(&snapshot.issuer_key, &snapshot.leaf_hash);
-                    // Alternate chains share one request and selected point.
-                    if !live.insert(id.clone()) { continue; }
-                    if let Some(entry) = entries.get_mut(&id) {
-                        unschedule(&mut timers, &id, entry);
-                        entry.snapshot = snapshot;
-                        if reload_schedules {
-                            if entry.queued { entry.refresh_requested = true; } else { entry.next_check = Timestamp::now(); }
+                manager.cache.visit_live_ari_entries(
+                    now,
+                    |hash, issuer_key, leaf_hash, not_after, ari| {
+                        // Fast path: unchanged cached chain hash already mapped
+                        // to its scheduled ARI leaf identity. Avoid deep-cloning
+                        // AriSnapshot, hashing issuer_key, or churning timers.
+                        if let Some(existing_id) = id_by_hash.get(hash)
+                            && let Some(entry) = entries.get_mut(existing_id)
+                            && entry.snapshot.issuer_key == issuer_key
+                            && entry.snapshot.leaf_hash == leaf_hash
+                        {
+                            if entry.last_seen_scan == scan_generation {
+                                return;
+                            }
+                            entry.last_seen_scan = scan_generation;
+                            let metadata_changed = entry.snapshot.not_after != not_after
+                                || entry.snapshot.ari.as_ref() != ari;
+                            if metadata_changed || reload_schedules {
+                                unschedule(&mut timers, existing_id, entry);
+                                entry.snapshot.not_after = not_after;
+                                if entry.snapshot.ari.as_ref() != ari {
+                                    entry.snapshot.ari = ari.cloned();
+                                }
+                                if reload_schedules {
+                                    if entry.queued {
+                                        entry.refresh_requested = true;
+                                    } else {
+                                        entry.next_check = now;
+                                    }
+                                }
+                                schedule(&mut timers, existing_id, entry);
+                            }
+                            return;
                         }
-                        schedule(&mut timers, &id, entry);
-                    } else {
-                        let entry = Scheduled { snapshot, next_check: Timestamp::now(), notified: None, queued: false, refresh_requested: false };
-                        schedule(&mut timers, &id, &entry);
-                        entries.insert(id, entry);
-                    }
-                }
+
+                        let id = identity(issuer_key, leaf_hash);
+                        if let Some(entry) = entries.get_mut(&id) {
+                            // Alternate chains share one request and selected point.
+                            if entry.last_seen_scan == scan_generation {
+                                return;
+                            }
+                            entry.last_seen_scan = scan_generation;
+                            unschedule(&mut timers, &id, entry);
+                            id_by_hash.remove(&entry.snapshot.hash);
+                            id_by_hash.insert(hash.to_owned(), id.clone());
+                            entry.snapshot = crate::cache::AriSnapshot {
+                                hash: hash.to_owned(),
+                                issuer_key: issuer_key.to_owned(),
+                                leaf_hash: leaf_hash.to_owned(),
+                                not_after,
+                                ari: ari.cloned(),
+                            };
+                            if reload_schedules {
+                                if entry.queued {
+                                    entry.refresh_requested = true;
+                                } else {
+                                    entry.next_check = now;
+                                }
+                            }
+                            schedule(&mut timers, &id, entry);
+                        } else {
+                            let snapshot = crate::cache::AriSnapshot {
+                                hash: hash.to_owned(),
+                                issuer_key: issuer_key.to_owned(),
+                                leaf_hash: leaf_hash.to_owned(),
+                                not_after,
+                                ari: ari.cloned(),
+                            };
+                            let entry = Scheduled {
+                                snapshot,
+                                next_check: now,
+                                notified: None,
+                                queued: false,
+                                refresh_requested: false,
+                                last_seen_scan: scan_generation,
+                            };
+                            id_by_hash.insert(hash.to_owned(), id.clone());
+                            schedule(&mut timers, &id, &entry);
+                            entries.insert(id, entry);
+                        }
+                    },
+                );
                 entries.retain(|id, entry| {
-                    if live.contains(id) { return true; }
+                    if entry.last_seen_scan == scan_generation {
+                        return true;
+                    }
+                    id_by_hash.remove(&entry.snapshot.hash);
                     unschedule(&mut timers, id, entry);
                     false
                 });
-                ready.retain(|id| live.contains(id));
+                ready.retain(|id| entries.contains_key(id));
                 reload_schedules = false;
             }
             _ = async {
@@ -615,11 +716,16 @@ pub(crate) async fn run(manager: &CertManager) {
                     let mut notify = false;
                     for id in ids {
                         let Some(entry) = entries.get_mut(&id) else { continue; };
-                        if let Some(selected) = entry.snapshot.ari.as_ref().and_then(|info| selected_time_for_leaf(&entry.snapshot.leaf_hash, info))
-                            && selected <= Timestamp::now() && entry.notified != Some(selected) {
-                                entry.notified = Some(selected);
-                                notify = true;
-                            }
+                        if let Some(selected) = entry.snapshot.ari.as_ref().and_then(|info| {
+                            selected_time_for_leaf(
+                                &entry.snapshot.leaf_hash,
+                                info,
+                                Some(entry.snapshot.not_after),
+                            )
+                        }) && selected <= Timestamp::now() && entry.notified != Some(selected) {
+                            entry.notified = Some(selected);
+                            notify = true;
+                        }
                         if !entry.queued && entry.next_check <= Timestamp::now() {
                             entry.queued = true;
                             ready.push_back(id.clone());
@@ -636,13 +742,25 @@ pub(crate) async fn run(manager: &CertManager) {
                                 let id = identity(&snapshot.issuer_key, &snapshot.leaf_hash);
                                 if let Some(entry) = entries.get_mut(&id) {
                                     unschedule(&mut timers, &id, entry);
+                                    if entry.snapshot.hash != snapshot.hash {
+                                        id_by_hash.remove(&entry.snapshot.hash);
+                                        id_by_hash.insert(snapshot.hash.clone(), id.clone());
+                                    }
                                     entry.snapshot = snapshot;
                                     if change.reload {
                                         if entry.queued { entry.refresh_requested = true; } else { entry.next_check = Timestamp::now(); }
                                     }
                                     schedule(&mut timers, &id, entry);
                                 } else {
-                                    let entry = Scheduled { snapshot, next_check: Timestamp::now(), notified: None, queued: false, refresh_requested: false };
+                                    id_by_hash.insert(snapshot.hash.clone(), id.clone());
+                                    let entry = Scheduled {
+                                        snapshot,
+                                        next_check: Timestamp::now(),
+                                        notified: None,
+                                        queued: false,
+                                        refresh_requested: false,
+                                        last_seen_scan: scan_generation,
+                                    };
                                     schedule(&mut timers, &id, &entry);
                                     entries.insert(id, entry);
                                 }

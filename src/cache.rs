@@ -429,7 +429,9 @@ fn renewal_urgency_key(
     let expired_rank = u8::from(cert.not_after > now);
     let effective_due = leaf
         .zip(ari)
-        .and_then(|(leaf, info)| crate::ari::selected_time_for_leaf(leaf, info))
+        .and_then(|(leaf, info)| {
+            crate::ari::selected_time_for_leaf(leaf, info, Some(cert.not_after))
+        })
         .map_or(cert.not_after, |ari| ari.min(cert.not_after));
     (expired_rank, effective_due, cert.not_after)
 }
@@ -1161,6 +1163,7 @@ impl CertCache {
             .map(|entry| (entry.certificate.clone(), entry.ari.clone()))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ari_snapshot(&self) -> Vec<AriSnapshot> {
         let state = self.state.read().unwrap_or_else(|error| error.into_inner());
         state
@@ -1181,6 +1184,42 @@ impl CertCache {
                 })
             })
             .collect()
+    }
+
+    /// Visit non-expired managed ARI entries by reference without allocating a
+    /// full `Vec<AriSnapshot>` or cloning unchanged metadata on periodic scans.
+    pub(crate) fn visit_live_ari_entries<F>(&self, now: Timestamp, mut visit: F)
+    where
+        F: FnMut(&str, &str, &str, Timestamp, Option<&crate::RenewalInfo>),
+    {
+        let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        for hash in &state.managed_hashes {
+            let Some(entry) = state.certificates.get(hash) else {
+                continue;
+            };
+            if entry.certificate.not_after <= now {
+                continue;
+            }
+            if let Some(leaf_hash) = entry.leaf_hash.as_deref() {
+                visit(
+                    &entry.certificate.hash,
+                    &entry.certificate.issuer_key,
+                    leaf_hash,
+                    entry.certificate.not_after,
+                    entry.ari.as_ref(),
+                );
+            } else if let Some(computed_leaf) =
+                crate::storage::certificate_leaf_hash(&entry.certificate)
+            {
+                visit(
+                    &entry.certificate.hash,
+                    &entry.certificate.issuer_key,
+                    &computed_leaf,
+                    entry.certificate.not_after,
+                    entry.ari.as_ref(),
+                );
+            }
+        }
     }
 
     pub(crate) fn ari_entry(&self, hash: &str) -> Option<AriSnapshot> {

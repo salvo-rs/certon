@@ -285,7 +285,7 @@ async fn the_whole_zone_walk_has_a_ten_second_deadline() {
 #[tokio::test]
 async fn cname_delegation_writes_and_deletes_at_resolved_target_in_delegated_zone() {
     use hickory_resolver::proto::op::{Message, OpCode};
-    use hickory_resolver::proto::rr::rdata::{CNAME, SOA};
+    use hickory_resolver::proto::rr::rdata::{CNAME, SOA, TXT};
     use hickory_resolver::proto::rr::{Name, RData, Record};
 
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -297,6 +297,7 @@ async fn cname_delegation_writes_and_deletes_at_resolved_target_in_delegated_zon
         queries: std::sync::Mutex::new(Vec::new()),
         received: tokio::sync::Notify::new(),
     });
+    let server_state = Arc::clone(&state);
     let server = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         loop {
@@ -304,6 +305,11 @@ async fn cname_delegation_writes_and_deletes_at_resolved_target_in_delegated_zon
             let req = Message::from_vec(&buf[..len]).unwrap();
             let q = &req.queries[0];
             let qname = q.name.to_ascii().to_lowercase();
+            server_state
+                .queries
+                .lock()
+                .unwrap()
+                .push((qname.clone(), q.query_type));
             let mut resp = Message::response(req.metadata.id, OpCode::Query);
             resp.metadata.authoritative = true;
             resp.metadata.recursion_desired = req.metadata.recursion_desired;
@@ -338,6 +344,17 @@ async fn cname_delegation_writes_and_deletes_at_resolved_target_in_delegated_zon
                     }
                     _ => {}
                 }
+            } else if q.query_type == RecordType::TXT
+                && qname == "_acme-challenge.cust1.delegated.test."
+                && let Some(values) = server_state.records.lock().unwrap().get(&qname)
+            {
+                for value in values {
+                    resp.answers.push(Record::from_rdata(
+                        q.name.clone(),
+                        60,
+                        RData::TXT(TXT::try_new(std::iter::once(value.as_bytes())).unwrap()),
+                    ));
+                }
             }
             let _ = socket.send_to(&resp.to_vec().unwrap(), peer).await;
         }
@@ -353,7 +370,7 @@ async fn cname_delegation_writes_and_deletes_at_resolved_target_in_delegated_zon
         Duration::from_secs(2),
         Duration::from_millis(5),
     );
-    solver.resolvers = Some(vec![address]);
+    solver.resolvers = Some(vec![address.clone()]);
 
     solver
         .present("app.example.test", "token", "token.thumbprint")
@@ -367,6 +384,30 @@ async fn cname_delegation_writes_and_deletes_at_resolved_target_in_delegated_zon
             .unwrap()
             .contains_key("_acme-challenge.cust1.delegated.test."),
         "expected TXT record under delegated CNAME target name"
+    );
+
+    // `wait` must check propagation at the effective CNAME target FQDN where
+    // `present` wrote the TXT record (and also work on an independent solver
+    // instance via fallback CNAME/SOA resolution).
+    solver
+        .wait("app.example.test", "token", "token.thumbprint")
+        .await
+        .unwrap();
+    let mut independent_waiter = Dns01Solver::with_timeouts(
+        Box::new(Handle(Arc::clone(&provider))),
+        Duration::from_secs(2),
+        Duration::from_millis(5),
+    );
+    independent_waiter.resolvers = Some(vec![address]);
+    independent_waiter
+        .wait("app.example.test", "token", "token.thumbprint")
+        .await
+        .unwrap();
+    assert!(
+        state.queries.lock().unwrap().iter().any(|(name, kind)| {
+            *kind == RecordType::TXT && name == "_acme-challenge.cust1.delegated.test."
+        }),
+        "expected propagation check to query TXT at delegated CNAME target"
     );
 
     solver

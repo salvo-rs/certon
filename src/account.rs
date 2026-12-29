@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{
     KeyType, decode_private_key_pem, encode_private_key_pem, generate_private_key,
@@ -211,6 +212,29 @@ struct AccountSnapshot {
     private_key_pem: String,
 }
 
+impl AccountSnapshot {
+    fn take_parts(&mut self) -> (AcmeAccount, String) {
+        let empty = AcmeAccount {
+            status: String::new(),
+            contact: Vec::new(),
+            location: String::new(),
+            terms_of_service_agreed: false,
+            private_key_pem: String::new(),
+            key_type: KeyType::default(),
+        };
+        let registration = std::mem::replace(&mut self.registration, empty);
+        let private_key_pem = std::mem::take(&mut self.private_key_pem);
+        (registration, private_key_pem)
+    }
+}
+
+impl Drop for AccountSnapshot {
+    fn drop(&mut self) {
+        self.private_key_pem.zeroize();
+        self.registration.private_key_pem.zeroize();
+    }
+}
+
 /// A missing binding is not the explicitly configured empty identity (`null`).
 #[derive(Default)]
 struct RequiredEmail {
@@ -264,16 +288,16 @@ fn account_migration_required() -> crate::Error {
     crate::Error::Config("an account exists in an unbound legacy CA namespace; explicitly call account::migrate_account_ca_identity with the original account key/registration after confirming its directory endpoint".into())
 }
 
-async fn account_bytes(storage: &dyn Storage, key: &str) -> Result<Option<Vec<u8>>> {
+async fn account_bytes(storage: &dyn Storage, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
     match storage.load(key).await {
-        Ok(bytes) => Ok(Some(bytes)),
+        Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
         Err(crate::Error::Storage(StorageError::NotFound(_))) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
 fn read_bound_snapshot(bytes: &[u8], ca_url: &str, email: &str) -> Result<AcmeAccount> {
-    let snapshot: AccountSnapshot = serde_json::from_slice(bytes)
+    let mut snapshot: AccountSnapshot = serde_json::from_slice(bytes)
         .map_err(|error| AcmeError::Account(format!("invalid account snapshot: {error}")))?;
     if snapshot.version != 2 {
         return Err(account_migration_required());
@@ -284,7 +308,8 @@ fn read_bound_snapshot(bytes: &[u8], ca_url: &str, email: &str) -> Result<AcmeAc
     {
         return Err(crate::Error::Config("account snapshot is bound to a different CA endpoint or configured identity, or lacks its required binding".into()));
     }
-    validate_account(snapshot.registration, snapshot.private_key_pem)
+    let (registration, private_key_pem) = snapshot.take_parts();
+    validate_account(registration, private_key_pem)
 }
 
 async fn discovered_account(
@@ -297,13 +322,13 @@ async fn discovered_account(
     let Some(bytes) = account_bytes(storage, &key).await? else {
         return Ok(None);
     };
-    let snapshot: AccountSnapshot = serde_json::from_slice(&bytes).map_err(|error| {
+    let mut snapshot: AccountSnapshot = serde_json::from_slice(&bytes).map_err(|error| {
         AcmeError::Account(format!("invalid discovered account snapshot: {error}"))
     })?;
     if snapshot.version != 2 || !snapshot.configured_email.present {
         return Err(account_migration_required());
     }
-    let email = snapshot.configured_email.value;
+    let email = snapshot.configured_email.value.take();
     if storage_key_account_snapshot(issuer, email.as_deref().unwrap_or_default()) != key {
         return Err(crate::Error::Config(
             "discovered account snapshot is in another configured identity's slot".into(),
@@ -322,7 +347,7 @@ async fn read_legacy_account(
 ) -> Result<Option<AcmeAccount>> {
     let [snapshot, registration, key] = legacy_account_keys(issuer, email);
     if let Some(bytes) = account_bytes(storage, &snapshot).await? {
-        let snapshot: AccountSnapshot = serde_json::from_slice(&bytes)
+        let mut snapshot: AccountSnapshot = serde_json::from_slice(&bytes)
             .map_err(|error| AcmeError::Account(format!("invalid account snapshot: {error}")))?;
         if snapshot.version == 2 {
             if ignore_bound_foreign
@@ -339,19 +364,23 @@ async fn read_legacy_account(
         if snapshot.version != 1 {
             return Err(AcmeError::Account("unsupported account snapshot version".into()).into());
         }
-        return validate_account(snapshot.registration, snapshot.private_key_pem).map(Some);
+        let (registration, private_key_pem) = snapshot.take_parts();
+        return validate_account(registration, private_key_pem).map(Some);
     }
     match (
         account_bytes(storage, &registration).await?,
         account_bytes(storage, &key).await?,
     ) {
         (None, None) => Ok(None),
-        (Some(registration), Some(key)) => {
+        (Some(registration), Some(mut key)) => {
             let registration = serde_json::from_slice(&registration).map_err(|error| {
                 AcmeError::Account(format!("invalid legacy account registration: {error}"))
             })?;
-            let key = String::from_utf8(key).map_err(|error| {
-                AcmeError::Account(format!("account private key is not UTF-8: {error}"))
+            let key_bytes = std::mem::take(&mut *key);
+            let key = String::from_utf8(key_bytes).map_err(|error| {
+                let mut invalid = error.into_bytes();
+                invalid.zeroize();
+                AcmeError::Account("account private key is not UTF-8".into())
             })?;
             validate_account(registration, key).map(Some)
         }
@@ -458,9 +487,10 @@ pub(crate) async fn record_account_migration(
 }
 
 fn validate_account(mut account: AcmeAccount, key_pem: String) -> Result<AcmeAccount> {
+    let mut key_pem = Zeroizing::new(key_pem);
     let key = decode_private_key_pem(&key_pem)
         .map_err(|e| AcmeError::Account(format!("could not decode account's private key: {e}")))?;
-    account.private_key_pem = key_pem;
+    account.private_key_pem = std::mem::take(&mut *key_pem);
     account.key_type = key.key_type();
     Ok(account)
 }
@@ -553,10 +583,11 @@ pub async fn migrate_account_ca_identity(
     let mut publication = None;
     let mut target_bound = false;
     if let Some(bytes) = account_bytes(storage.as_ref(), &target).await? {
-        let snapshot: AccountSnapshot = serde_json::from_slice(&bytes)
+        let mut snapshot: AccountSnapshot = serde_json::from_slice(&bytes)
             .map_err(|error| AcmeError::Account(format!("invalid account snapshot: {error}")))?;
         let current = if snapshot.version == 1 {
-            validate_account(snapshot.registration, snapshot.private_key_pem)?
+            let (registration, private_key_pem) = snapshot.take_parts();
+            validate_account(registration, private_key_pem)?
         } else {
             read_bound_snapshot(&bytes, ca_url, email)?
         };
@@ -627,8 +658,10 @@ pub(crate) async fn save_account_for_email(
         registration: account.clone(),
         private_key_pem: account.private_key_pem.clone(),
     };
-    let bytes = serde_json::to_vec(&snapshot)
-        .map_err(|e| AcmeError::Account(format!("failed to serialise account snapshot: {e}")))?;
+    let bytes =
+        Zeroizing::new(serde_json::to_vec(&snapshot).map_err(|e| {
+            AcmeError::Account(format!("failed to serialise account snapshot: {e}"))
+        })?);
     storage
         .store(&storage_key_account_snapshot(&issuer_key, email), &bytes)
         .await?;
@@ -1604,5 +1637,38 @@ mod tests {
             account_reg_lock_key(&acct),
             "register_acme_account_admin@example.com"
         );
+    }
+
+    #[test]
+    fn account_snapshot_zeroizes_on_drop_while_public_structs_allow_partial_moves() {
+        let acct = new_account("admin@example.com", KeyType::EcdsaP256).unwrap();
+        // Public struct partial moves must remain valid for downstream callers (M-3.1).
+        let moved_contact = acct.contact;
+        let moved_key_pem = acct.private_key_pem;
+        assert_eq!(moved_contact, vec!["mailto:admin@example.com"]);
+        assert!(!moved_key_pem.is_empty());
+
+        let mut snapshot = AccountSnapshot {
+            version: 2,
+            ca_url: Some("https://acme.example/directory".into()),
+            configured_email: RequiredEmail {
+                present: true,
+                value: Some("admin@example.com".into()),
+            },
+            registration: AcmeAccount {
+                status: "valid".into(),
+                contact: moved_contact,
+                location: "https://acme.example/acct/1".into(),
+                terms_of_service_agreed: true,
+                private_key_pem: moved_key_pem.clone(),
+                key_type: KeyType::EcdsaP256,
+            },
+            private_key_pem: moved_key_pem.clone(),
+        };
+        let (reg, extracted_pem) = snapshot.take_parts();
+        assert_eq!(extracted_pem, moved_key_pem);
+        assert_eq!(reg.private_key_pem, moved_key_pem);
+        assert!(snapshot.private_key_pem.is_empty());
+        assert!(snapshot.registration.private_key_pem.is_empty());
     }
 }

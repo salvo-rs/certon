@@ -21,6 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use jiff::Timestamp;
 use tokio::sync::Mutex;
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result, StorageError};
 use crate::storage::{KeyInfo, LockToken, Storage, storage_identity_hash};
@@ -408,7 +409,7 @@ impl FileStorage {
         let temp_name = format!(".certon-write-{:032x}.tmp", rand::random::<u128>());
         let temp_path = path.with_file_name(temp_name);
 
-        let data = data.to_vec();
+        let data = Zeroizing::new(data.to_vec());
         let temporary = tokio::task::spawn_blocking(move || {
             TemporaryWrite::write_with_locks(temp_path, _mode, locks, |file| {
                 file.write_all(&data)?;

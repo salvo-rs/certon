@@ -23,7 +23,7 @@ use std::path::Path;
 use jiff::{SignedDuration, Timestamp};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use x509_parser::prelude::*;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::acme_client::RenewalInfo;
 use crate::error::{CertError, CryptoError, Result};
@@ -348,12 +348,12 @@ impl Certificate {
                 cert_path.display()
             ))
         })?;
-        let key_pem = std::fs::read(key_path).map_err(|e| {
+        let key_pem = Zeroizing::new(std::fs::read(key_path).map_err(|e| {
             CryptoError::InvalidKey(format!(
                 "failed to read key file {}: {e}",
                 key_path.display()
             ))
-        })?;
+        })?);
         Self::from_pem(&cert_pem, &key_pem)
     }
 
@@ -830,7 +830,7 @@ fn parse_private_key_from_pem(pem_str: &str) -> Result<PrivateKeyDer<'static>> {
         .map_err(|e| CryptoError::InvalidKey(format!("failed to parse key PEM: {e}")))?;
 
     let tag = parsed.tag().to_owned();
-    let der = parsed.into_contents();
+    let mut der = parsed.into_contents();
 
     match tag.as_str() {
         "PRIVATE KEY" | "ED25519 PRIVATE KEY" => {
@@ -846,9 +846,13 @@ fn parse_private_key_from_pem(pem_str: &str) -> Result<PrivateKeyDer<'static>> {
             // Fallback: try PKCS#8.
             Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
         }
-        _ => Err(
-            CryptoError::InvalidKey(format!("unsupported PEM tag for private key: {tag}")).into(),
-        ),
+        _ => {
+            der.zeroize();
+            Err(
+                CryptoError::InvalidKey(format!("unsupported PEM tag for private key: {tag}"))
+                    .into(),
+            )
+        }
     }
 }
 

@@ -265,10 +265,10 @@ async fn finish_stopped_challenge_server(handle: &mut Option<ChallengeServer>) {
 /// registers the identifier (token or domain) and key authorization here.
 /// On cleanup, the entry is removed. This allows looking up active
 /// challenges globally without direct access to a specific solver instance.
-static ACTIVE_CHALLENGES: OnceLock<RwLock<HashMap<String, ChallengeOwner>>> = OnceLock::new();
+static ACTIVE_CHALLENGES: OnceLock<SyncRwLock<HashMap<String, ChallengeOwner>>> = OnceLock::new();
 
-fn active_challenges() -> &'static RwLock<HashMap<String, ChallengeOwner>> {
-    ACTIVE_CHALLENGES.get_or_init(|| RwLock::new(HashMap::new()))
+fn active_challenges() -> &'static SyncRwLock<HashMap<String, ChallengeOwner>> {
+    ACTIVE_CHALLENGES.get_or_init(|| SyncRwLock::new(HashMap::new()))
 }
 
 /// Look up the key authorization for an active challenge by its identifier.
@@ -277,23 +277,15 @@ fn active_challenges() -> &'static RwLock<HashMap<String, ChallengeOwner>> {
 /// identifier (token for HTTP-01, domain for TLS-ALPN-01), or `None`
 /// otherwise.
 pub fn get_active_challenge(identifier: &str) -> Option<String> {
-    let rt = tokio::runtime::Handle::try_current();
-    match rt {
-        Ok(_handle) => {
-            // Cannot block_on inside async; try_read instead.
-            let map = active_challenges().try_read().ok()?;
-            map.get(identifier).map(|owner| owner.key_auth.clone())
-        }
-        Err(_) => None,
-    }
+    active_challenges()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(identifier)
+        .map(|owner| owner.key_auth.clone())
 }
 
 pub(crate) async fn wait_for_active_challenge(identifier: &str) -> Option<String> {
-    active_challenges()
-        .read()
-        .await
-        .get(identifier)
-        .map(|owner| owner.key_auth.clone())
+    get_active_challenge(identifier)
 }
 
 /// The caller holds the registry write guard while updating the local map,
@@ -345,6 +337,16 @@ pub trait Solver: Send + Sync {
     /// Clean up after the challenge (e.g. stop the server, delete the DNS
     /// record, remove the certificate from the cache).
     async fn cleanup(&self, domain: &str, token: &str, key_auth: &str) -> Result<()>;
+
+    /// Optional challenge target key used to serialize authorizations that
+    /// write to the same underlying validation record (for example, DNS-01
+    /// `example.com` + `*.example.com`, an explicit `override_domain`, or
+    /// distinct domains whose `_acme-challenge` records CNAME to the same
+    /// validation FQDN).
+    #[doc(hidden)]
+    async fn coordination_key(&self, _domain: &str) -> Option<String> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -661,10 +663,14 @@ impl Solver for Http01Solver {
         // Bind before publishing: rollback cannot establish that a previous
         // registration still belongs to a live owner after another cleanup.
         self.ensure_server_running(&mut handle).await?;
-        let mut registry = active_challenges().write().await;
-        let mut challenges = self.challenges.write().await;
-        challenges.insert(token.to_owned(), key_auth.to_owned());
-        registry.insert(token.to_owned(), ChallengeOwner::new(token, key_auth));
+        {
+            let mut challenges = self.challenges.write().await;
+            let mut registry = active_challenges()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            challenges.insert(token.to_owned(), key_auth.to_owned());
+            registry.insert(token.to_owned(), ChallengeOwner::new(token, key_auth));
+        }
         debug!(token, "HTTP-01 challenge presented");
         Ok(())
     }
@@ -672,8 +678,10 @@ impl Solver for Http01Solver {
     async fn cleanup(&self, _domain: &str, token: &str, key_auth: &str) -> Result<()> {
         let mut handle = self.server_handle.lock().await;
         let should_stop = {
-            let mut registry = active_challenges().write().await;
             let mut challenges = self.challenges.write().await;
+            let mut registry = active_challenges()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             if challenges
                 .get(token)
                 .is_some_and(|current| current == key_auth)
@@ -737,17 +745,23 @@ impl Default for EmbeddedHttp01Solver {
 #[async_trait]
 impl Solver for EmbeddedHttp01Solver {
     async fn present(&self, _domain: &str, token: &str, key_auth: &str) -> Result<()> {
-        let mut registry = active_challenges().write().await;
-        let mut challenges = self.challenges.write().await;
-        challenges.insert(token.to_owned(), key_auth.to_owned());
-        registry.insert(token.to_owned(), ChallengeOwner::new(token, key_auth));
+        {
+            let mut challenges = self.challenges.write().await;
+            let mut registry = active_challenges()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            challenges.insert(token.to_owned(), key_auth.to_owned());
+            registry.insert(token.to_owned(), ChallengeOwner::new(token, key_auth));
+        }
         debug!(token, "embedded HTTP-01 challenge presented");
         Ok(())
     }
 
     async fn cleanup(&self, _domain: &str, token: &str, key_auth: &str) -> Result<()> {
-        let mut registry = active_challenges().write().await;
         let mut challenges = self.challenges.write().await;
+        let mut registry = active_challenges()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if challenges
             .get(token)
             .is_some_and(|current| current == key_auth)
@@ -983,12 +997,16 @@ impl Solver for TlsAlpn01Solver {
         // The resolver shares the map, so an empty listener can be prepared
         // before the proof is published. The CA is notified only after present.
         self.ensure_server_running(&mut handle).await?;
-        let mut registry = active_challenges().write().await;
-        self.challenges
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(server_name, prepared);
-        registry.insert(domain.to_owned(), ChallengeOwner::new(token, key_auth));
+        {
+            let mut registry = active_challenges()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            self.challenges
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(server_name, prepared);
+            registry.insert(domain.to_owned(), ChallengeOwner::new(token, key_auth));
+        }
         debug!(domain, "TLS-ALPN-01 challenge presented");
         Ok(())
     }
@@ -1001,7 +1019,9 @@ impl Solver for TlsAlpn01Solver {
         let server_name = crate::challenge::tls_alpn_server_name(domain).to_lowercase();
         let mut handle = self.server_handle.lock().await;
         let should_stop = {
-            let mut registry = active_challenges().write().await;
+            let mut registry = active_challenges()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let mut challenges = self.challenges.write().unwrap_or_else(|e| e.into_inner());
             if challenges
                 .get(&server_name)
@@ -1078,10 +1098,14 @@ impl Solver for EmbeddedTlsAlpn01Solver {
             .map_err(|e| Error::Other(format!("failed to load challenge signing key: {e}")))?;
         let cert = Arc::new(rustls::sign::CertifiedKey::new(certs, key));
 
-        let mut registry = active_challenges().write().await;
-        self.resolver
-            .set_owned_challenge_cert(domain, cert, token, key_auth);
-        registry.insert(domain.to_owned(), ChallengeOwner::new(token, key_auth));
+        {
+            let mut registry = active_challenges()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            self.resolver
+                .set_owned_challenge_cert(domain, cert, token, key_auth);
+            registry.insert(domain.to_owned(), ChallengeOwner::new(token, key_auth));
+        }
         debug!(domain, "embedded TLS-ALPN-01 challenge presented");
         Ok(())
     }
@@ -1092,7 +1116,9 @@ impl Solver for EmbeddedTlsAlpn01Solver {
             .map_or_else(|_| domain.to_owned(), |address| address.to_string());
         let domain = identifier.as_str();
 
-        let mut registry = active_challenges().write().await;
+        let mut registry = active_challenges()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         self.resolver
             .remove_owned_challenge_cert(domain, token, key_auth);
         unregister_active_challenge_if_matching(&mut registry, domain, token, key_auth);
@@ -1173,15 +1199,23 @@ pub struct Dns01Solver {
     skip_propagation_check: bool,
     /// Remembered records for efficient cleanup, keyed by (dns_name, value).
     records: RwLock<HashMap<(String, String), DnsRecordMemory>>,
+    /// Per-resolved-target serialization guards so concurrent orders whose
+    /// challenge records resolve (directly or via CNAME) to the same target
+    /// FQDN do not overwrite each other's TXT record between `present` and
+    /// `cleanup`.
+    target_locks: std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 
-/// Information remembered about a presented DNS record, used for cleanup.
+/// Information remembered about a presented DNS record, used for propagation
+/// checks and cleanup.
 #[cfg(feature = "dns-01")]
 #[derive(Clone)]
 struct DnsRecordMemory {
     zone: String,
     relative_name: String,
     value: String,
+    resolved_fqdn: String,
+    target_guard: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 #[cfg(feature = "dns-01")]
@@ -1201,6 +1235,7 @@ impl Dns01Solver {
             resolvers: None,
             skip_propagation_check: false,
             records: RwLock::new(HashMap::new()),
+            target_locks: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1220,7 +1255,21 @@ impl Dns01Solver {
             resolvers: None,
             skip_propagation_check: false,
             records: RwLock::new(HashMap::new()),
+            target_locks: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Look up or create the serialization mutex for a resolved target FQDN.
+    fn target_lock(&self, resolved_fqdn: &str) -> Arc<Mutex<()>> {
+        let key = from_fqdn(resolved_fqdn).to_lowercase();
+        let mut locks = self.target_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let mutex = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&mutex));
+        mutex
     }
 
     /// Skip local TXT polling and let the CA check the challenge record.
@@ -1291,33 +1340,64 @@ impl Solver for Dns01Solver {
             "creating DNS TXT record for ACME challenge"
         );
 
+        // Serialize concurrent presentations that resolve (directly or via
+        // CNAME delegation) to the same effective TXT record FQDN, holding the
+        // guard across `set_record` through `cleanup`.
+        let existing_guard = {
+            let records = self.records.read().await;
+            records
+                .get(&(dns_name.clone(), txt_value.clone()))
+                .filter(|mem| mem.resolved_fqdn.eq_ignore_ascii_case(&resolved.fqdn))
+                .and_then(|mem| mem.target_guard.clone())
+        };
+        let target_guard = match existing_guard {
+            Some(guard) => guard,
+            None => Arc::new(self.target_lock(&resolved.fqdn).lock_owned().await),
+        };
+
         // Remember the intended record before contacting the provider: a
-        // cancelled request may already have created the remote TXT record.
+        // cancelled or failed request may already have created the remote TXT
+        // record before its response arrived.
+        let record_key = (dns_name, txt_value.clone());
         let memory = DnsRecordMemory {
             zone: zone.clone(),
             relative_name: relative_name.clone(),
             value: txt_value.clone(),
+            resolved_fqdn: resolved.fqdn.clone(),
+            target_guard: Some(target_guard),
         };
         {
             let mut records = self.records.write().await;
-            records.insert((dns_name, txt_value.clone()), memory);
+            records.insert(record_key.clone(), memory);
         }
 
-        self.provider
+        if let Err(err) = self
+            .provider
             .set_record(&zone, &relative_name, &txt_value, self.ttl)
-            .await?;
+            .await
+        {
+            // Release the per-target lock so callers that do not invoke
+            // `cleanup` after a `present` error cannot wedge future challenges
+            // on this FQDN, while retaining the record metadata so `cleanup`
+            // can still delete any remote TXT record created before a lost or
+            // timed-out response.
+            if let Some(entry) = self.records.write().await.get_mut(&record_key) {
+                entry.target_guard = None;
+            }
+            return Err(err);
+        }
 
         Ok(())
     }
 
     async fn wait(&self, domain: &str, _token: &str, key_auth: &str) -> Result<()> {
         let dns_name = self.dns_name(domain);
-        let fqdn = from_fqdn(&dns_name);
+        let txt_value = challenge_record_value(key_auth);
 
         // If a propagation delay is configured, sleep before checking.
         if let Some(delay) = self.propagation_delay {
             debug!(
-                fqdn = %fqdn,
+                fqdn = %from_fqdn(&dns_name),
                 delay = ?delay,
                 "sleeping for configured propagation delay before checking DNS"
             );
@@ -1328,6 +1408,27 @@ impl Solver for Dns01Solver {
             return Ok(());
         }
 
+        // Check propagation at the effective CNAME delegation target FQDN
+        // where `present` wrote the TXT record (falling back to live CNAME/SOA
+        // discovery if `wait` was invoked independently).
+        let target_fqdn = {
+            let records = self.records.read().await;
+            records
+                .get(&(dns_name.clone(), txt_value.clone()))
+                .map(|mem| mem.resolved_fqdn.clone())
+        };
+        let target_fqdn = match target_fqdn {
+            Some(fqdn) => fqdn,
+            None => {
+                match find_zone_by_fqdn_with_resolvers(&dns_name, self.resolvers.as_deref()).await?
+                {
+                    Some(resolved) => resolved.fqdn,
+                    None => dns_name,
+                }
+            }
+        };
+        let fqdn = from_fqdn(&target_fqdn);
+
         debug!(
             fqdn = %fqdn,
             "waiting for DNS propagation of challenge TXT record"
@@ -1335,7 +1436,7 @@ impl Solver for Dns01Solver {
 
         check_dns_propagation_with_resolvers(
             &fqdn,
-            &challenge_record_value(key_auth),
+            &txt_value,
             self.propagation_timeout,
             self.propagation_check_interval,
             self.resolvers.as_deref(),
@@ -1348,32 +1449,68 @@ impl Solver for Dns01Solver {
     async fn cleanup(&self, domain: &str, _token: &str, key_auth: &str) -> Result<()> {
         let dns_name = self.dns_name(domain);
         let txt_value = challenge_record_value(key_auth);
+        let record_key = (dns_name.clone(), txt_value);
 
         let memory = {
             let records = self.records.read().await;
-            records.get(&(dns_name.clone(), txt_value.clone())).cloned()
+            records.get(&record_key).cloned()
         };
 
         if let Some(mem) = memory {
+            // If `present` (or an earlier `cleanup` attempt) returned an error
+            // and released `target_guard`, re-acquire the per-target lock so
+            // this `delete_record` cannot interleave with a concurrent
+            // challenge's active `present..cleanup` window on the same target.
+            let (mem, _cleanup_guard) = match mem.target_guard.clone() {
+                Some(guard) => (mem, guard),
+                None => {
+                    let guard = Arc::new(self.target_lock(&mem.resolved_fqdn).lock_owned().await);
+                    let Some(current) = self.records.read().await.get(&record_key).cloned() else {
+                        return Ok(());
+                    };
+                    (current, guard)
+                }
+            };
             debug!(
                 zone = %mem.zone,
                 name = %mem.relative_name,
                 "deleting DNS TXT record for ACME challenge"
             );
-            self.provider
+            if let Err(err) = self
+                .provider
                 .delete_record(&mem.zone, &mem.relative_name, &mem.value)
-                .await?;
+                .await
+            {
+                // Release the per-target lock if deletion completed with an
+                // error so callers that log-and-continue do not wedge future
+                // challenges on this FQDN, while retaining the record metadata
+                // for any explicit retry.
+                if let Some(entry) = self.records.write().await.get_mut(&record_key) {
+                    entry.target_guard = None;
+                }
+                return Err(err);
+            }
             // Retain the intent while deletion is in flight so cancellation
             // cleanup can retry an interrupted provider request.
-            self.records.write().await.remove(&(dns_name, txt_value));
+            self.records.write().await.remove(&record_key);
         } else {
-            warn!(
+            debug!(
                 dns_name = %dns_name,
-                "no memory of presenting DNS record (cleanup may be incomplete)"
+                "no remembered DNS record to delete during cleanup"
             );
         }
 
         Ok(())
+    }
+
+    async fn coordination_key(&self, domain: &str) -> Option<String> {
+        let dns_name = self.dns_name(domain);
+        let effective =
+            match find_zone_by_fqdn_with_resolvers(&dns_name, self.resolvers.as_deref()).await {
+                Ok(Some(resolved)) => resolved.fqdn,
+                _ => dns_name,
+            };
+        Some(format!("dns-01:{}", from_fqdn(&effective).to_lowercase()))
     }
 }
 // ===========================================================================
@@ -1518,6 +1655,10 @@ impl Solver for DistributedSolver {
         .await;
         let inner_result = self.inner.cleanup(domain, token, key_auth).await;
         storage_result.and(inner_result)
+    }
+
+    async fn coordination_key(&self, domain: &str) -> Option<String> {
+        self.inner.coordination_key(domain).await
     }
 }
 
@@ -1748,7 +1889,7 @@ mod tests {
             .write()
             .await
             .insert("cancelled-old".into(), "old.thumb".into());
-        active_challenges().write().await.insert(
+        active_challenges().write().unwrap().insert(
             "cancelled-old".into(),
             ChallengeOwner::new("cancelled-old", "old.thumb"),
         );
@@ -1885,7 +2026,7 @@ mod tests {
         assert_eq!(
             active_challenges()
                 .read()
-                .await
+                .unwrap()
                 .get(token)
                 .map(|owner| owner.key_auth.as_str()),
             Some("new-auth")
@@ -1902,7 +2043,7 @@ mod tests {
             .await
             .unwrap();
         assert!(solver.server_handle.lock().await.is_none());
-        assert!(!active_challenges().read().await.contains_key(token));
+        assert!(!active_challenges().read().unwrap().contains_key(token));
     }
 
     #[tokio::test]
@@ -1916,7 +2057,7 @@ mod tests {
         assert_eq!(
             active_challenges()
                 .read()
-                .await
+                .unwrap()
                 .get(token)
                 .map(|owner| owner.key_auth.as_str()),
             Some("new-auth")
@@ -1995,7 +2136,7 @@ mod tests {
             solver.present(domain, "old", "old.thumb").await.unwrap();
             solver.present(domain, "new", new_auth).await.unwrap();
             let task = solver.server_handle.lock().await.as_ref().unwrap().id();
-            let registered = active_challenges().read().await.get(domain).cloned();
+            let registered = active_challenges().read().unwrap().get(domain).cloned();
             let mut stale = vec![("old", "old.thumb"), ("old", new_auth)];
             if !same_auth {
                 stale.push(("new", "old.thumb"));
@@ -2007,7 +2148,7 @@ mod tests {
                     "an old cleanup removed the replacement"
                 );
                 assert_eq!(
-                    active_challenges().read().await.get(domain).cloned(),
+                    active_challenges().read().unwrap().get(domain).cloned(),
                     registered
                 );
                 assert_eq!(
@@ -2017,7 +2158,7 @@ mod tests {
             }
             solver.cleanup(domain, "new", new_auth).await.unwrap();
             assert!(solver.challenges.read().unwrap().is_empty());
-            assert!(!active_challenges().read().await.contains_key(domain));
+            assert!(!active_challenges().read().unwrap().contains_key(domain));
             assert!(solver.server_handle.lock().await.is_none());
         }
     }
@@ -2030,10 +2171,10 @@ mod tests {
         let domain = "tls-global-owner.example";
         old.present(domain, "old", "old.thumb").await.unwrap();
         new.present(domain, "new", "new.thumb").await.unwrap();
-        let registered = active_challenges().read().await.get(domain).cloned();
+        let registered = active_challenges().read().unwrap().get(domain).cloned();
         old.cleanup(domain, "old", "old.thumb").await.unwrap();
         assert_eq!(
-            active_challenges().read().await.get(domain).cloned(),
+            active_challenges().read().unwrap().get(domain).cloned(),
             registered
         );
         assert!(old.server_handle.lock().await.is_none());
@@ -2116,8 +2257,16 @@ mod tests {
             token: "foreign".into(),
             key_auth: "foreign.thumb".into(),
         };
-        let mut registry = active_challenges().write().await;
-        registry.insert(domain.into(), original.clone());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_original = original.clone();
+        let writer = std::thread::spawn(move || {
+            let mut registry = active_challenges().write().unwrap();
+            registry.insert(domain.into(), writer_original);
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
         // Another owner's registry transaction remains in progress. A bind
         // failure must return without staging a new registration or capturing
         // an old registration that could be restored after its owner cleans up.
@@ -2126,13 +2275,49 @@ mod tests {
             solver.present(domain, "new", "new.thumb"),
         )
         .await;
+        release_tx.send(()).unwrap();
+        writer.join().unwrap();
         assert!(
             matches!(result, Ok(Err(_))),
             "a failed bind must precede registry publication"
         );
         assert!(solver.challenges.read().unwrap().is_empty());
+        let mut registry = active_challenges().write().unwrap();
         assert_eq!(registry.get(domain), Some(&original));
         registry.remove(domain);
+    }
+
+    #[tokio::test]
+    async fn get_active_challenge_waits_for_concurrent_writer_without_false_negative() {
+        let token = "contended-http01-token";
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut registry = active_challenges().write().unwrap();
+            registry.insert(token.into(), ChallengeOwner::new(token, "expected.thumb"));
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        });
+        locked_rx.recv().unwrap();
+        // Must block briefly on the brief write lock and return Some, never None.
+        assert_eq!(
+            get_active_challenge(token).as_deref(),
+            Some("expected.thumb")
+        );
+        writer.join().unwrap();
+        active_challenges().write().unwrap().remove(token);
+        assert_eq!(get_active_challenge(token), None);
+    }
+
+    #[test]
+    fn get_active_challenge_works_outside_tokio_runtime() {
+        let token = "sync-outside-runtime-token";
+        active_challenges()
+            .write()
+            .unwrap()
+            .insert(token.into(), ChallengeOwner::new(token, "sync.thumb"));
+        assert_eq!(get_active_challenge(token).as_deref(), Some("sync.thumb"));
+        active_challenges().write().unwrap().remove(token);
+        assert_eq!(get_active_challenge(token), None);
     }
 
     #[tokio::test]
@@ -2156,7 +2341,7 @@ mod tests {
         assert_eq!(
             active_challenges()
                 .read()
-                .await
+                .unwrap()
                 .get(domain)
                 .map(|owner| owner.key_auth.as_str()),
             Some("old.thumb")
@@ -2567,6 +2752,169 @@ mod tests {
 
             assert_eq!(provider.set_count.load(Ordering::SeqCst), 1);
             assert_eq!(provider.delete_count.load(Ordering::SeqCst), 1);
+        }
+
+        /// Mock DNS provider whose `set_record` persists the TXT record on the
+        /// provider side before returning an error (simulating a lost HTTP
+        /// response or client timeout after server-side creation).
+        struct LostResponseDnsProvider {
+            records: std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
+            fail_first_n: usize,
+            set_attempts: AtomicUsize,
+            delete_calls: std::sync::Mutex<Vec<(String, String, String)>>,
+        }
+
+        impl LostResponseDnsProvider {
+            fn new(fail_first_n: usize) -> Self {
+                Self {
+                    records: std::sync::Mutex::new(std::collections::HashSet::new()),
+                    fail_first_n,
+                    set_attempts: AtomicUsize::new(0),
+                    delete_calls: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        struct LostResponseDnsProviderWrapper(Arc<LostResponseDnsProvider>);
+
+        #[async_trait]
+        impl DnsProvider for LostResponseDnsProviderWrapper {
+            async fn set_record(
+                &self,
+                zone: &str,
+                name: &str,
+                value: &str,
+                _ttl: u32,
+            ) -> Result<()> {
+                self.0.records.lock().unwrap().insert((
+                    zone.to_owned(),
+                    name.to_owned(),
+                    value.to_owned(),
+                ));
+                if self.0.set_attempts.fetch_add(1, Ordering::SeqCst) < self.0.fail_first_n {
+                    return Err(Error::Other(
+                        "provider response timed out after creating TXT record".into(),
+                    ));
+                }
+                Ok(())
+            }
+
+            async fn delete_record(&self, zone: &str, name: &str, value: &str) -> Result<()> {
+                let triple = (zone.to_owned(), name.to_owned(), value.to_owned());
+                self.0.delete_calls.lock().unwrap().push(triple.clone());
+                self.0.records.lock().unwrap().remove(&triple);
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn dns01_present_error_retains_metadata_for_cleanup() {
+            let server = crate::dns_util::test_dns::Server::new("example.com.").await;
+            let provider = Arc::new(LostResponseDnsProvider::new(1));
+            let mut solver = Dns01Solver::new(Box::new(LostResponseDnsProviderWrapper(
+                Arc::clone(&provider),
+            )));
+            solver.resolvers = Some(vec![server.address.clone()]);
+
+            let expected_txt = challenge_record_value("key_auth_lost_resp");
+            let err = solver
+                .present("example.com", "token", "key_auth_lost_resp")
+                .await
+                .expect_err("present must surface the provider error");
+            assert!(err.to_string().contains("timed out"));
+
+            // Remote provider actually created the TXT record before the lost response,
+            // and the solver retained metadata while releasing `target_guard`.
+            assert!(provider.records.lock().unwrap().contains(&(
+                "example.com.".to_owned(),
+                "_acme-challenge".to_owned(),
+                expected_txt.clone(),
+            )));
+            {
+                let records = solver.records.read().await;
+                let mem = records
+                    .get(&(
+                        "_acme-challenge.example.com.".to_owned(),
+                        expected_txt.clone(),
+                    ))
+                    .expect("record metadata must be retained after set_record error");
+                assert!(
+                    mem.target_guard.is_none(),
+                    "target_guard must be released when set_record returns Err"
+                );
+            }
+
+            // Subsequent cleanup deletes the remote TXT record and clears the entry.
+            solver
+                .cleanup("example.com", "token", "key_auth_lost_resp")
+                .await
+                .unwrap();
+            assert_eq!(
+                provider.delete_calls.lock().unwrap().as_slice(),
+                &[(
+                    "example.com.".to_owned(),
+                    "_acme-challenge".to_owned(),
+                    expected_txt,
+                )]
+            );
+            assert!(provider.records.lock().unwrap().is_empty());
+            assert!(solver.records.read().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn dns01_present_error_without_cleanup_does_not_deadlock_subsequent_present() {
+            let server = crate::dns_util::test_dns::Server::new("example.com.").await;
+            let provider = Arc::new(LostResponseDnsProvider::new(2));
+            let mut solver = Dns01Solver::new(Box::new(LostResponseDnsProviderWrapper(
+                Arc::clone(&provider),
+            )));
+            solver.resolvers = Some(vec![server.address.clone()]);
+
+            // First two `present` calls fail and caller intentionally omits `cleanup()`.
+            assert!(
+                solver
+                    .present("example.com", "tok1", "key_auth_1")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                solver
+                    .present("*.example.com", "tok2", "key_auth_2")
+                    .await
+                    .is_err()
+            );
+
+            // Subsequent `present` calls on the same target FQDN (both with a new
+            // key_auth and retrying an earlier key_auth) must not deadlock on `target_lock`.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                solver
+                    .present("example.com", "tok3", "key_auth_3")
+                    .await
+                    .unwrap();
+                solver
+                    .cleanup("example.com", "tok3", "key_auth_3")
+                    .await
+                    .unwrap();
+
+                solver
+                    .present("example.com", "tok1", "key_auth_1")
+                    .await
+                    .unwrap();
+                solver
+                    .cleanup("example.com", "tok1", "key_auth_1")
+                    .await
+                    .unwrap();
+            })
+            .await
+            .expect("subsequent present on same target FQDN must not deadlock");
+
+            // The omitted cleanup from `tok2` can still be run explicitly too.
+            solver
+                .cleanup("*.example.com", "tok2", "key_auth_2")
+                .await
+                .unwrap();
+            assert!(provider.records.lock().unwrap().is_empty());
+            assert!(solver.records.read().await.is_empty());
         }
 
         /// Wrapper to allow using Arc<MockDnsProvider> as Box<dyn DnsProvider>.
