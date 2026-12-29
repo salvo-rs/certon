@@ -104,7 +104,7 @@ pub use error::{Error, Result};
 pub use file_storage::FileStorage;
 pub use handshake::{CertResolver, OnDemandConfig};
 pub use http::set_user_agent;
-pub use maintain::MaintenanceConfig;
+pub use maintain::{MaintenanceConfig, MaintenanceHandle};
 pub use manager::{CertManager, CertManagerBuilder, MaintenanceSelector};
 pub use ocsp::OcspConfig;
 pub use policy::{CertificateSelector, IssuerPolicy, Policy};
@@ -342,6 +342,18 @@ pub fn start_maintenance(config: &CertManager) -> tokio::task::JoinHandle<()> {
     maintain::start_maintenance_following_cache(manager, renew)
 }
 
+/// Start background certificate maintenance for a [`CertManager`], returning a
+/// [`MaintenanceHandle`] with an isolated stop signal.
+///
+/// Stopping, dropping, or calling [`MaintenanceHandle::shutdown`] on the
+/// returned handle stops only this maintenance loop without calling
+/// [`CertCache::stop`] on the shared cache.
+pub fn start_maintenance_managed(config: &CertManager) -> MaintenanceHandle {
+    let manager = Arc::new(config.detached());
+    let renew = renewal_callback(manager.clone());
+    maintain::start_maintenance_following_cache_managed(manager, renew)
+}
+
 fn maintenance_renewal(config: &CertManager) -> Arc<maintain::ReasonedRenewFn> {
     renewal_callback(Arc::new(config.detached()))
 }
@@ -472,5 +484,20 @@ mod maintenance_tests {
         ensure_default_agreement(&manager, &["example.com".into()], true)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_maintenance_managed_shuts_down_without_stopping_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = Arc::new(
+            CertManager::builder()
+                .storage(Arc::new(FileStorage::new(directory.path())))
+                .build(),
+        );
+        let handle = start_maintenance_managed(&manager);
+        assert!(!handle.is_stopped());
+        tokio::task::yield_now().await;
+        handle.shutdown().await;
+        assert!(!*manager.cache.subscribe_stop().borrow());
     }
 }

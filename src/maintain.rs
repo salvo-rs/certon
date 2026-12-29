@@ -732,6 +732,106 @@ async fn run_forced_renewals(
 }
 
 // ---------------------------------------------------------------------------
+// MaintenanceHandle
+// ---------------------------------------------------------------------------
+
+/// Managed lifecycle handle for an individual background certificate
+/// maintenance task.
+///
+/// Unlike [`CertCache::stop`], stopping or dropping a `MaintenanceHandle`
+/// signals only the maintenance loop owned by this handle via a dedicated
+/// per-handle [`tokio::sync::watch`] channel, leaving the shared [`CertCache`]
+/// and any sibling maintenance loops active.
+///
+/// # Drop behavior
+///
+/// Dropping a `MaintenanceHandle` signals the maintenance loop to exit
+/// gracefully (`stop_on_drop` is enabled by default so background tasks are
+/// never accidentally leaked). Call [`MaintenanceHandle::shutdown`] to also
+/// await task and renewal job cleanup before returning, or
+/// [`MaintenanceHandle::detach`] to keep the task running until
+/// [`CertCache::stop`] is called.
+#[must_use = "if unused, the maintenance loop will be stopped immediately when dropped"]
+pub struct MaintenanceHandle {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+    stop_on_drop: bool,
+}
+
+impl std::fmt::Debug for MaintenanceHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaintenanceHandle")
+            .field("stopped", &*self.stop_tx.borrow())
+            .field("finished", &self.is_finished())
+            .field("stop_on_drop", &self.stop_on_drop)
+            .finish()
+    }
+}
+
+impl MaintenanceHandle {
+    fn new(stop_tx: tokio::sync::watch::Sender<bool>, task: JoinHandle<()>) -> Self {
+        Self {
+            stop_tx,
+            task: Some(task),
+            stop_on_drop: true,
+        }
+    }
+
+    /// Signal this maintenance loop to stop gracefully without stopping the
+    /// shared [`CertCache`].
+    pub fn stop(&self) {
+        self.stop_tx.send_replace(true);
+    }
+
+    /// Ensure this handle signals the maintenance loop to stop when dropped.
+    ///
+    /// Stop-on-drop is already enabled by default; this builder method makes
+    /// that lifecycle intent explicit at the call site.
+    pub fn stop_on_drop(mut self) -> Self {
+        self.stop_on_drop = true;
+        self
+    }
+
+    /// Returns `true` if [`Self::stop`] has been requested on this handle.
+    pub fn is_stopped(&self) -> bool {
+        *self.stop_tx.borrow()
+    }
+
+    /// Returns `true` if the underlying background task has completed.
+    pub fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Signal this maintenance loop to stop and await its graceful completion,
+    /// including bounded cleanup of in-flight renewal jobs.
+    pub async fn shutdown(mut self) {
+        self.stop();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+
+    /// Detach the underlying [`JoinHandle`] without stopping the loop on drop.
+    ///
+    /// Once detached, the maintenance loop continues running until
+    /// [`CertCache::stop`] is called or the returned `JoinHandle` is aborted.
+    pub fn detach(mut self) -> JoinHandle<()> {
+        self.stop_on_drop = false;
+        self.task
+            .take()
+            .expect("MaintenanceHandle task is present until consumed")
+    }
+}
+
+impl Drop for MaintenanceHandle {
+    fn drop(&mut self) {
+        if self.stop_on_drop {
+            self.stop();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // start_maintenance
 // ---------------------------------------------------------------------------
 
@@ -787,6 +887,32 @@ pub fn start_maintenance_with_policy(
     start_maintenance_impl(cache, config, policy, intervals)
 }
 
+/// Like [`start_maintenance_with_policy`], returning a [`MaintenanceHandle`]
+/// with its own stop signal so shutting down this loop does not stop the
+/// shared [`CertCache`].
+pub fn start_maintenance_with_policy_managed(
+    cache: Arc<CertCache>,
+    config: MaintenanceConfig,
+    renew: Arc<ReasonedRenewFn>,
+    certificates: Arc<dyn CertStore>,
+    ratio: f64,
+) -> MaintenanceHandle {
+    let policy = RenewalPolicy {
+        renew,
+        certificates,
+        revocations: config.storage.clone(),
+        ratio,
+        ari_manager: None,
+    };
+    let intervals = IntervalSource::Fixed(MaintenanceIntervals::new(
+        config.renew_check_interval,
+        config.ocsp_check_interval,
+    ));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = start_maintenance_with_stop(cache, config, policy, intervals, Some(stop_rx));
+    MaintenanceHandle::new(stop_tx, task)
+}
+
 pub(crate) fn start_maintenance_following_cache(
     manager: Arc<crate::CertManager>,
     renew: Arc<ReasonedRenewFn>,
@@ -811,11 +937,51 @@ pub(crate) fn start_maintenance_following_cache(
     start_maintenance_impl(manager.cache.clone(), config, policy, intervals)
 }
 
+pub(crate) fn start_maintenance_following_cache_managed(
+    manager: Arc<crate::CertManager>,
+    renew: Arc<ReasonedRenewFn>,
+) -> MaintenanceHandle {
+    let intervals = IntervalSource::Cache(manager.cache.subscribe_maintenance_intervals());
+    let current = intervals.current();
+    let config = MaintenanceConfig {
+        renew_check_interval: current.renew,
+        ocsp_check_interval: current.ocsp,
+        ocsp: manager.policy.ocsp.clone(),
+        storage: manager.storage.clone(),
+    };
+    let policy = RenewalPolicy {
+        renew,
+        certificates: manager.certificates.clone(),
+        revocations: manager.storage.clone(),
+        ratio: manager.policy.renewal_window_ratio,
+        ari_manager: Some(manager.clone()),
+    };
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = start_maintenance_with_stop(
+        manager.cache.clone(),
+        config,
+        policy,
+        intervals,
+        Some(stop_rx),
+    );
+    MaintenanceHandle::new(stop_tx, task)
+}
+
 fn start_maintenance_impl(
     cache: Arc<CertCache>,
     config: MaintenanceConfig,
     policy: RenewalPolicy,
     intervals: IntervalSource,
+) -> JoinHandle<()> {
+    start_maintenance_with_stop(cache, config, policy, intervals, None)
+}
+
+fn start_maintenance_with_stop(
+    cache: Arc<CertCache>,
+    config: MaintenanceConfig,
+    policy: RenewalPolicy,
+    intervals: IntervalSource,
+    local_stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> JoinHandle<()> {
     let current = intervals.current();
 
@@ -828,8 +994,31 @@ fn start_maintenance_impl(
     let maintenance = cache.maintenance_guard();
     tokio::spawn(async move {
         let _maintenance = maintenance;
-        maintenance_loop_with_recovery(cache, config, policy, intervals).await;
+        maintenance_loop_with_recovery(cache, config, policy, intervals, local_stop).await;
     })
+}
+
+async fn wait_for_stop_signal(
+    cache_stop: &mut tokio::sync::watch::Receiver<bool>,
+    local_stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    let local = async {
+        match local_stop {
+            Some(rx) => {
+                if rx.wait_for(|stop| *stop).await.is_err() {
+                    // Sender was dropped via `MaintenanceHandle::detach()` without
+                    // signaling stop; keep running until `CertCache::stop()`.
+                    std::future::pending::<()>().await;
+                }
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cache_stop.wait_for(|stop| *stop) => {}
+        _ = local => {}
+    }
 }
 
 /// Wrapper around [`maintenance_loop`] that catches panics and automatically
@@ -840,6 +1029,7 @@ async fn maintenance_loop_with_recovery(
     config: MaintenanceConfig,
     policy: RenewalPolicy,
     intervals: IntervalSource,
+    mut local_stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
     let backoff = Arc::new(RenewalBackoff::with_intervals(intervals.clone()));
     loop {
@@ -848,6 +1038,7 @@ async fn maintenance_loop_with_recovery(
         let policy_clone = policy.clone();
         let intervals = intervals.clone();
         let backoff_clone = Arc::clone(&backoff);
+        let local_stop_clone = local_stop.clone();
 
         let inner_maintenance = cache_clone.maintenance_guard();
         let task = tokio::task::spawn(async move {
@@ -858,6 +1049,7 @@ async fn maintenance_loop_with_recovery(
                 policy_clone,
                 intervals,
                 backoff_clone,
+                local_stop_clone,
             )
             .await;
         });
@@ -883,12 +1075,23 @@ async fn maintenance_loop_with_recovery(
                         "maintenance: loop panicked, restarting after brief delay: {}",
                         join_error,
                     );
-                    // Brief delay before restarting to avoid tight panic loops.
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-
-                    // Check if the cache has been stopped while we were sleeping.
+                    // Brief delay before restarting to avoid tight panic loops,
+                    // remaining responsive to cache or per-handle stop signals.
                     let mut stop_rx = cache.subscribe_stop();
-                    if *stop_rx.borrow_and_update() {
+                    tokio::select! {
+                        biased;
+                        () = wait_for_stop_signal(&mut stop_rx, &mut local_stop) => {
+                            info!("maintenance: stop signal received during panic recovery, exiting");
+                            break;
+                        }
+                        () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+
+                    if *stop_rx.borrow_and_update()
+                        || local_stop
+                            .as_mut()
+                            .is_some_and(|rx| *rx.borrow_and_update())
+                    {
                         info!("maintenance: stop signal received during panic recovery, exiting");
                         break;
                     }
@@ -909,9 +1112,10 @@ async fn maintenance_loop(
     policy: RenewalPolicy,
     intervals: IntervalSource,
     backoff: Arc<RenewalBackoff>,
+    mut local_stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
     let mut stop_rx = cache.subscribe_stop();
-    if *stop_rx.borrow() {
+    if *stop_rx.borrow() || local_stop.as_ref().is_some_and(|rx| *rx.borrow()) {
         return;
     }
     // Renewals have their own bounded budget; foreground manager families do
@@ -1000,7 +1204,7 @@ async fn maintenance_loop(
     };
     tokio::select! {
         biased;
-        _ = stop_rx.wait_for(|stop| *stop) => {
+        () = wait_for_stop_signal(&mut stop_rx, &mut local_stop) => {
             info!("maintenance: received stop signal, exiting");
         }
         _ = renewals => {}
@@ -3528,5 +3732,59 @@ mod tests {
             1,
             "inner maintenance task was detached"
         );
+    }
+
+    #[tokio::test]
+    async fn managed_maintenance_handle_stops_independently_of_shared_cache() {
+        let cache = CertCache::new(CacheOptions::default());
+        let storage: Arc<dyn Storage> = Arc::new(DummyStorage);
+        let certificates: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
+        let make_config = || MaintenanceConfig {
+            renew_check_interval: Duration::from_secs(3600),
+            ocsp_check_interval: Duration::from_secs(3600),
+            ocsp: OcspConfig::default(),
+            storage: storage.clone(),
+        };
+
+        let first = start_maintenance_with_policy_managed(
+            Arc::clone(&cache),
+            make_config(),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::clone(&certificates),
+            DEFAULT_RENEWAL_WINDOW_RATIO,
+        )
+        .stop_on_drop();
+        let second = start_maintenance_with_policy_managed(
+            Arc::clone(&cache),
+            make_config(),
+            Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            Arc::clone(&certificates),
+            DEFAULT_RENEWAL_WINDOW_RATIO,
+        );
+        assert!(format!("{first:?}").contains("MaintenanceHandle"));
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        // Shutting down `first` stops only `first`, leaving `cache` and `second` running.
+        tokio::time::timeout(Duration::from_secs(1), first.shutdown())
+            .await
+            .expect("managed maintenance shutdown timed out");
+        assert!(
+            !*cache.subscribe_stop().borrow(),
+            "stopping one handle must not stop CertCache"
+        );
+        assert!(!second.is_stopped());
+        assert!(!second.is_finished());
+
+        // Dropping `second` signals graceful stop without stopping `cache`.
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&cache) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropped MaintenanceHandle did not stop background task");
+        assert!(!*cache.subscribe_stop().borrow());
     }
 }
