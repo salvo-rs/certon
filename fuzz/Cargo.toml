@@ -1,0 +1,33 @@
+[package]
+name = "certon-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[profile.release]
+debug = true
+debug-assertions = true
+overflow-checks = true
+lto = false
+
+[dependencies]
+certon = { path = ".." }
+libfuzzer-sys = "0.4"
+url = "2"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "ocsp_der"
+path = "fuzz_targets/ocsp_der.rs"
+doc = false
+
+[[bin]]
+name = "acme_link_header"
+path = "fuzz_targets/acme_link_header.rs"
+doc = false

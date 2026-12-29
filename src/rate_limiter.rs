@@ -46,7 +46,38 @@ struct RateLimiterInner {
     window: Duration,
 }
 
+impl std::fmt::Debug for RateLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("RateLimiter")
+            .field("max_events", &inner.max_events)
+            .field("window", &inner.window)
+            .field("recorded_events", &inner.events.len())
+            .finish()
+    }
+}
+
 impl RateLimiter {
+    /// Fallibly create a new `RateLimiter` that allows up to `max_events`
+    /// within `window`.
+    ///
+    /// Returns [`Error::Config`] instead of panicking if `max_events` is `0`
+    /// while `window` is non-zero (which would never allow any events) or if
+    /// `window` exceeds the monotonic clock range. Passing `(0, Duration::ZERO)`
+    /// creates an unlimited (disabled) rate limiter.
+    pub fn try_new(max_events: usize, window: Duration) -> Result<Self> {
+        validate(max_events, window)?;
+
+        Ok(Self {
+            inner: Mutex::new(RateLimiterInner {
+                events: VecDeque::with_capacity(max_events),
+                max_events,
+                window,
+            }),
+            changed: watch::channel(()).0,
+        })
+    }
+
     /// Create a new `RateLimiter` that allows up to `max_events` within
     /// `window`.
     ///
@@ -54,18 +85,10 @@ impl RateLimiter {
     ///
     /// Panics if `max_events` is `0` while `window` is non-zero, because that
     /// configuration would never allow any events, or if the window exceeds
-    /// the monotonic clock range.
+    /// the monotonic clock range. Use [`Self::try_new`] for a fallible
+    /// constructor.
     pub fn new(max_events: usize, window: Duration) -> Self {
-        validate(max_events, window).unwrap_or_else(|error| panic!("{error}"));
-
-        Self {
-            inner: Mutex::new(RateLimiterInner {
-                events: VecDeque::with_capacity(max_events),
-                max_events,
-                window,
-            }),
-            changed: watch::channel(()).0,
-        }
+        Self::try_new(max_events, window).unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// Atomically update both settings, retaining recorded event history.
@@ -366,5 +389,24 @@ mod tests {
         let renew = cert_renew_limiter();
         assert_eq!(renew.max_events().await, DEFAULT_MAX_EVENTS);
         assert_eq!(renew.window().await, DEFAULT_WINDOW);
+    }
+
+    #[tokio::test]
+    async fn try_new_and_debug_handle_valid_and_invalid_configs_without_panicking() {
+        let err = RateLimiter::try_new(0, Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+
+        let overflow = RateLimiter::try_new(1, Duration::MAX).unwrap_err();
+        assert!(matches!(overflow, Error::Config(_)));
+
+        let disabled = RateLimiter::try_new(0, Duration::ZERO).unwrap();
+        assert!(disabled.try_allow().await);
+
+        let rl = RateLimiter::try_new(3, Duration::from_secs(15)).unwrap();
+        assert!(rl.try_allow_sync());
+        let formatted = format!("{rl:?}");
+        assert!(formatted.contains("RateLimiter"));
+        assert!(formatted.contains("max_events: 3"));
+        assert!(formatted.contains("recorded_events: 1"));
     }
 }

@@ -97,58 +97,243 @@ fn enqueue_alternate_chains(
     }
 }
 
-// Split RFC 8288 lists/parameters only outside URI references and quoted
-// strings. In particular commas inside <URI> or title="a,b" are not separators.
-fn split_link_parts(value: &str, separator: char) -> Vec<&str> {
-    let (mut quoted, mut escaped, mut target, mut start) = (false, false, false, 0);
-    let mut parts = Vec::new();
-    for (index, character) in value.char_indices() {
+const fn is_http_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+const fn is_http_ows(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
+#[derive(Debug)]
+enum LinkParseError {
+    /// Only this `link-value` is invalid; comma framing remains intact.
+    InvalidLink,
+    /// Unterminated `<...>` or `"..."` makes subsequent comma boundaries ambiguous.
+    BrokenFraming,
+}
+
+struct ParsedLinkValue<'a> {
+    target: &'a str,
+    alternate: bool,
+    anchored: bool,
+}
+
+fn skip_ows(input: &str, pos: &mut usize) {
+    let bytes = input.as_bytes();
+    while *pos < bytes.len() && is_http_ows(bytes[*pos]) {
+        *pos += 1;
+    }
+}
+
+/// Advance past a malformed `link-value` to the next unquoted `,` if framing is intact.
+fn recover_to_next_link(input: &str, pos: &mut usize) -> bool {
+    let bytes = input.as_bytes();
+    let mut quoted = false;
+    let mut escaped = false;
+    while *pos < bytes.len() {
+        let byte = bytes[*pos];
+        *pos += 1;
         if quoted {
             if escaped {
                 escaped = false;
-            } else if character == '\\' {
+            } else if byte == b'\\' {
                 escaped = true;
-            } else if character == '"' {
+            } else if byte == b'"' {
                 quoted = false;
             }
-        } else if target {
-            if character == '>' {
-                target = false;
-            }
         } else {
-            match character {
-                '"' => quoted = true,
-                '<' => target = true,
-                c if c == separator => {
-                    parts.push(value[start..index].trim());
-                    start = index + c.len_utf8();
-                }
+            match byte {
+                b'"' => quoted = true,
+                b'<' => return false,
+                b',' => return true,
                 _ => {}
             }
         }
     }
-    parts.push(value[start..].trim());
-    parts
+    !quoted
 }
 
-fn link_parameter(value: &str) -> Option<String> {
-    let value = value.trim();
-    if !value.starts_with('"') {
-        return Some(value.to_owned());
+fn parse_quoted_link_param(
+    input: &str,
+    pos: &mut usize,
+) -> std::result::Result<String, LinkParseError> {
+    let bytes = input.as_bytes();
+    if bytes.get(*pos) != Some(&b'"') {
+        return Err(LinkParseError::InvalidLink);
     }
-    let quoted = value.strip_prefix('"')?.strip_suffix('"')?;
+    *pos += 1;
     let mut decoded = String::new();
-    let mut characters = quoted.chars();
-    while let Some(character) = characters.next() {
-        if character == '\\' {
-            decoded.push(characters.next()?);
-        } else if character == '"' {
-            return None;
+    let mut chars = input[*pos..].char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        if ch == '\\' {
+            let Some((esc_offset, escaped)) = chars.next() else {
+                return Err(LinkParseError::BrokenFraming);
+            };
+            // RFC 9110 Section 5.6.4: quoted-pair = "\" ( HTAB / SP / VCHAR / obs-text )
+            if (escaped as u32) < 0x20 && escaped != '\t' || escaped == '\x7f' {
+                *pos += esc_offset + escaped.len_utf8();
+                return Err(LinkParseError::InvalidLink);
+            }
+            decoded.push(escaped);
+        } else if ch == '"' {
+            *pos += offset + 1;
+            return Ok(decoded);
         } else {
-            decoded.push(character);
+            // RFC 9110 Section 5.6.4: qdtext excludes CTLs other than HTAB/SP.
+            if (ch as u32) < 0x20 && ch != '\t' || ch == '\x7f' {
+                *pos += offset + ch.len_utf8();
+                return Err(LinkParseError::InvalidLink);
+            }
+            decoded.push(ch);
         }
     }
-    Some(decoded)
+    Err(LinkParseError::BrokenFraming)
+}
+
+fn parse_one_link_value<'a>(
+    input: &'a str,
+    pos: &mut usize,
+) -> std::result::Result<ParsedLinkValue<'a>, LinkParseError> {
+    let bytes = input.as_bytes();
+    if bytes.get(*pos) != Some(&b'<') {
+        return Err(LinkParseError::InvalidLink);
+    }
+    *pos += 1;
+    let target_start = *pos;
+    let mut target_end = None;
+    while *pos < bytes.len() {
+        let byte = bytes[*pos];
+        if byte == b'>' {
+            target_end = Some(*pos);
+            *pos += 1;
+            break;
+        }
+        // Nested `<` or embedded quote makes list framing ambiguous.
+        if matches!(byte, b'<' | b'"') {
+            return Err(LinkParseError::BrokenFraming);
+        }
+        // RFC 3986 URI-reference contains only visible non-whitespace ASCII.
+        if !(0x21..=0x7e).contains(&byte) || byte == b'\\' {
+            return Err(LinkParseError::InvalidLink);
+        }
+        *pos += 1;
+    }
+    let Some(target_end) = target_end else {
+        return Err(LinkParseError::BrokenFraming);
+    };
+    let target = &input[target_start..target_end];
+    if target.is_empty() {
+        return Err(LinkParseError::InvalidLink);
+    }
+
+    let mut seen_rel = false;
+    let mut alternate = false;
+    let mut anchored = false;
+
+    loop {
+        skip_ows(input, pos);
+        match bytes.get(*pos).copied() {
+            None => break,
+            Some(b',') => {
+                *pos += 1;
+                break;
+            }
+            Some(b';') => {
+                *pos += 1;
+                skip_ows(input, pos);
+            }
+            Some(b'"' | b'<') => return Err(LinkParseError::BrokenFraming),
+            Some(_) => return Err(LinkParseError::InvalidLink),
+        }
+
+        // link-param = token BWS [ "=" BWS ( token / quoted-string ) ]
+        let name_start = *pos;
+        while *pos < bytes.len() && is_http_tchar(bytes[*pos]) {
+            *pos += 1;
+        }
+        let name = &input[name_start..*pos];
+        if name.is_empty() {
+            return match bytes.get(*pos) {
+                Some(b'"' | b'<') => Err(LinkParseError::BrokenFraming),
+                _ => Err(LinkParseError::InvalidLink),
+            };
+        }
+
+        skip_ows(input, pos);
+        let param_value = match bytes.get(*pos).copied() {
+            None | Some(b';' | b',') => None,
+            Some(b'=') => {
+                *pos += 1;
+                skip_ows(input, pos);
+                if bytes.get(*pos) == Some(&b'"') {
+                    let value = parse_quoted_link_param(input, pos)?;
+                    skip_ows(input, pos);
+                    if !matches!(bytes.get(*pos), None | Some(b';' | b',')) {
+                        return match bytes.get(*pos) {
+                            Some(b'"' | b'<') => Err(LinkParseError::BrokenFraming),
+                            _ => Err(LinkParseError::InvalidLink),
+                        };
+                    }
+                    Some(value)
+                } else {
+                    // Unquoted parameter value must be a non-empty valid HTTP token (1*tchar).
+                    let val_start = *pos;
+                    while *pos < bytes.len() && is_http_tchar(bytes[*pos]) {
+                        *pos += 1;
+                    }
+                    let token = &input[val_start..*pos];
+                    skip_ows(input, pos);
+                    if token.is_empty() || !matches!(bytes.get(*pos), None | Some(b';' | b',')) {
+                        return match bytes.get(*pos) {
+                            Some(b'"' | b'<') => Err(LinkParseError::BrokenFraming),
+                            _ => Err(LinkParseError::InvalidLink),
+                        };
+                    }
+                    Some(token.to_owned())
+                }
+            }
+            Some(b'"' | b'<') => return Err(LinkParseError::BrokenFraming),
+            Some(_) => return Err(LinkParseError::InvalidLink),
+        };
+
+        if name.eq_ignore_ascii_case("anchor") {
+            anchored = true;
+        }
+        // RFC 8288 Section 3.3: only the first `rel` parameter on a link-value
+        // applies; subsequent `rel` parameters MUST be ignored.
+        if name.eq_ignore_ascii_case("rel") && !seen_rel {
+            seen_rel = true;
+            alternate = param_value.is_some_and(|relations| {
+                relations
+                    .split_ascii_whitespace()
+                    .any(|relation| relation.eq_ignore_ascii_case("alternate"))
+            });
+        }
+    }
+
+    Ok(ParsedLinkValue {
+        target,
+        alternate,
+        anchored,
+    })
 }
 
 fn alternate_certificate_links(
@@ -160,36 +345,31 @@ fn alternate_certificate_links(
         let Ok(value) = header.to_str() else {
             continue;
         };
-        for link in split_link_parts(value, ',') {
-            let parts = split_link_parts(link, ';');
-            let Some(target) = parts
-                .first()
-                .and_then(|part| part.strip_prefix('<'))
-                .and_then(|part| part.strip_suffix('>'))
-            else {
-                continue;
-            };
-            let mut alternate = false;
-            let mut anchored = false;
-            for parameter in parts.iter().skip(1) {
-                let Some((name, value)) = parameter.split_once('=') else {
+        let bytes = value.as_bytes();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            skip_ows(value, &mut pos);
+            while pos < bytes.len() && bytes[pos] == b',' {
+                pos += 1;
+                skip_ows(value, &mut pos);
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let parsed = match parse_one_link_value(value, &mut pos) {
+                Ok(parsed) => parsed,
+                Err(LinkParseError::BrokenFraming) => break,
+                Err(LinkParseError::InvalidLink) => {
+                    if !recover_to_next_link(value, &mut pos) {
+                        break;
+                    }
                     continue;
-                };
-                if name.trim().eq_ignore_ascii_case("anchor") {
-                    anchored = true;
                 }
-                if name.trim().eq_ignore_ascii_case("rel") {
-                    alternate = link_parameter(value).is_some_and(|relations| {
-                        relations
-                            .split_ascii_whitespace()
-                            .any(|relation| relation.eq_ignore_ascii_case("alternate"))
-                    });
-                }
-            }
-            if !alternate || anchored {
+            };
+            if !parsed.alternate || parsed.anchored {
                 continue;
             }
-            let Ok(mut target) = base.join(target) else {
+            let Ok(mut target) = base.join(parsed.target) else {
                 continue;
             };
             if !matches!(target.scheme(), "http" | "https")
@@ -206,6 +386,21 @@ fn alternate_certificate_links(
         }
     }
     links
+}
+
+/// Fuzzing entrypoint for RFC 8288 ACME alternate-chain `Link` headers.
+#[doc(hidden)]
+pub fn fuzz_alternate_certificate_links(raw_headers: &[&[u8]], base_url: &str) -> Vec<String> {
+    let Ok(base) = url::Url::parse(base_url) else {
+        return Vec::new();
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    for raw in raw_headers {
+        if let Ok(val) = reqwest::header::HeaderValue::from_bytes(raw) {
+            headers.append(reqwest::header::LINK, val);
+        }
+    }
+    alternate_certificate_links(&headers, &base)
 }
 
 // ---------------------------------------------------------------------------
@@ -2445,5 +2640,53 @@ mod tests {
         assert!(ZEROSSL_PRODUCTION.starts_with("https://"));
         assert!(GOOGLE_TRUST_STAGING.starts_with("https://"));
         assert!(GOOGLE_TRUST_PRODUCTION.starts_with("https://"));
+    }
+
+    #[test]
+    fn rfc8288_link_header_first_rel_wins_and_malformed_tokens_are_rejected() {
+        let base = url::Url::parse("https://acme.example.com/acme/cert/1").unwrap();
+        let parse_one = |raw: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::LINK, HeaderValue::from_str(raw).unwrap());
+            alternate_certificate_links(&headers, &base)
+        };
+
+        // First `rel` wins per RFC 8288 Section 3.3.
+        assert!(
+            parse_one(r#"<https://acme.example.com/alt>; rel="up"; rel="alternate""#).is_empty()
+        );
+        assert_eq!(
+            parse_one(r#"<https://acme.example.com/alt>; rel="alternate"; rel="up""#),
+            vec!["https://acme.example.com/alt"]
+        );
+        assert!(parse_one(r#"<https://acme.example.com/alt>; rel=""; rel="alternate""#).is_empty());
+        assert!(parse_one(r#"<https://acme.example.com/alt>; rel; rel="alternate""#).is_empty());
+
+        // Valid quoted, unquoted, escaped, and comma-containing forms.
+        assert_eq!(
+            parse_one(r#"</acme/cert/1?chain=2,3>; title="alt, \"chain\"; 2"; rel="up alternate""#),
+            vec!["https://acme.example.com/acme/cert/1?chain=2,3"]
+        );
+        assert_eq!(
+            parse_one(r#"<https://acme.example.com/alt1>; rel=alternate"#),
+            vec!["https://acme.example.com/alt1"]
+        );
+
+        // Invalid unquoted tokens, embedded quotes, unterminated targets, and unclosed quotes.
+        for bad in [
+            r#"<https://acme.example.com/alt>; rel=alternate"bad"#,
+            r#"<https://acme.example.com/alt>; rel=alt"ern"ate"#,
+            r#"<https://acme.example.com/alt>; rel=alternate/bad"#,
+            r#"<https://acme.example.com/alt>; rel=alternate up"#,
+            r#"<https://acme.example.com/alt>; rel="alternate"trailing"#,
+            r#"<https://acme.example.com/alt>; rel="alternate"#,
+            r#"<https://acme.example.com/alt; rel="alternate""#,
+            r#"<https://acme.example.com/a><https://acme.example.com/b>; rel="alternate""#,
+            r#"<https://acme.example.com/a, <https://acme.example.com/b>; rel="alternate""#,
+            r#"<>; rel="alternate""#,
+            r#"<https://acme.example.com/a b>; rel="alternate""#,
+        ] {
+            assert!(parse_one(bad).is_empty(), "expected empty links for {bad}");
+        }
     }
 }

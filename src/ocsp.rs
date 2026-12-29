@@ -238,6 +238,8 @@ const OCSP_RESPONSE_STATUS_SUCCESSFUL: u8 = 0;
 const CERT_STATUS_GOOD: u8 = 0;
 /// CertStatus ::= CHOICE { ..., revoked [1] IMPLICIT RevokedInfo, ... }
 const CERT_STATUS_REVOKED: u8 = 1;
+/// CertStatus ::= CHOICE { ..., unknown [2] IMPLICIT NULL }
+const CERT_STATUS_UNKNOWN: u8 = 2;
 
 // ---------------------------------------------------------------------------
 // Public API: high-level OCSP stapling
@@ -1170,6 +1172,15 @@ fn parse_ocsp_response_raw(data: &[u8]) -> Result<OcspResponse> {
     parse_ocsp_response_der(data, None).map(|parsed| parsed.response)
 }
 
+/// Fuzzing entrypoint for raw DER OCSP response parsing.
+#[doc(hidden)]
+pub fn fuzz_parse_ocsp_response_der(data: &[u8]) -> Result<OcspResponse> {
+    if data.len() > MAX_OCSP_RESPONSE_SIZE {
+        return Err(CertError::OcspFailed("OCSP response exceeds staple size limit".into()).into());
+    }
+    parse_ocsp_response_der(data, None).map(|parsed| parsed.response)
+}
+
 fn parse_and_validate_ocsp_response_raw(
     data: &[u8],
     leaf: &X509Certificate<'_>,
@@ -1219,6 +1230,12 @@ fn parse_ocsp_response_der<'a>(
     let response_status = parse_der_u32(response_status_tlv.value)?;
 
     if response_status != OCSP_RESPONSE_STATUS_SUCCESSFUL as u32 {
+        if !response_status_tlv.rest.is_empty() {
+            return Err(CertError::OcspFailed(
+                "unsuccessful OCSP response must not contain trailing data".into(),
+            )
+            .into());
+        }
         return Ok(ParsedOcspResponse {
             response: OcspResponse {
                 status: OcspStatus::ServerFailed,
@@ -1286,7 +1303,18 @@ fn parse_basic_ocsp_response<'a>(
     }
 
     let tbs_tlv = read_der_tlv(basic_tlv.value)?;
+    if tbs_tlv.tag != 0x30 {
+        return Err(CertError::OcspFailed("tbsResponseData is not a SEQUENCE".into()).into());
+    }
+    validate_tbs_response_data_der_tlvs(tbs_tlv.value)?;
     let signature_algorithm_tlv = read_der_tlv(tbs_tlv.rest)?;
+    if signature_algorithm_tlv.tag != 0x30 {
+        return Err(CertError::OcspFailed(
+            "BasicOCSPResponse signatureAlgorithm is not a SEQUENCE".into(),
+        )
+        .into());
+    }
+    validate_der_sequence_elements(signature_algorithm_tlv.value)?;
     let signature_value_tlv = read_der_tlv(signature_algorithm_tlv.rest)?;
     let included_certs = parse_basic_ocsp_included_certs(signature_value_tlv.rest)?;
 
@@ -1317,8 +1345,11 @@ fn parse_basic_ocsp_response<'a>(
         );
     }
 
-    let (_, basic) = parse_der(data)
+    let (basic_rem, basic) = parse_der(data)
         .map_err(|e| CertError::OcspFailed(format!("failed to parse BasicOCSPResponse: {e}")))?;
+    if !basic_rem.is_empty() {
+        return Err(CertError::OcspFailed("BasicOCSPResponse has trailing data".into()).into());
+    }
 
     let basic_seq = basic
         .as_sequence()
@@ -1365,9 +1396,10 @@ fn parse_tbs_response_data(
     // both cases: with and without version.
     let mut idx = 0;
 
-    // Check if the first element is a context-tagged version.
+    // Check if the first element is a context-tagged version ([0] EXPLICIT INTEGER 0).
     if !tbs.is_empty() && is_context_tagged(&tbs[0], 0) {
-        idx += 1; // skip version
+        validate_ocsp_version(&tbs[0])?;
+        idx += 1;
     }
 
     // responderID: can be byName [1] or byKey [2].
@@ -1393,10 +1425,24 @@ fn parse_tbs_response_data(
     let responses = tbs[idx]
         .as_sequence()
         .map_err(|e| CertError::OcspFailed(format!("responses is not a SEQUENCE: {e}")))?;
+    idx += 1;
 
     if responses.is_empty() {
         return Err(CertError::OcspFailed(
             "OCSP response contains no SingleResponse entries".into(),
+        )
+        .into());
+    }
+
+    // responseExtensions: [1] EXPLICIT Extensions OPTIONAL
+    if idx < tbs.len() && is_context_tagged(&tbs[idx], 1) {
+        validate_ocsp_extensions(&tbs[idx])?;
+        idx += 1;
+    }
+
+    if idx != tbs.len() {
+        return Err(CertError::OcspFailed(
+            "ResponseData contains unexpected trailing fields".into(),
         )
         .into());
     }
@@ -1422,7 +1468,13 @@ fn parse_tbs_response_data(
             }
             selected.ok_or_else(|| CertError::OcspFailed("OCSP response has no SingleResponse matching the target certificate issuer, algorithm and serial number".into()))?
         }
-        None => parse_single_response(&responses[0], produced_at)?,
+        None => {
+            let first = parse_single_response(&responses[0], produced_at)?;
+            for item in &responses[1..] {
+                let _ = parse_single_response(item, produced_at)?;
+            }
+            first
+        }
     };
     // Preserve the full original envelope for signature checking and stapling,
     // with exactly one body allocation regardless of the batch size.
@@ -1467,17 +1519,46 @@ fn parse_single_response(
     let this_update = parse_generalized_time_from_obj(&seq[2])
         .ok_or_else(|| CertError::OcspFailed("failed to parse thisUpdate".into()))?;
 
-    // seq[3] = nextUpdate (optional, context-tagged [0])
-    let next_update = if seq.len() > 3 && is_context_tagged(&seq[3], 0) {
-        // Unwrap the context tag to get the GeneralizedTime inside.
+    let mut idx = 3;
+
+    // Optional nextUpdate: [0] EXPLICIT GeneralizedTime
+    let next_update = if idx < seq.len() && is_context_tagged(&seq[idx], 0) {
+        if !seq[idx].header.is_constructed() {
+            return Err(CertError::OcspFailed(
+                "SingleResponse nextUpdate [0] must be constructed".into(),
+            )
+            .into());
+        }
+        let bytes = get_context_content(&seq[idx])
+            .ok_or_else(|| CertError::OcspFailed("failed to parse nextUpdate".into()))?;
+        let inner_tlv = read_der_tlv(bytes)?;
+        if !inner_tlv.rest.is_empty() {
+            return Err(CertError::OcspFailed(
+                "SingleResponse nextUpdate has trailing data".into(),
+            )
+            .into());
+        }
+        idx += 1;
         Some(
-            get_context_content(&seq[3])
-                .and_then(parse_generalized_time_from_bytes)
+            parse_generalized_time_from_bytes(bytes)
                 .ok_or_else(|| CertError::OcspFailed("failed to parse nextUpdate".into()))?,
         )
     } else {
         None
     };
+
+    // Optional singleExtensions: [1] EXPLICIT Extensions
+    if idx < seq.len() && is_context_tagged(&seq[idx], 1) {
+        validate_ocsp_extensions(&seq[idx])?;
+        idx += 1;
+    }
+
+    if idx != seq.len() {
+        return Err(CertError::OcspFailed(
+            "SingleResponse contains unexpected trailing fields".into(),
+        )
+        .into());
+    }
 
     Ok((
         OcspResponse {
@@ -1507,26 +1588,157 @@ fn parse_single_response(
 fn parse_cert_status(
     obj: &x509_parser::der_parser::ber::BerObject<'_>,
 ) -> Result<(OcspStatus, Option<Timestamp>)> {
-    // The CertStatus is context-tagged (IMPLICIT).
-    let tag = obj.header.tag();
-
-    if tag.0 == CERT_STATUS_GOOD as u32 {
-        return Ok((OcspStatus::Good, None));
+    if obj.header.class() != x509_parser::asn1_rs::Class::ContextSpecific {
+        return Err(CertError::OcspFailed(
+            "OCSP CertStatus must use context-specific tagging".into(),
+        )
+        .into());
     }
 
-    if tag.0 == CERT_STATUS_REVOKED as u32 {
-        // IMPLICIT replaces the SEQUENCE tag: its content begins directly
-        // with GeneralizedTime, optionally followed by the explicit reason.
-        // Keep Revoked even when this best-effort timestamp is malformed.
-        let revoked_at = get_context_content(obj).and_then(|bytes| {
-            let (_, time) = x509_parser::der_parser::parse_der(bytes).ok()?;
-            parse_generalized_time_from_obj(&time)
-        });
-        return Ok((OcspStatus::Revoked, revoked_at));
+    match obj.header.tag().0 {
+        tag if tag == CERT_STATUS_GOOD as u32 => {
+            if obj.header.is_constructed()
+                || !get_context_content(obj).is_some_and(<[u8]>::is_empty)
+            {
+                return Err(CertError::OcspFailed(
+                    "OCSP CertStatus good must be primitive IMPLICIT NULL".into(),
+                )
+                .into());
+            }
+            Ok((OcspStatus::Good, None))
+        }
+        tag if tag == CERT_STATUS_REVOKED as u32 => {
+            if !obj.header.is_constructed() {
+                return Err(CertError::OcspFailed(
+                    "OCSP CertStatus revoked must be constructed IMPLICIT RevokedInfo".into(),
+                )
+                .into());
+            }
+            // IMPLICIT replaces the SEQUENCE tag: its content begins directly
+            // with GeneralizedTime, optionally followed by the explicit reason.
+            // Keep Revoked even when this best-effort timestamp is malformed.
+            let revoked_at = get_context_content(obj).and_then(|bytes| {
+                let (_, time) = x509_parser::der_parser::parse_der(bytes).ok()?;
+                parse_generalized_time_from_obj(&time)
+            });
+            Ok((OcspStatus::Revoked, revoked_at))
+        }
+        tag if tag == CERT_STATUS_UNKNOWN as u32 => {
+            if obj.header.is_constructed()
+                || !get_context_content(obj).is_some_and(<[u8]>::is_empty)
+            {
+                return Err(CertError::OcspFailed(
+                    "OCSP CertStatus unknown must be primitive IMPLICIT NULL".into(),
+                )
+                .into());
+            }
+            Ok((OcspStatus::Unknown, None))
+        }
+        _ => Err(
+            CertError::OcspFailed("unsupported CertStatus tag in OCSP SingleResponse".into())
+                .into(),
+        ),
+    }
+}
+
+fn validate_ocsp_version(obj: &x509_parser::der_parser::ber::BerObject<'_>) -> Result<()> {
+    if !obj.header.is_constructed() {
+        return Err(CertError::OcspFailed(
+            "OCSP ResponseData version [0] must be constructed".into(),
+        )
+        .into());
+    }
+    let bytes = get_context_content(obj)
+        .ok_or_else(|| CertError::OcspFailed("OCSP ResponseData version is empty".into()))?;
+    let version_tlv = read_der_tlv(bytes)?;
+    // RFC 6960 Section 4.2.1: Version ::= INTEGER { v1(0) }
+    if version_tlv.tag != 0x02 || !version_tlv.rest.is_empty() || version_tlv.value != [0x00] {
+        return Err(CertError::OcspFailed(
+            "unsupported or malformed OCSP ResponseData version".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_ocsp_extensions(obj: &x509_parser::der_parser::ber::BerObject<'_>) -> Result<()> {
+    if !obj.header.is_constructed() {
+        return Err(CertError::OcspFailed(
+            "OCSP extensions wrapper [1] must be constructed".into(),
+        )
+        .into());
+    }
+    let wrapper_bytes = get_context_content(obj)
+        .ok_or_else(|| CertError::OcspFailed("OCSP extensions wrapper is empty".into()))?;
+    let exts_seq = read_der_tlv(wrapper_bytes)?;
+    if exts_seq.tag != 0x30 || !exts_seq.rest.is_empty() || exts_seq.value.is_empty() {
+        return Err(CertError::OcspFailed(
+            "OCSP Extensions must be a non-empty single SEQUENCE".into(),
+        )
+        .into());
     }
 
-    // Tag 2 = unknown, or anything else.
-    Ok((OcspStatus::Unknown, None))
+    let mut seen_oids: Vec<&[u8]> = Vec::new();
+    let mut rem = exts_seq.value;
+    while !rem.is_empty() {
+        let ext_tlv = read_der_tlv(rem)?;
+        if ext_tlv.tag != 0x30 {
+            return Err(CertError::OcspFailed("OCSP Extension is not a SEQUENCE".into()).into());
+        }
+
+        let oid_tlv = read_der_tlv(ext_tlv.value)?;
+        if oid_tlv.tag != 0x06 || oid_tlv.value.is_empty() {
+            return Err(
+                CertError::OcspFailed("OCSP Extension missing valid extnID OID".into()).into(),
+            );
+        }
+        let (oid_rest, _) = x509_parser::asn1_rs::Oid::from_der(oid_tlv.full)
+            .map_err(|e| CertError::OcspFailed(format!("invalid OCSP Extension OID: {e}")))?;
+        if !oid_rest.is_empty() {
+            return Err(
+                CertError::OcspFailed("OCSP Extension OID has trailing data".into()).into(),
+            );
+        }
+        if seen_oids.contains(&oid_tlv.value) {
+            return Err(CertError::OcspFailed("duplicate OCSP Extension OID".into()).into());
+        }
+        seen_oids.push(oid_tlv.value);
+
+        let next_tlv = read_der_tlv(oid_tlv.rest)?;
+        let (critical, val_tlv) = if next_tlv.tag == 0x01 {
+            if next_tlv.value.len() != 1 || !matches!(next_tlv.value[0], 0x00 | 0xff) {
+                return Err(CertError::OcspFailed(
+                    "OCSP Extension critical flag is not canonical DER BOOLEAN".into(),
+                )
+                .into());
+            }
+            (next_tlv.value[0] == 0xff, read_der_tlv(next_tlv.rest)?)
+        } else {
+            (false, next_tlv)
+        };
+
+        if val_tlv.tag != 0x04 || !val_tlv.rest.is_empty() {
+            return Err(CertError::OcspFailed(
+                "OCSP Extension extnValue must be a single OCTET STRING".into(),
+            )
+            .into());
+        }
+
+        // certon sends nonceless OCSP requests for caching/stapling and does not
+        // implement semantics for any critical OCSP extension; per RFC 6960
+        // Section 4.2.1 (and RFC 8954 Section 2.1 for Nonce), reject any response
+        // carrying an unrecognized critical extension.
+        if critical {
+            return Err(CertError::OcspFailed(
+                "OCSP response contains unrecognized critical extension".into(),
+            )
+            .into());
+        }
+
+        rem = ext_tlv.rest;
+    }
+
+    Ok(())
 }
 
 fn parse_responder_id(
@@ -1555,8 +1767,8 @@ fn parse_cert_id(obj: &x509_parser::der_parser::ber::BerObject<'_>) -> Result<Oc
     let seq = obj
         .as_sequence()
         .map_err(|e| CertError::OcspFailed(format!("CertID is not a SEQUENCE: {e}")))?;
-    if seq.len() < 4 {
-        return Err(CertError::OcspFailed("CertID SEQUENCE too short".into()).into());
+    if seq.len() != 4 {
+        return Err(CertError::OcspFailed("CertID SEQUENCE must have 4 fields".into()).into());
     }
 
     let hash_algorithm = seq[0]
@@ -1742,6 +1954,11 @@ fn read_der_tlv(input: &[u8]) -> Result<DerTlv<'_>> {
     }
 
     let tag = input[0];
+    if (tag & 0x1f) == 0x1f {
+        return Err(
+            CertError::OcspFailed("multi-byte DER tag numbers are not allowed".into()).into(),
+        );
+    }
     let len_byte = input[1];
     let (len, header_len) = if len_byte & 0x80 == 0 {
         (len_byte as usize, 2)
@@ -1755,9 +1972,17 @@ fn read_der_tlv(input: &[u8]) -> Result<DerTlv<'_>> {
         if len_len > std::mem::size_of::<usize>() || input.len() < 2 + len_len {
             return Err(CertError::OcspFailed("invalid DER length".into()).into());
         }
+        if input[2] == 0 {
+            return Err(
+                CertError::OcspFailed("non-canonical DER length with leading zero".into()).into(),
+            );
+        }
         let mut len = 0usize;
         for byte in &input[2..2 + len_len] {
             len = (len << 8) | (*byte as usize);
+        }
+        if len < 0x80 {
+            return Err(CertError::OcspFailed("non-minimal long-form DER length".into()).into());
         }
         (len, 2 + len_len)
     };
@@ -1777,7 +2002,59 @@ fn read_der_tlv(input: &[u8]) -> Result<DerTlv<'_>> {
     })
 }
 
+fn validate_der_sequence_elements(mut input: &[u8]) -> Result<()> {
+    while !input.is_empty() {
+        let tlv = read_der_tlv(input)?;
+        input = tlv.rest;
+    }
+    Ok(())
+}
+
+fn validate_tbs_response_data_der_tlvs(mut input: &[u8]) -> Result<()> {
+    let mut fields = Vec::new();
+    while !input.is_empty() {
+        let tlv = read_der_tlv(input)?;
+        input = tlv.rest;
+        fields.push(tlv);
+    }
+    // Validate canonical DER TLV headers inside the responses SEQUENCE OF SingleResponse
+    // and each SingleResponse / CertID as well.
+    let responses_idx = if fields.first().is_some_and(|f| f.tag == 0xa0) {
+        3
+    } else {
+        2
+    };
+    if let Some(responses_tlv) = fields.get(responses_idx)
+        && responses_tlv.tag == 0x30
+    {
+        let mut responses_rem = responses_tlv.value;
+        while !responses_rem.is_empty() {
+            let single_tlv = read_der_tlv(responses_rem)?;
+            if single_tlv.tag == 0x30 {
+                let mut single_rem = single_tlv.value;
+                let mut first = true;
+                while !single_rem.is_empty() {
+                    let elem = read_der_tlv(single_rem)?;
+                    if first && elem.tag == 0x30 {
+                        validate_der_sequence_elements(elem.value)?;
+                    }
+                    first = false;
+                    single_rem = elem.rest;
+                }
+            }
+            responses_rem = single_tlv.rest;
+        }
+    }
+    Ok(())
+}
+
 fn parse_der_u32(input: &[u8]) -> Result<u32> {
+    if input.is_empty() || (input[0] & 0x80) != 0 {
+        return Err(CertError::OcspFailed("invalid or negative DER integer".into()).into());
+    }
+    if input.len() > 1 && input[0] == 0 && (input[1] & 0x80) == 0 {
+        return Err(CertError::OcspFailed("non-minimal DER integer encoding".into()).into());
+    }
     let input = normalize_der_integer(input);
     if input.is_empty() || input.len() > 4 {
         return Err(CertError::OcspFailed("invalid DER integer length".into()).into());
@@ -2612,5 +2889,254 @@ pub(crate) mod tests {
             "expected non-followed 302 error, got: {err}"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn read_der_tlv_enforces_canonical_der_tags_and_lengths() {
+        // Multi-byte high-tag-number header ((tag & 0x1f) == 0x1f) must be rejected.
+        assert!(read_der_tlv(&[0x1f, 0x20, 0x01, 0x00]).is_err());
+        assert!(read_der_tlv(&[0xbf, 0x00]).is_err());
+
+        // Indefinite length (0x80) must be rejected.
+        assert!(read_der_tlv(&[0x30, 0x80, 0x00, 0x00]).is_err());
+
+        // Non-minimal long-form lengths for values < 128 must be rejected.
+        assert!(read_der_tlv(&[0x04, 0x81, 0x00]).is_err());
+        assert!(read_der_tlv(&[0x04, 0x81, 0x05, 1, 2, 3, 4, 5]).is_err());
+        let payload_127 = vec![0xaa; 127];
+        let mut non_minimal_127 = vec![0x04, 0x81, 127];
+        non_minimal_127.extend_from_slice(&payload_127);
+        assert!(read_der_tlv(&non_minimal_127).is_err());
+
+        // Leading zero bytes in multi-byte lengths (e.g. 0x82 0x00 0x80) must be rejected.
+        let payload_128 = vec![0xbb; 128];
+        let mut leading_zero_128 = vec![0x04, 0x82, 0x00, 0x80];
+        leading_zero_128.extend_from_slice(&payload_128);
+        assert!(read_der_tlv(&leading_zero_128).is_err());
+
+        // Canonical 128-byte long-form length (0x81 0x80) must succeed.
+        let mut canonical_128 = vec![0x04, 0x81, 0x80];
+        canonical_128.extend_from_slice(&payload_128);
+        let parsed = read_der_tlv(&canonical_128).unwrap();
+        assert_eq!(parsed.tag, 0x04);
+        assert_eq!(parsed.value.len(), 128);
+        assert!(parsed.rest.is_empty());
+    }
+
+    fn custom_signed_ocsp_response(
+        chain: &[rustls::pki_types::CertificateDer<'static>],
+        key: &rcgen::KeyPair,
+        version: Option<Vec<u8>>,
+        cert_status_der: Vec<u8>,
+        single_extra: Vec<u8>,
+        tbs_extra: Vec<u8>,
+        tbs_tag: u8,
+    ) -> Vec<u8> {
+        use rcgen::SigningKey;
+        let (_, leaf) = X509Certificate::from_der(chain[0].as_ref()).unwrap();
+        let (_, issuer) = X509Certificate::from_der(chain[1].as_ref()).unwrap();
+        let now = Timestamp::now();
+        let time = |value: Timestamp| {
+            let dt = jiff::tz::Offset::UTC.to_datetime(value);
+            let formatted = format!(
+                "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second(),
+            );
+            der_wrap(0x18, formatted.as_bytes())
+        };
+        let id = der_wrap(
+            0x30,
+            &build_cert_id(
+                &sha1_hash(issuer.subject().as_raw()),
+                &hash_issuer_public_key(&issuer).unwrap(),
+                leaf.raw_serial(),
+            ),
+        );
+        let start = now - SignedDuration::from_mins(5);
+        let end = now + SignedDuration::from_hours(1);
+        let mut single = [id, cert_status_der, time(start), der_wrap(0xa0, &time(end))].concat();
+        single.extend_from_slice(&single_extra);
+        let single = der_wrap(0x30, &single);
+
+        let mut tbs_body = Vec::new();
+        if let Some(v) = version {
+            tbs_body.extend_from_slice(&v);
+        }
+        tbs_body.extend_from_slice(&der_wrap(0xa1, issuer.subject().as_raw()));
+        tbs_body.extend_from_slice(&time(now));
+        tbs_body.extend_from_slice(&der_wrap(0x30, &single));
+        tbs_body.extend_from_slice(&tbs_extra);
+        let tbs = der_wrap(tbs_tag, &tbs_body);
+
+        let algorithm = der_wrap(
+            0x30,
+            &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
+        );
+        let signature = key.sign(&tbs).unwrap();
+        let signature = der_wrap(0x03, &[vec![0], signature].concat());
+        let basic = der_wrap(0x30, &[tbs, algorithm, signature].concat());
+        let bytes = der_wrap(
+            0x30,
+            &[
+                der_wrap(0x06, OID_OCSP_BASIC_CONTENT),
+                der_wrap(0x04, &basic),
+            ]
+            .concat(),
+        );
+        der_wrap(
+            0x30,
+            &[vec![0x0a, 0x01, 0], der_wrap(0xa0, &bytes)].concat(),
+        )
+    }
+
+    #[test]
+    fn strict_rfc6960_ocsp_version_extensions_status_and_tbs_sequence_validation() {
+        let (chain, key, _) = signed_chain();
+        let (_, leaf) = X509Certificate::from_der(chain[0].as_ref()).unwrap();
+        let (_, issuer) = X509Certificate::from_der(chain[1].as_ref()).unwrap();
+
+        // Explicit v1 ([0] EXPLICIT INTEGER 0) is accepted.
+        let explicit_v1 = custom_signed_ocsp_response(
+            &chain,
+            &key,
+            Some(der_wrap(0xa0, &[0x02, 0x01, 0x00])),
+            vec![0x80, 0x00],
+            vec![],
+            vec![],
+            0x30,
+        );
+        assert_eq!(
+            parse_and_validate_ocsp_response_raw(&explicit_v1, &leaf, &issuer)
+                .unwrap()
+                .status,
+            OcspStatus::Good
+        );
+
+        // Unknown OCSP version (v2 = INTEGER 1), non-minimal INTEGER 0, and primitive [0] fail.
+        for bad_version in [
+            der_wrap(0xa0, &[0x02, 0x01, 0x01]),
+            der_wrap(0xa0, &[0x02, 0x02, 0x00, 0x00]),
+            der_wrap(0x80, &[0x00]),
+        ] {
+            let raw = custom_signed_ocsp_response(
+                &chain,
+                &key,
+                Some(bad_version),
+                vec![0x80, 0x00],
+                vec![],
+                vec![],
+                0x30,
+            );
+            assert!(parse_and_validate_ocsp_response_raw(&raw, &leaf, &issuer).is_err());
+        }
+
+        // Non-SEQUENCE tbsResponseData (e.g. SET 0x31) fails.
+        let bad_tbs_tag =
+            custom_signed_ocsp_response(&chain, &key, None, vec![0x80, 0x00], vec![], vec![], 0x31);
+        assert!(parse_and_validate_ocsp_response_raw(&bad_tbs_tag, &leaf, &issuer).is_err());
+
+        // Non-critical extension (e.g. Nonce 1.3.6.1.5.5.7.48.1.2) is accepted on both
+        // ResponseData and SingleResponse.
+        let nonce_oid = [
+            0x06, 0x09, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x02,
+        ];
+        let non_critical_exts = der_wrap(
+            0xa1,
+            &der_wrap(
+                0x30,
+                &der_wrap(
+                    0x30,
+                    &[&nonce_oid[..], &der_wrap(0x04, &[0x42; 16])].concat(),
+                ),
+            ),
+        );
+        let ok_ext = custom_signed_ocsp_response(
+            &chain,
+            &key,
+            None,
+            vec![0x80, 0x00],
+            non_critical_exts.clone(),
+            non_critical_exts,
+            0x30,
+        );
+        assert!(parse_and_validate_ocsp_response_raw(&ok_ext, &leaf, &issuer).is_ok());
+
+        // Unrecognized critical extension on ResponseData or SingleResponse must fail.
+        let critical_exts = der_wrap(
+            0xa1,
+            &der_wrap(
+                0x30,
+                &der_wrap(
+                    0x30,
+                    &[
+                        &[0x06, 0x03, 0x55, 0x1d, 0x25][..],
+                        &[0x01, 0x01, 0xff][..],
+                        &der_wrap(0x04, &[0x05, 0x00]),
+                    ]
+                    .concat(),
+                ),
+            ),
+        );
+        for (single_ext, tbs_ext) in [
+            (critical_exts.clone(), vec![]),
+            (vec![], critical_exts),
+            // Empty Extensions sequence
+            (der_wrap(0xa1, &der_wrap(0x30, &[])), vec![]),
+            // Non-DER BOOLEAN 0x01
+            (
+                der_wrap(
+                    0xa1,
+                    &der_wrap(
+                        0x30,
+                        &der_wrap(
+                            0x30,
+                            &[
+                                &nonce_oid[..],
+                                &[0x01, 0x01, 0x01][..],
+                                &der_wrap(0x04, &[0x00]),
+                            ]
+                            .concat(),
+                        ),
+                    ),
+                ),
+                vec![],
+            ),
+            // Unexpected trailing fields
+            (vec![0x05, 0x00], vec![]),
+            (vec![], vec![0x05, 0x00]),
+        ] {
+            let raw = custom_signed_ocsp_response(
+                &chain,
+                &key,
+                None,
+                vec![0x80, 0x00],
+                single_ext,
+                tbs_ext,
+                0x30,
+            );
+            assert!(parse_and_validate_ocsp_response_raw(&raw, &leaf, &issuer).is_err());
+        }
+
+        // CertStatus spoofing: Universal tags 0/1/2, non-empty IMPLICIT NULL, constructed
+        // good/unknown, and unknown context tags > 2 must all fail.
+        for bad_status in [
+            vec![0x01, 0x01, 0x00], // Universal BOOLEAN (tag 1)
+            vec![0x02, 0x01, 0x00], // Universal INTEGER (tag 2)
+            vec![0x80, 0x01, 0x00], // Non-empty [0] good
+            vec![0xa0, 0x00],       // Constructed [0] good
+            vec![0x82, 0x01, 0x00], // Non-empty [2] unknown
+            vec![0xa2, 0x00],       // Constructed [2] unknown
+            vec![0x81, 0x00],       // Primitive [1] revoked
+            vec![0x83, 0x00],       // Unknown context tag [3]
+        ] {
+            let raw =
+                custom_signed_ocsp_response(&chain, &key, None, bad_status, vec![], vec![], 0x30);
+            assert!(parse_and_validate_ocsp_response_raw(&raw, &leaf, &issuer).is_err());
+        }
     }
 }
