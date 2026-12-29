@@ -892,6 +892,214 @@ async fn distinct_domains_sharing_cname_target_serialize_without_clobbering_txt(
     dns_task.abort();
 }
 
+#[cfg(feature = "dns-01")]
+#[tokio::test]
+async fn acme_issuer_dns01_present_error_cleans_up_created_txt_record() {
+    use certon::{Dns01Solver, DnsProvider, Error, KeyType};
+    use hickory_resolver::proto::op::{Message, OpCode};
+    use hickory_resolver::proto::rr::rdata::{CNAME, SOA, TXT};
+    use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+
+    struct LostResponseDnsState {
+        zone: String,
+        single_txt: Mutex<HashMap<String, String>>,
+        fail_next_set: std::sync::atomic::AtomicBool,
+        writes: AtomicUsize,
+        delete_calls: Mutex<Vec<(String, String, String)>>,
+    }
+
+    struct LostResponseProvider(Arc<LostResponseDnsState>);
+
+    #[async_trait]
+    impl DnsProvider for LostResponseProvider {
+        async fn set_record(&self, zone: &str, name: &str, value: &str, _ttl: u32) -> Result<()> {
+            assert_eq!(zone, self.0.zone);
+            let fqdn = if name.is_empty() {
+                zone.to_owned()
+            } else {
+                format!("{name}.{zone}")
+            };
+            self.0
+                .single_txt
+                .lock()
+                .unwrap()
+                .insert(fqdn, value.to_owned());
+            self.0.writes.fetch_add(1, Ordering::SeqCst);
+            if self.0.fail_next_set.swap(false, Ordering::SeqCst) {
+                return Err(Error::Other(
+                    "lost HTTP response after remote TXT creation".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        async fn delete_record(&self, zone: &str, name: &str, value: &str) -> Result<()> {
+            assert_eq!(zone, self.0.zone);
+            let fqdn = if name.is_empty() {
+                zone.to_owned()
+            } else {
+                format!("{name}.{zone}")
+            };
+            self.0.delete_calls.lock().unwrap().push((
+                zone.to_owned(),
+                name.to_owned(),
+                value.to_owned(),
+            ));
+            let mut txt = self.0.single_txt.lock().unwrap();
+            if txt.get(&fqdn).is_some_and(|cur| cur == value) {
+                txt.remove(&fqdn);
+            }
+            Ok(())
+        }
+    }
+
+    let dns_state = Arc::new(LostResponseDnsState {
+        zone: "auth.example.".into(),
+        single_txt: Mutex::new(HashMap::new()),
+        fail_next_set: true.into(),
+        writes: AtomicUsize::new(0),
+        delete_calls: Mutex::new(Vec::new()),
+    });
+
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = socket.local_addr().unwrap().to_string();
+    let server_dns_state = Arc::clone(&dns_state);
+    let dns_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            let req = Message::from_vec(&buf[..len]).unwrap();
+            let q = &req.queries[0];
+            let qname = q.name.to_ascii().to_lowercase();
+            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+            resp.metadata.authoritative = true;
+            resp.metadata.recursion_desired = req.metadata.recursion_desired;
+            resp.metadata.recursion_available = true;
+            resp.queries = req.queries.clone();
+            resp.edns = req.edns.clone();
+
+            if q.query_type == RecordType::SOA || q.query_type == RecordType::CNAME {
+                match qname.as_str() {
+                    "_acme-challenge.alpha.example." => {
+                        resp.answers.push(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::CNAME(CNAME(
+                                Name::from_ascii("shared-target.auth.example.").unwrap(),
+                            )),
+                        ));
+                    }
+                    "auth.example." => {
+                        resp.answers.push(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::SOA(SOA::new(
+                                Name::from_ascii("ns.auth.example.").unwrap(),
+                                Name::from_ascii("hostmaster.auth.example.").unwrap(),
+                                1,
+                                3600,
+                                60,
+                                86400,
+                                60,
+                            )),
+                        ));
+                    }
+                    _ => {}
+                }
+            } else if q.query_type == RecordType::TXT
+                && qname == "shared-target.auth.example."
+                && let Some(val) = server_dns_state.single_txt.lock().unwrap().get(&qname)
+            {
+                resp.answers.push(Record::from_rdata(
+                    q.name.clone(),
+                    60,
+                    RData::TXT(TXT::try_new(std::iter::once(val.as_bytes())).unwrap()),
+                ));
+            }
+            let _ = socket.send_to(&resp.to_vec().unwrap(), peer).await;
+        }
+    });
+
+    let acct_key = certon::crypto::generate_private_key(KeyType::EcdsaP256).unwrap();
+    let acct_key_pem = certon::crypto::encode_private_key_pem(&acct_key).unwrap();
+    let validator_dns_state = Arc::clone(&dns_state);
+    let server = MultiSanAcmeServer::start_with_validator(
+        Arc::new(Mutex::new(HashMap::new())),
+        true,
+        None,
+        Some(Box::new(move |_idx, _domain, expected_token| {
+            let expected_key_auth =
+                certon::acme_client::key_authorization(expected_token, &acct_key).unwrap();
+            let expected_txt = certon::dns_util::challenge_record_value(&expected_key_auth);
+            validator_dns_state
+                .single_txt
+                .lock()
+                .unwrap()
+                .get("shared-target.auth.example.")
+                .is_some_and(|actual| actual == &expected_txt)
+        })),
+    )
+    .await;
+
+    let mut dns_solver = Dns01Solver::with_timeouts(
+        Box::new(LostResponseProvider(Arc::clone(&dns_state))),
+        Duration::from_secs(2),
+        Duration::from_millis(5),
+    );
+    dns_solver.resolvers = Some(vec![dns_addr]);
+    let dns_solver = Arc::new(dns_solver);
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca = format!("{}/directory", server.url);
+    let issuer = AcmeIssuer::builder()
+        .ca(&ca)
+        .test_ca(&ca)
+        .agreed(true)
+        .account_key_pem(acct_key_pem)
+        .storage(Arc::new(FileStorage::new(dir.path())))
+        .dns01_solver(dns_solver)
+        .build();
+
+    // First issuance: `set_record` creates the TXT record at CNAME target
+    // `shared-target.auth.example.` and returns an error. `AcmeIssuer` must
+    // invoke `PresentedChallenge::cleanup()`, deleting that TXT record.
+    let domains = vec!["alpha.example".to_owned()];
+    let err = issuer
+        .issue(b"csr", &domains)
+        .await
+        .expect_err("present error must fail the order");
+    assert!(
+        err.to_string().contains("failed to present challenge"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(dns_state.writes.load(Ordering::SeqCst), 1);
+    {
+        let deletes = dns_state.delete_calls.lock().unwrap();
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0].0, "auth.example.");
+        assert_eq!(deletes[0].1, "shared-target");
+        assert!(!deletes[0].2.is_empty());
+    }
+    assert!(
+        dns_state.single_txt.lock().unwrap().is_empty(),
+        "remote TXT record created before set_record error must be deleted on cleanup"
+    );
+
+    // Second issuance on the same target must succeed without wedging.
+    let issued = tokio::time::timeout(Duration::from_secs(10), issuer.issue(b"csr", &domains))
+        .await
+        .expect("retry after present error should not deadlock")
+        .unwrap();
+    assert!(!issued.certificate_pem.is_empty());
+    assert_eq!(dns_state.writes.load(Ordering::SeqCst), 2);
+    assert_eq!(dns_state.delete_calls.lock().unwrap().len(), 2);
+    assert!(dns_state.single_txt.lock().unwrap().is_empty());
+
+    dns_task.abort();
+}
+
 #[tokio::test]
 async fn lifecycle_workflows_record_structured_tracing_spans_without_secrets() {
     use tracing::Subscriber;

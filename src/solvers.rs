@@ -1356,7 +1356,8 @@ impl Solver for Dns01Solver {
         };
 
         // Remember the intended record before contacting the provider: a
-        // cancelled request may already have created the remote TXT record.
+        // cancelled or failed request may already have created the remote TXT
+        // record before its response arrived.
         let record_key = (dns_name, txt_value.clone());
         let memory = DnsRecordMemory {
             zone: zone.clone(),
@@ -1375,10 +1376,14 @@ impl Solver for Dns01Solver {
             .set_record(&zone, &relative_name, &txt_value, self.ttl)
             .await
         {
-            // `set_record` completed with an error (not mid-flight cancellation);
-            // drop the remembered entry and release the per-target lock so
-            // subsequent presentations are never wedged.
-            self.records.write().await.remove(&record_key);
+            // Release the per-target lock so callers that do not invoke
+            // `cleanup` after a `present` error cannot wedge future challenges
+            // on this FQDN, while retaining the record metadata so `cleanup`
+            // can still delete any remote TXT record created before a lost or
+            // timed-out response.
+            if let Some(entry) = self.records.write().await.get_mut(&record_key) {
+                entry.target_guard = None;
+            }
             return Err(err);
         }
 
@@ -1444,19 +1449,33 @@ impl Solver for Dns01Solver {
     async fn cleanup(&self, domain: &str, _token: &str, key_auth: &str) -> Result<()> {
         let dns_name = self.dns_name(domain);
         let txt_value = challenge_record_value(key_auth);
+        let record_key = (dns_name.clone(), txt_value);
 
         let memory = {
             let records = self.records.read().await;
-            records.get(&(dns_name.clone(), txt_value.clone())).cloned()
+            records.get(&record_key).cloned()
         };
 
         if let Some(mem) = memory {
+            // If `present` (or an earlier `cleanup` attempt) returned an error
+            // and released `target_guard`, re-acquire the per-target lock so
+            // this `delete_record` cannot interleave with a concurrent
+            // challenge's active `present..cleanup` window on the same target.
+            let (mem, _cleanup_guard) = match mem.target_guard.clone() {
+                Some(guard) => (mem, guard),
+                None => {
+                    let guard = Arc::new(self.target_lock(&mem.resolved_fqdn).lock_owned().await);
+                    let Some(current) = self.records.read().await.get(&record_key).cloned() else {
+                        return Ok(());
+                    };
+                    (current, guard)
+                }
+            };
             debug!(
                 zone = %mem.zone,
                 name = %mem.relative_name,
                 "deleting DNS TXT record for ACME challenge"
             );
-            let record_key = (dns_name, txt_value);
             if let Err(err) = self
                 .provider
                 .delete_record(&mem.zone, &mem.relative_name, &mem.value)
@@ -2733,6 +2752,169 @@ mod tests {
 
             assert_eq!(provider.set_count.load(Ordering::SeqCst), 1);
             assert_eq!(provider.delete_count.load(Ordering::SeqCst), 1);
+        }
+
+        /// Mock DNS provider whose `set_record` persists the TXT record on the
+        /// provider side before returning an error (simulating a lost HTTP
+        /// response or client timeout after server-side creation).
+        struct LostResponseDnsProvider {
+            records: std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
+            fail_first_n: usize,
+            set_attempts: AtomicUsize,
+            delete_calls: std::sync::Mutex<Vec<(String, String, String)>>,
+        }
+
+        impl LostResponseDnsProvider {
+            fn new(fail_first_n: usize) -> Self {
+                Self {
+                    records: std::sync::Mutex::new(std::collections::HashSet::new()),
+                    fail_first_n,
+                    set_attempts: AtomicUsize::new(0),
+                    delete_calls: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+        }
+
+        struct LostResponseDnsProviderWrapper(Arc<LostResponseDnsProvider>);
+
+        #[async_trait]
+        impl DnsProvider for LostResponseDnsProviderWrapper {
+            async fn set_record(
+                &self,
+                zone: &str,
+                name: &str,
+                value: &str,
+                _ttl: u32,
+            ) -> Result<()> {
+                self.0.records.lock().unwrap().insert((
+                    zone.to_owned(),
+                    name.to_owned(),
+                    value.to_owned(),
+                ));
+                if self.0.set_attempts.fetch_add(1, Ordering::SeqCst) < self.0.fail_first_n {
+                    return Err(Error::Other(
+                        "provider response timed out after creating TXT record".into(),
+                    ));
+                }
+                Ok(())
+            }
+
+            async fn delete_record(&self, zone: &str, name: &str, value: &str) -> Result<()> {
+                let triple = (zone.to_owned(), name.to_owned(), value.to_owned());
+                self.0.delete_calls.lock().unwrap().push(triple.clone());
+                self.0.records.lock().unwrap().remove(&triple);
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn dns01_present_error_retains_metadata_for_cleanup() {
+            let server = crate::dns_util::test_dns::Server::new("example.com.").await;
+            let provider = Arc::new(LostResponseDnsProvider::new(1));
+            let mut solver = Dns01Solver::new(Box::new(LostResponseDnsProviderWrapper(
+                Arc::clone(&provider),
+            )));
+            solver.resolvers = Some(vec![server.address.clone()]);
+
+            let expected_txt = challenge_record_value("key_auth_lost_resp");
+            let err = solver
+                .present("example.com", "token", "key_auth_lost_resp")
+                .await
+                .expect_err("present must surface the provider error");
+            assert!(err.to_string().contains("timed out"));
+
+            // Remote provider actually created the TXT record before the lost response,
+            // and the solver retained metadata while releasing `target_guard`.
+            assert!(provider.records.lock().unwrap().contains(&(
+                "example.com.".to_owned(),
+                "_acme-challenge".to_owned(),
+                expected_txt.clone(),
+            )));
+            {
+                let records = solver.records.read().await;
+                let mem = records
+                    .get(&(
+                        "_acme-challenge.example.com.".to_owned(),
+                        expected_txt.clone(),
+                    ))
+                    .expect("record metadata must be retained after set_record error");
+                assert!(
+                    mem.target_guard.is_none(),
+                    "target_guard must be released when set_record returns Err"
+                );
+            }
+
+            // Subsequent cleanup deletes the remote TXT record and clears the entry.
+            solver
+                .cleanup("example.com", "token", "key_auth_lost_resp")
+                .await
+                .unwrap();
+            assert_eq!(
+                provider.delete_calls.lock().unwrap().as_slice(),
+                &[(
+                    "example.com.".to_owned(),
+                    "_acme-challenge".to_owned(),
+                    expected_txt,
+                )]
+            );
+            assert!(provider.records.lock().unwrap().is_empty());
+            assert!(solver.records.read().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn dns01_present_error_without_cleanup_does_not_deadlock_subsequent_present() {
+            let server = crate::dns_util::test_dns::Server::new("example.com.").await;
+            let provider = Arc::new(LostResponseDnsProvider::new(2));
+            let mut solver = Dns01Solver::new(Box::new(LostResponseDnsProviderWrapper(
+                Arc::clone(&provider),
+            )));
+            solver.resolvers = Some(vec![server.address.clone()]);
+
+            // First two `present` calls fail and caller intentionally omits `cleanup()`.
+            assert!(
+                solver
+                    .present("example.com", "tok1", "key_auth_1")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                solver
+                    .present("*.example.com", "tok2", "key_auth_2")
+                    .await
+                    .is_err()
+            );
+
+            // Subsequent `present` calls on the same target FQDN (both with a new
+            // key_auth and retrying an earlier key_auth) must not deadlock on `target_lock`.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                solver
+                    .present("example.com", "tok3", "key_auth_3")
+                    .await
+                    .unwrap();
+                solver
+                    .cleanup("example.com", "tok3", "key_auth_3")
+                    .await
+                    .unwrap();
+
+                solver
+                    .present("example.com", "tok1", "key_auth_1")
+                    .await
+                    .unwrap();
+                solver
+                    .cleanup("example.com", "tok1", "key_auth_1")
+                    .await
+                    .unwrap();
+            })
+            .await
+            .expect("subsequent present on same target FQDN must not deadlock");
+
+            // The omitted cleanup from `tok2` can still be run explicitly too.
+            solver
+                .cleanup("*.example.com", "tok2", "key_auth_2")
+                .await
+                .unwrap();
+            assert!(provider.records.lock().unwrap().is_empty());
+            assert!(solver.records.read().await.is_empty());
         }
 
         /// Wrapper to allow using Arc<MockDnsProvider> as Box<dyn DnsProvider>.
