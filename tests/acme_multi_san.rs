@@ -15,12 +15,15 @@ struct MultiSanAcmeServer {
     task: tokio::task::JoinHandle<()>,
 }
 
+type ChallengeValidator = Box<dyn Fn(usize, &str, &str) -> bool + Send + Sync>;
+
 struct ServerState {
     nonce_seq: AtomicUsize,
     order_domains: Mutex<Vec<String>>,
     fail_domain: Mutex<Option<String>>,
     expected_dns_records: Arc<Mutex<HashMap<String, String>>>,
     enforce_dns_records: bool,
+    custom_validator: Option<ChallengeValidator>,
 }
 
 impl Drop for MultiSanAcmeServer {
@@ -35,6 +38,16 @@ impl MultiSanAcmeServer {
         enforce_dns_records: bool,
         fail_domain: Option<String>,
     ) -> Self {
+        Self::start_with_validator(expected_dns_records, enforce_dns_records, fail_domain, None)
+            .await
+    }
+
+    async fn start_with_validator(
+        expected_dns_records: Arc<Mutex<HashMap<String, String>>>,
+        enforce_dns_records: bool,
+        fail_domain: Option<String>,
+        custom_validator: Option<ChallengeValidator>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}");
@@ -44,6 +57,7 @@ impl MultiSanAcmeServer {
             fail_domain: Mutex::new(fail_domain),
             expected_dns_records,
             enforce_dns_records,
+            custom_validator,
         });
         let server_url = url.clone();
         let server_state = Arc::clone(&state);
@@ -146,20 +160,30 @@ impl MultiSanAcmeServer {
                                 .iter()
                                 .map(|id| id["value"].as_str().unwrap().to_owned())
                                 .collect();
+                            let order_id = state.nonce_seq.fetch_add(1, Ordering::SeqCst);
+                            let base_idx = {
+                                let mut all = state.order_domains.lock().unwrap();
+                                let start = all.len();
+                                all.extend(domains.iter().cloned());
+                                start
+                            };
                             let authz_urls: Vec<String> = (0..domains.len())
-                                .map(|i| format!("{url}/authz/{i}"))
+                                .map(|i| format!("{url}/authz/{}", base_idx + i))
                                 .collect();
-                            *state.order_domains.lock().unwrap() = domains;
+                            state.expected_dns_records.lock().unwrap().insert(
+                                format!("__order_domains_{order_id}"),
+                                serde_json::to_string(&domains).unwrap(),
+                            );
                             (
                                 "201 Created",
                                 "application/json",
                                 format!(
-                                    "Replay-Nonce: {next_nonce}\r\nLocation: {url}/order/1\r\n"
+                                    "Replay-Nonce: {next_nonce}\r\nLocation: {url}/order/{order_id}\r\n"
                                 ),
                                 json!({
                                     "status": "pending",
                                     "authorizations": authz_urls,
-                                    "finalize": format!("{url}/finalize/1"),
+                                    "finalize": format!("{url}/finalize/{order_id}"),
                                 })
                                 .to_string(),
                             )
@@ -238,14 +262,21 @@ impl MultiSanAcmeServer {
                             let record_name = format!("_acme-challenge.{base}");
                             let expected_token = format!("token-{idx}");
 
-                            let mut map = state.expected_dns_records.lock().unwrap();
-                            let valid = if state.enforce_dns_records {
-                                map.get(&record_name).is_some_and(|val| {
-                                    val.starts_with(&format!("{expected_token}."))
-                                })
+                            let valid = if let Some(ref validator) = state.custom_validator {
+                                validator(idx, &domain, &expected_token)
+                            } else if state.enforce_dns_records {
+                                state
+                                    .expected_dns_records
+                                    .lock()
+                                    .unwrap()
+                                    .get(&record_name)
+                                    .is_some_and(|val| {
+                                        val.starts_with(&format!("{expected_token}."))
+                                    })
                             } else {
                                 true
                             };
+                            let mut map = state.expected_dns_records.lock().unwrap();
                             let new_status = if valid { "valid" } else { "invalid" };
                             map.insert(format!("__status_{idx}"), new_status.into());
                             (
@@ -261,20 +292,35 @@ impl MultiSanAcmeServer {
                                 .to_string(),
                             )
                         }
-                        ("POST", "/finalize/1") | ("POST", "/order/1") => (
-                            "200 OK",
-                            "application/json",
-                            format!("Replay-Nonce: {next_nonce}\r\nLocation: {url}/order/1\r\n"),
-                            json!({
-                                "status": "valid",
-                                "authorizations": [],
-                                "finalize": format!("{url}/finalize/1"),
-                                "certificate": format!("{url}/cert/1"),
-                            })
-                            .to_string(),
-                        ),
-                        ("POST", "/cert/1") => {
-                            let domains = state.order_domains.lock().unwrap().clone();
+                        ("POST", p) if p.starts_with("/finalize/") || p.starts_with("/order/") => {
+                            let order_id = p
+                                .strip_prefix("/finalize/")
+                                .or_else(|| p.strip_prefix("/order/"))
+                                .unwrap();
+                            (
+                                "200 OK",
+                                "application/json",
+                                format!(
+                                    "Replay-Nonce: {next_nonce}\r\nLocation: {url}/order/{order_id}\r\n"
+                                ),
+                                json!({
+                                    "status": "valid",
+                                    "authorizations": [],
+                                    "finalize": format!("{url}/finalize/{order_id}"),
+                                    "certificate": format!("{url}/cert/{order_id}"),
+                                })
+                                .to_string(),
+                            )
+                        }
+                        ("POST", p) if p.starts_with("/cert/") => {
+                            let order_id = p.strip_prefix("/cert/").unwrap();
+                            let domains: Vec<String> = state
+                                .expected_dns_records
+                                .lock()
+                                .unwrap()
+                                .get(&format!("__order_domains_{order_id}"))
+                                .and_then(|raw| serde_json::from_str(raw).ok())
+                                .unwrap_or_else(|| state.order_domains.lock().unwrap().clone());
                             let key = rcgen::KeyPair::generate().unwrap();
                             let cert = rcgen::CertificateParams::new(domains)
                                 .unwrap()
@@ -548,6 +594,302 @@ async fn sibling_authorization_failure_synchronously_cleans_up_in_flight_challen
     // All 3 presented challenges must already be cleaned up before `issue()` returns!
     assert_eq!(solver.active.load(Ordering::SeqCst), 0);
     assert_eq!(solver.cleaned.lock().unwrap().len(), 3);
+}
+
+struct StalledPresentCancellationSolver {
+    stalled_entered_present: Notify,
+    cleaned: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Solver for StalledPresentCancellationSolver {
+    async fn present(&self, domain: &str, _token: &str, _key_auth: &str) -> Result<()> {
+        if domain == "stalled.example.com" {
+            self.stalled_entered_present.notify_one();
+            std::future::pending::<()>().await;
+        } else {
+            self.stalled_entered_present.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn wait(&self, domain: &str, _token: &str, _key_auth: &str) -> Result<()> {
+        if domain == "fail.example.com" {
+            return Err(Error::Other(
+                "group A immediate authorization failure".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn cleanup(&self, domain: &str, _token: &str, _key_auth: &str) -> Result<()> {
+        self.cleaned.lock().unwrap().push(domain.to_owned());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn sibling_failure_cancels_stalled_present_promptly_and_cleans_up() {
+    let records = Arc::new(Mutex::new(HashMap::new()));
+    let server = MultiSanAcmeServer::start(records, false, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let solver = Arc::new(StalledPresentCancellationSolver {
+        stalled_entered_present: Notify::new(),
+        cleaned: Mutex::new(Vec::new()),
+    });
+
+    let ca = format!("{}/directory", server.url);
+    let issuer = AcmeIssuer::builder()
+        .ca(&ca)
+        .test_ca(&ca)
+        .agreed(true)
+        .disable_distributed_solvers(true)
+        .storage(Arc::new(FileStorage::new(dir.path())))
+        .dns01_solver(solver.clone())
+        .build();
+
+    let domains = vec![
+        "fail.example.com".to_owned(),
+        "stalled.example.com".to_owned(),
+    ];
+    let started = tokio::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_millis(500), issuer.issue(b"csr", &domains))
+        .await
+        .expect("stalled sibling present must be cancelled immediately when group A fails")
+        .unwrap_err();
+
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "expected prompt cancellation of stalled present, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        err.to_string()
+            .contains("group A immediate authorization failure"),
+        "expected group A's exact error, got: {err}"
+    );
+    let mut cleaned = solver.cleaned.lock().unwrap().clone();
+    cleaned.sort();
+    assert_eq!(
+        cleaned,
+        vec![
+            "fail.example.com".to_owned(),
+            "stalled.example.com".to_owned()
+        ],
+        "Solver::cleanup must run for both the failed group and the cancelled in-flight present"
+    );
+}
+
+#[cfg(feature = "dns-01")]
+#[tokio::test]
+async fn distinct_domains_sharing_cname_target_serialize_without_clobbering_txt() {
+    use certon::{Dns01Solver, DnsProvider, KeyType};
+    use hickory_resolver::proto::op::{Message, OpCode};
+    use hickory_resolver::proto::rr::rdata::{CNAME, SOA, TXT};
+    use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+
+    struct OverwriteOnlyDnsState {
+        zone: String,
+        single_txt: Mutex<HashMap<String, String>>,
+        active_fqdns: Mutex<HashSet<String>>,
+        clobber_detected: std::sync::atomic::AtomicBool,
+        writes: AtomicUsize,
+        deletes: AtomicUsize,
+    }
+
+    struct OverwriteOnlyProvider(Arc<OverwriteOnlyDnsState>);
+
+    #[async_trait]
+    impl DnsProvider for OverwriteOnlyProvider {
+        async fn set_record(&self, zone: &str, name: &str, value: &str, _ttl: u32) -> Result<()> {
+            assert_eq!(zone, self.0.zone);
+            let fqdn = if name.is_empty() {
+                zone.to_owned()
+            } else {
+                format!("{name}.{zone}")
+            };
+            if !self.0.active_fqdns.lock().unwrap().insert(fqdn.clone()) {
+                self.0.clobber_detected.store(true, Ordering::SeqCst);
+            }
+            // Overwrite any previous TXT value at `fqdn` (single-record API semantics).
+            self.0
+                .single_txt
+                .lock()
+                .unwrap()
+                .insert(fqdn, value.to_owned());
+            self.0.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn delete_record(&self, zone: &str, name: &str, value: &str) -> Result<()> {
+            assert_eq!(zone, self.0.zone);
+            let fqdn = if name.is_empty() {
+                zone.to_owned()
+            } else {
+                format!("{name}.{zone}")
+            };
+            self.0.active_fqdns.lock().unwrap().remove(&fqdn);
+            let mut txt = self.0.single_txt.lock().unwrap();
+            if txt.get(&fqdn).is_some_and(|cur| cur == value) {
+                txt.remove(&fqdn);
+            }
+            self.0.deletes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let dns_state = Arc::new(OverwriteOnlyDnsState {
+        zone: "auth.example.".into(),
+        single_txt: Mutex::new(HashMap::new()),
+        active_fqdns: Mutex::new(HashSet::new()),
+        clobber_detected: false.into(),
+        writes: AtomicUsize::new(0),
+        deletes: AtomicUsize::new(0),
+    });
+
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = socket.local_addr().unwrap().to_string();
+    let server_dns_state = Arc::clone(&dns_state);
+    let dns_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            let req = Message::from_vec(&buf[..len]).unwrap();
+            let q = &req.queries[0];
+            let qname = q.name.to_ascii().to_lowercase();
+            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+            resp.metadata.authoritative = true;
+            resp.metadata.recursion_desired = req.metadata.recursion_desired;
+            resp.metadata.recursion_available = true;
+            resp.queries = req.queries.clone();
+            resp.edns = req.edns.clone();
+
+            if q.query_type == RecordType::SOA || q.query_type == RecordType::CNAME {
+                match qname.as_str() {
+                    "_acme-challenge.alpha.example." | "_acme-challenge.beta.example." => {
+                        resp.answers.push(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::CNAME(CNAME(
+                                Name::from_ascii("shared-target.auth.example.").unwrap(),
+                            )),
+                        ));
+                    }
+                    "auth.example." => {
+                        resp.answers.push(Record::from_rdata(
+                            q.name.clone(),
+                            60,
+                            RData::SOA(SOA::new(
+                                Name::from_ascii("ns.auth.example.").unwrap(),
+                                Name::from_ascii("hostmaster.auth.example.").unwrap(),
+                                1,
+                                3600,
+                                60,
+                                86400,
+                                60,
+                            )),
+                        ));
+                    }
+                    _ => {}
+                }
+            } else if q.query_type == RecordType::TXT
+                && qname == "shared-target.auth.example."
+                && let Some(val) = server_dns_state.single_txt.lock().unwrap().get(&qname)
+            {
+                resp.answers.push(Record::from_rdata(
+                    q.name.clone(),
+                    60,
+                    RData::TXT(TXT::try_new(std::iter::once(val.as_bytes())).unwrap()),
+                ));
+            }
+            let _ = socket.send_to(&resp.to_vec().unwrap(), peer).await;
+        }
+    });
+
+    let acct_key = certon::crypto::generate_private_key(KeyType::EcdsaP256).unwrap();
+    let acct_key_pem = certon::crypto::encode_private_key_pem(&acct_key).unwrap();
+    let validator_dns_state = Arc::clone(&dns_state);
+    let server = MultiSanAcmeServer::start_with_validator(
+        Arc::new(Mutex::new(HashMap::new())),
+        true,
+        None,
+        Some(Box::new(move |_idx, _domain, expected_token| {
+            let expected_key_auth =
+                certon::acme_client::key_authorization(expected_token, &acct_key).unwrap();
+            let expected_txt = certon::dns_util::challenge_record_value(&expected_key_auth);
+            validator_dns_state
+                .single_txt
+                .lock()
+                .unwrap()
+                .get("shared-target.auth.example.")
+                .is_some_and(|actual| actual == &expected_txt)
+        })),
+    )
+    .await;
+
+    let mut dns_solver = Dns01Solver::with_timeouts(
+        Box::new(OverwriteOnlyProvider(Arc::clone(&dns_state))),
+        Duration::from_secs(2),
+        Duration::from_millis(5),
+    );
+    dns_solver.resolvers = Some(vec![dns_addr]);
+    dns_solver.propagation_delay = Some(Duration::from_millis(20));
+    let dns_solver = Arc::new(dns_solver);
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca = format!("{}/directory", server.url);
+    let issuer = Arc::new(
+        AcmeIssuer::builder()
+            .ca(&ca)
+            .test_ca(&ca)
+            .agreed(true)
+            .account_key_pem(acct_key_pem)
+            .storage(Arc::new(FileStorage::new(dir.path())))
+            .dns01_solver(dns_solver)
+            .build(),
+    );
+
+    // 1) Multi-SAN order with two distinct domains whose `_acme-challenge` records both CNAME to
+    //    `shared-target.auth.example.`.
+    let domains = vec!["alpha.example".to_owned(), "beta.example".to_owned()];
+    let issued = tokio::time::timeout(Duration::from_secs(10), issuer.issue(b"csr", &domains))
+        .await
+        .expect("shared-CNAME multi-SAN issuance should complete without deadlocking")
+        .unwrap();
+    assert!(!issued.certificate_pem.is_empty());
+    assert!(
+        !dns_state.clobber_detected.load(Ordering::SeqCst),
+        "alpha.example and beta.example must serialize on shared-target.auth.example."
+    );
+    assert_eq!(dns_state.writes.load(Ordering::SeqCst), 2);
+    assert_eq!(dns_state.deletes.load(Ordering::SeqCst), 2);
+    assert!(dns_state.single_txt.lock().unwrap().is_empty());
+
+    // 2) Two independent concurrent orders sharing the same `Dns01Solver` whose `_acme-challenge`
+    //    records also CNAME to `shared-target.auth.example.`.
+    let order_a = ["alpha.example".to_owned()];
+    let order_b = ["beta.example".to_owned()];
+    let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            issuer.issue(b"csr", &order_a),
+            issuer.issue(b"csr", &order_b),
+        )
+    })
+    .await
+    .expect("concurrent orders sharing CNAME target should serialize without deadlocking");
+    res_a.unwrap();
+    res_b.unwrap();
+    assert!(
+        !dns_state.clobber_detected.load(Ordering::SeqCst),
+        "independent concurrent orders sharing CNAME target must not clobber TXT records"
+    );
+    assert_eq!(dns_state.writes.load(Ordering::SeqCst), 4);
+    assert_eq!(dns_state.deletes.load(Ordering::SeqCst), 4);
+    assert!(dns_state.single_txt.lock().unwrap().is_empty());
+
+    dns_task.abort();
 }
 
 #[tokio::test]

@@ -340,9 +340,11 @@ pub trait Solver: Send + Sync {
 
     /// Optional challenge target key used to serialize authorizations that
     /// write to the same underlying validation record (for example, DNS-01
-    /// `example.com` + `*.example.com` or an explicit `override_domain`).
+    /// `example.com` + `*.example.com`, an explicit `override_domain`, or
+    /// distinct domains whose `_acme-challenge` records CNAME to the same
+    /// validation FQDN).
     #[doc(hidden)]
-    fn coordination_key(&self, _domain: &str) -> Option<String> {
+    async fn coordination_key(&self, _domain: &str) -> Option<String> {
         None
     }
 }
@@ -1197,6 +1199,11 @@ pub struct Dns01Solver {
     skip_propagation_check: bool,
     /// Remembered records for efficient cleanup, keyed by (dns_name, value).
     records: RwLock<HashMap<(String, String), DnsRecordMemory>>,
+    /// Per-resolved-target serialization guards so concurrent orders whose
+    /// challenge records resolve (directly or via CNAME) to the same target
+    /// FQDN do not overwrite each other's TXT record between `present` and
+    /// `cleanup`.
+    target_locks: std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 
 /// Information remembered about a presented DNS record, used for propagation
@@ -1208,6 +1215,7 @@ struct DnsRecordMemory {
     relative_name: String,
     value: String,
     resolved_fqdn: String,
+    target_guard: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 #[cfg(feature = "dns-01")]
@@ -1227,6 +1235,7 @@ impl Dns01Solver {
             resolvers: None,
             skip_propagation_check: false,
             records: RwLock::new(HashMap::new()),
+            target_locks: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1246,7 +1255,21 @@ impl Dns01Solver {
             resolvers: None,
             skip_propagation_check: false,
             records: RwLock::new(HashMap::new()),
+            target_locks: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Look up or create the serialization mutex for a resolved target FQDN.
+    fn target_lock(&self, resolved_fqdn: &str) -> Arc<Mutex<()>> {
+        let key = from_fqdn(resolved_fqdn).to_lowercase();
+        let mut locks = self.target_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let mutex = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&mutex));
+        mutex
     }
 
     /// Skip local TXT polling and let the CA check the challenge record.
@@ -1317,22 +1340,47 @@ impl Solver for Dns01Solver {
             "creating DNS TXT record for ACME challenge"
         );
 
+        // Serialize concurrent presentations that resolve (directly or via
+        // CNAME delegation) to the same effective TXT record FQDN, holding the
+        // guard across `set_record` through `cleanup`.
+        let existing_guard = {
+            let records = self.records.read().await;
+            records
+                .get(&(dns_name.clone(), txt_value.clone()))
+                .filter(|mem| mem.resolved_fqdn.eq_ignore_ascii_case(&resolved.fqdn))
+                .and_then(|mem| mem.target_guard.clone())
+        };
+        let target_guard = match existing_guard {
+            Some(guard) => guard,
+            None => Arc::new(self.target_lock(&resolved.fqdn).lock_owned().await),
+        };
+
         // Remember the intended record before contacting the provider: a
         // cancelled request may already have created the remote TXT record.
+        let record_key = (dns_name, txt_value.clone());
         let memory = DnsRecordMemory {
             zone: zone.clone(),
             relative_name: relative_name.clone(),
             value: txt_value.clone(),
             resolved_fqdn: resolved.fqdn.clone(),
+            target_guard: Some(target_guard),
         };
         {
             let mut records = self.records.write().await;
-            records.insert((dns_name, txt_value.clone()), memory);
+            records.insert(record_key.clone(), memory);
         }
 
-        self.provider
+        if let Err(err) = self
+            .provider
             .set_record(&zone, &relative_name, &txt_value, self.ttl)
-            .await?;
+            .await
+        {
+            // `set_record` completed with an error (not mid-flight cancellation);
+            // drop the remembered entry and release the per-target lock so
+            // subsequent presentations are never wedged.
+            self.records.write().await.remove(&record_key);
+            return Err(err);
+        }
 
         Ok(())
     }
@@ -1408,24 +1456,42 @@ impl Solver for Dns01Solver {
                 name = %mem.relative_name,
                 "deleting DNS TXT record for ACME challenge"
             );
-            self.provider
+            let record_key = (dns_name, txt_value);
+            if let Err(err) = self
+                .provider
                 .delete_record(&mem.zone, &mem.relative_name, &mem.value)
-                .await?;
+                .await
+            {
+                // Release the per-target lock if deletion completed with an
+                // error so callers that log-and-continue do not wedge future
+                // challenges on this FQDN, while retaining the record metadata
+                // for any explicit retry.
+                if let Some(entry) = self.records.write().await.get_mut(&record_key) {
+                    entry.target_guard = None;
+                }
+                return Err(err);
+            }
             // Retain the intent while deletion is in flight so cancellation
             // cleanup can retry an interrupted provider request.
-            self.records.write().await.remove(&(dns_name, txt_value));
+            self.records.write().await.remove(&record_key);
         } else {
-            warn!(
+            debug!(
                 dns_name = %dns_name,
-                "no memory of presenting DNS record (cleanup may be incomplete)"
+                "no remembered DNS record to delete during cleanup"
             );
         }
 
         Ok(())
     }
 
-    fn coordination_key(&self, domain: &str) -> Option<String> {
-        Some(self.dns_name(domain))
+    async fn coordination_key(&self, domain: &str) -> Option<String> {
+        let dns_name = self.dns_name(domain);
+        let effective =
+            match find_zone_by_fqdn_with_resolvers(&dns_name, self.resolvers.as_deref()).await {
+                Ok(Some(resolved)) => resolved.fqdn,
+                _ => dns_name,
+            };
+        Some(format!("dns-01:{}", from_fqdn(&effective).to_lowercase()))
     }
 }
 // ===========================================================================
@@ -1572,8 +1638,8 @@ impl Solver for DistributedSolver {
         storage_result.and(inner_result)
     }
 
-    fn coordination_key(&self, domain: &str) -> Option<String> {
-        self.inner.coordination_key(domain)
+    async fn coordination_key(&self, domain: &str) -> Option<String> {
+        self.inner.coordination_key(domain).await
     }
 }
 

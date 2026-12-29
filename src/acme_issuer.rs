@@ -1287,10 +1287,9 @@ impl AcmeIssuer {
             }
             fetched.sort_by_key(|(idx, ..)| *idx);
 
-            let mut groups: Vec<Vec<PreparedAuthz>> = Vec::new();
-            let mut group_indices: HashMap<String, usize> = HashMap::new();
+            let mut pending_authzs = Vec::with_capacity(fetched.len());
 
-            for (_, authz_url, authz, retry_after, fetched_at) in fetched {
+            for (idx, authz_url, authz, retry_after, fetched_at) in fetched {
                 if authz.status == "valid" {
                     debug!(
                         identifier = %authz.identifier.value,
@@ -1332,18 +1331,60 @@ impl AcmeIssuer {
                     solver
                 };
 
-                let coord_key = solver
-                    .coordination_key(&authz.identifier.value)
-                    .unwrap_or_else(|| authz_coordination_key(&authz.identifier));
-                let prepared_authz = PreparedAuthz {
-                    authz_url,
-                    authz,
-                    retry_after,
-                    fetched_at,
-                    challenge,
-                    key_auth,
-                    solver,
-                };
+                pending_authzs.push((
+                    idx,
+                    PreparedAuthz {
+                        authz_url,
+                        authz,
+                        retry_after,
+                        fetched_at,
+                        challenge,
+                        key_auth,
+                        solver,
+                    },
+                ));
+            }
+
+            // Resolve solver coordination keys with bounded concurrency (so
+            // DNS-01 CNAME delegation targets are discovered before grouping).
+            type CoordFuture<'a> =
+                Pin<Box<dyn Future<Output = (usize, String, PreparedAuthz)> + Send + 'a>>;
+            let coord_semaphore = Semaphore::new(MAX_CONCURRENT_AUTHZ);
+            let mut coord_futs: Vec<CoordFuture<'_>> = pending_authzs
+                .into_iter()
+                .map(|(idx, prepared)| {
+                    let semaphore = &coord_semaphore;
+                    Box::pin(async move {
+                        let _permit = semaphore.acquire().await;
+                        let coord_key = prepared
+                            .solver
+                            .coordination_key(&prepared.authz.identifier.value)
+                            .await
+                            .unwrap_or_else(|| authz_coordination_key(&prepared.authz.identifier));
+                        (idx, coord_key, prepared)
+                    }) as CoordFuture<'_>
+                })
+                .collect();
+
+            let mut resolved_authzs = Vec::with_capacity(coord_futs.len());
+            while !coord_futs.is_empty() {
+                let (completed_idx, item) = poll_fn(|cx| {
+                    for (i, fut) in coord_futs.iter_mut().enumerate() {
+                        if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                            return Poll::Ready((i, res));
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await;
+                drop(coord_futs.swap_remove(completed_idx));
+                resolved_authzs.push(item);
+            }
+            resolved_authzs.sort_by_key(|(idx, ..)| *idx);
+
+            let mut groups: Vec<Vec<PreparedAuthz>> = Vec::new();
+            let mut group_indices: HashMap<String, usize> = HashMap::new();
+            for (_, coord_key, prepared_authz) in resolved_authzs {
                 if let Some(&group_idx) = group_indices.get(&coord_key) {
                     groups[group_idx].push(prepared_authz);
                 } else {
@@ -1389,22 +1430,43 @@ impl AcmeIssuer {
                                     armed: true,
                                 };
 
-                                if let Err(e) = item
-                                    .solver
-                                    .present(
+                                let present_outcome = tokio::select! {
+                                    biased;
+                                    _ = wait_for_cancel(&mut cancel_rx) => None,
+                                    res = item.solver.present(
                                         &item.authz.identifier.value,
                                         &item.challenge.token,
                                         &item.key_auth,
-                                    )
-                                    .await
-                                {
-                                    let _ = cancel_tx.send(true);
-                                    let _ = presented.cleanup().await;
-                                    return Err(AcmeError::Challenge {
-                                        challenge_type: item.challenge.challenge_type,
-                                        message: format!("failed to present challenge: {e}"),
+                                    ) => Some(res),
+                                };
+
+                                match present_outcome {
+                                    Some(Ok(())) => {}
+                                    Some(Err(e)) => {
+                                        let _ = cancel_tx.send(true);
+                                        if let Err(cleanup_err) = presented.cleanup().await {
+                                            warn!(
+                                                identifier = %item.authz.identifier.value,
+                                                error = %cleanup_err,
+                                                "failed to clean up challenge solver"
+                                            );
+                                        }
+                                        return Err(AcmeError::Challenge {
+                                            challenge_type: item.challenge.challenge_type,
+                                            message: format!("failed to present challenge: {e}"),
+                                        }
+                                        .into());
                                     }
-                                    .into());
+                                    None => {
+                                        if let Err(cleanup_err) = presented.cleanup().await {
+                                            warn!(
+                                                identifier = %item.authz.identifier.value,
+                                                error = %cleanup_err,
+                                                "failed to clean up cancelled challenge presentation"
+                                            );
+                                        }
+                                        return Ok(());
+                                    }
                                 }
 
                                 let wait_and_poll = async {
@@ -1901,8 +1963,8 @@ impl Solver for SolverWrapper {
         self.0.cleanup(domain, token, key_auth).await
     }
 
-    fn coordination_key(&self, domain: &str) -> Option<String> {
-        self.0.coordination_key(domain)
+    async fn coordination_key(&self, domain: &str) -> Option<String> {
+        self.0.coordination_key(domain).await
     }
 }
 
