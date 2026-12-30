@@ -98,7 +98,7 @@ pub use acme_issuer::{
 };
 pub use cache::{CacheOptions, CertCache};
 pub use cert_store::{CertStore, KeyValueCertStore};
-pub use certificates::Certificate;
+pub use certificates::{Certificate, CertificatePrivateKey, PrivateKeyKind};
 pub use crypto::{CertificateKeySource, KeyType, PrivateKey};
 pub use error::{Error, Result};
 pub use file_storage::FileStorage;

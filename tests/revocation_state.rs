@@ -703,8 +703,7 @@ async fn unmanaged_admission_rejects_quarantined_leaf_without_deleting_its_repla
             .cache
             .cache_unmanaged_certified_key(
                 old.cert_chain.clone(),
-                rustls::pki_types::PrivateKeyDer::try_from(old.private_key_der.clone().unwrap())
-                    .unwrap(),
+                old.clone_private_key_der_owned().unwrap(),
                 vec![]
             )
             .await

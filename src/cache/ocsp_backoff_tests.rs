@@ -75,20 +75,17 @@ async fn renewal_snapshot_orders_expired_and_earliest_due_first() {
     let cache = CertCache::new(CacheOptions::default());
     let now = Timestamp::now();
 
-    let make_cert = |domain: &str, not_after: Timestamp| Certificate {
-        names: vec![domain.into()],
-        cert_chain: vec![vec![domain.as_bytes()[0]].into()],
-        private_key_der: None,
-        private_key_kind: crate::certificates::PrivateKeyKind::Pkcs8,
-        tags: vec![],
-        not_before: now - SignedDuration::from_hours(60 * 24),
-        not_after,
-        hash: format!("hash-{domain}"),
-        ocsp_response: None,
-        ocsp_status: None,
-        ari: None,
-        issuer_key: "ca".into(),
-        managed: true,
+    let make_cert = |domain: &str, not_after: Timestamp| {
+        let mut cert = Certificate::without_private_key(
+            vec![vec![domain.as_bytes()[0]].into()],
+            vec![domain.into()],
+            format!("hash-{domain}"),
+            now - SignedDuration::from_hours(60 * 24),
+            not_after,
+        );
+        cert.issuer_key = "ca".into();
+        cert.managed = true;
+        cert
     };
 
     let cert_29d = make_cert("29d.example.com", now + SignedDuration::from_hours(29 * 24));

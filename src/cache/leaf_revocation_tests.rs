@@ -132,7 +132,7 @@ async fn raw_and_unmanaged_admission_cannot_restore_a_revoked_live_leaf() {
         .collect();
     let key = pem::encode(&pem::Pem::new(
         "PRIVATE KEY",
-        a.private_key_der.clone().unwrap(),
+        a.private_key_der().unwrap().secret_der(),
     ));
     for replacing in [false, true] {
         let result = if replacing {

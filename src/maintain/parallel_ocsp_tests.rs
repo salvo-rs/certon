@@ -733,7 +733,7 @@ fn resource(cert: &Certificate) -> crate::CertificateResource {
             .into_bytes(),
         private_key_pem: pem::encode(&pem::Pem::new(
             "PRIVATE KEY",
-            cert.private_key_der.as_deref().unwrap(),
+            cert.private_key_der().unwrap().secret_der(),
         ))
         .into_bytes(),
     }

@@ -3529,40 +3529,28 @@ pub(crate) mod tests {
     /// Helper: build a minimal test certificate.
     fn make_cert(names: &[&str], hash: &str, managed: bool) -> Certificate {
         let now = Timestamp::now();
-        Certificate {
-            cert_chain: Vec::new(),
-            private_key_der: None,
-            private_key_kind: crate::certificates::PrivateKeyKind::None,
-            names: names.iter().map(|n| n.to_string()).collect(),
-            tags: Vec::new(),
-            managed,
-            issuer_key: String::new(),
-            hash: hash.to_string(),
-            ocsp_response: None,
-            ocsp_status: None,
-            not_after: now + SignedDuration::from_hours(90 * 24),
-            not_before: now - SignedDuration::from_hours(24),
-            ari: None,
-        }
+        let mut cert = Certificate::without_private_key(
+            Vec::new(),
+            names.iter().map(|n| n.to_string()).collect(),
+            hash.to_string(),
+            now - SignedDuration::from_hours(24),
+            now + SignedDuration::from_hours(90 * 24),
+        );
+        cert.managed = managed;
+        cert
     }
 
     fn make_expired_cert(names: &[&str], hash: &str, managed: bool) -> Certificate {
         let now = Timestamp::now();
-        Certificate {
-            cert_chain: Vec::new(),
-            private_key_der: None,
-            private_key_kind: crate::certificates::PrivateKeyKind::None,
-            names: names.iter().map(|n| n.to_string()).collect(),
-            tags: Vec::new(),
-            managed,
-            issuer_key: String::new(),
-            hash: hash.to_string(),
-            ocsp_response: None,
-            ocsp_status: None,
-            not_after: now - SignedDuration::from_hours(24),
-            not_before: now - SignedDuration::from_hours(91 * 24),
-            ari: None,
-        }
+        let mut cert = Certificate::without_private_key(
+            Vec::new(),
+            names.iter().map(|n| n.to_string()).collect(),
+            hash.to_string(),
+            now - SignedDuration::from_hours(91 * 24),
+            now - SignedDuration::from_hours(24),
+        );
+        cert.managed = managed;
+        cert
     }
 
     #[tokio::test]
@@ -3951,7 +3939,7 @@ pub(crate) mod tests {
         assert!(current.managed);
         assert_eq!(current.tags, vec!["operator", "application"]);
         assert_eq!(current.cert_chain, original.cert_chain);
-        assert_eq!(current.private_key_der, original.private_key_der);
+        assert_eq!(current.private_key_der(), original.private_key_der());
         assert_eq!(current.ocsp_response, original.ocsp_response);
         assert_eq!(current.ocsp_status, original.ocsp_status);
         assert_eq!(
@@ -4746,7 +4734,10 @@ pub(crate) mod tests {
                 rustls::pki_types::CertificateDer::from(vec![0; 4096]),
                 rustls::pki_types::CertificateDer::from(vec![0; 2048]),
             ];
-            cert.private_key_der = Some(vec![1; 256]);
+            cert.set_private_key(Some(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(&[1u8; 256][..]).into(),
+            ))
+            .unwrap();
             cert.ocsp_response = Some(vec![2; 1024]);
             cert
         }

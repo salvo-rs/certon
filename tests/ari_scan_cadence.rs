@@ -143,31 +143,27 @@ fn metadata(index: usize, selected: Option<Timestamp>) -> Certificate {
     // public metadata-only cache accepts absent keys; distinct leaf bytes give
     // independently indexed identities. No network, private-key work or disk IO.
     let now = Timestamp::now();
-    Certificate {
-        cert_chain: vec![rustls::pki_types::CertificateDer::from(
+    let mut cert = Certificate::without_private_key(
+        vec![rustls::pki_types::CertificateDer::from(
             index.to_be_bytes().to_vec(),
         )],
-        private_key_der: None,
-        private_key_kind: certon::certificates::PrivateKeyKind::None,
-        names: vec![format!("metadata-{index}.example")],
-        tags: Vec::new(),
-        managed: true,
-        issuer_key: "diagnostic-ca".into(),
-        hash: format!("metadata-{index}"),
-        ocsp_response: None,
-        ocsp_status: None,
-        not_before: now - SignedDuration::from_hours(24),
-        not_after: now + SignedDuration::from_hours(90 * 24),
-        ari: selected.map(|selected| certon::RenewalInfo {
-            suggested_window: Some(certon::RenewalWindow {
-                start: (selected - SignedDuration::from_secs(1)).to_string(),
-                end: (selected + SignedDuration::from_secs(1)).to_string(),
-            }),
-            selected_time: Some(selected),
-            retry_after: Some(3600),
-            ..Default::default()
+        vec![format!("metadata-{index}.example")],
+        format!("metadata-{index}"),
+        now - SignedDuration::from_hours(24),
+        now + SignedDuration::from_hours(90 * 24),
+    );
+    cert.managed = true;
+    cert.issuer_key = "diagnostic-ca".into();
+    cert.ari = selected.map(|selected| certon::RenewalInfo {
+        suggested_window: Some(certon::RenewalWindow {
+            start: (selected - SignedDuration::from_secs(1)).to_string(),
+            end: (selected + SignedDuration::from_secs(1)).to_string(),
         }),
-    }
+        selected_time: Some(selected),
+        retry_after: Some(3600),
+        ..Default::default()
+    });
+    cert
 }
 
 async fn scenario(observed: &Arc<Observed>, n: usize, k: usize, staggered: bool, disabled: bool) {

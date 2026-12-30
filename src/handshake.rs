@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use rustls::SignatureScheme;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
+use rustls::pki_types::PrivateKeyDer;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 
@@ -44,7 +44,7 @@ type OcspRefreshFunc =
 use tracing::{Instrument, debug, warn};
 
 use crate::cache::CertCache;
-use crate::certificates::{Certificate, PrivateKeyKind};
+use crate::certificates::Certificate;
 use crate::error::{CryptoError, Result};
 use crate::policy::CertificateSelector;
 use crate::rate_limiter::RateLimiter;
@@ -233,8 +233,7 @@ impl ExternalCertificates {
                 };
                 let mut cert =
                     Certificate::from_der(std::mem::take(&mut supplied.cert_chain), None)?;
-                cert.private_key_der = supplied.private_key_der.take();
-                cert.private_key_kind = supplied.private_key_kind;
+                cert.replace_private_key(supplied.take_private_key());
                 if cert.expired() || cert.not_before > jiff::Timestamp::now() {
                     return Ok(None);
                 }
@@ -950,8 +949,8 @@ pub fn signing_key_from_der(
 
 /// Convert a [`Certificate`] into a rustls [`CertifiedKey`].
 ///
-/// This reconstructs the [`PrivateKeyDer`] from the stored raw bytes and
-/// [`PrivateKeyKind`], then uses the feature-selected crypto provider
+/// Borrows the validated [`PrivateKeyDer`] directly from [`Certificate`]
+/// without copying key bytes, then uses the feature-selected crypto provider
 /// to produce a signing key. The certificate chain and signing key are bundled
 /// into a [`CertifiedKey`].
 ///
@@ -963,8 +962,9 @@ pub fn signing_key_from_der(
 /// Returns an error if the certificate has no private key or if the key
 /// type is not supported by the crypto provider.
 pub fn cert_to_certified_key(cert: &Certificate) -> Result<Arc<CertifiedKey>> {
-    // Reconstruct the PrivateKeyDer.
-    let key_der = reconstruct_private_key_der(cert)?;
+    let key_der = cert
+        .private_key_der()
+        .ok_or_else(|| CryptoError::InvalidKey("certificate has no private key".into()))?;
 
     // Convert to a rustls signing key.
     let signing_key = signing_key_from_der(&key_der).map_err(|e| {
@@ -984,32 +984,6 @@ pub fn cert_to_certified_key(cert: &Certificate) -> Result<Arc<CertifiedKey>> {
     Ok(Arc::new(certified_key))
 }
 
-/// Reconstruct a [`PrivateKeyDer`] from a [`Certificate`]'s raw key bytes
-/// and kind tag.
-fn reconstruct_private_key_der(cert: &Certificate) -> Result<PrivateKeyDer<'static>> {
-    let raw = cert
-        .private_key_der
-        .as_ref()
-        .ok_or_else(|| CryptoError::InvalidKey("certificate has no private key".into()))?;
-
-    if raw.is_empty() {
-        return Err(CryptoError::InvalidKey("private key bytes are empty".into()).into());
-    }
-
-    let key_der = match cert.private_key_kind {
-        PrivateKeyKind::Pkcs8 => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(raw.clone())),
-        PrivateKeyKind::Pkcs1 => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(raw.clone())),
-        PrivateKeyKind::Sec1 => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(raw.clone())),
-        PrivateKeyKind::None => {
-            return Err(
-                CryptoError::InvalidKey("certificate private key kind is None".into()).into(),
-            );
-        }
-    };
-
-    Ok(key_der)
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1023,21 +997,15 @@ mod tests {
     /// Helper: build a minimal test certificate (no real crypto material).
     fn make_test_cert(names: &[&str], hash: &str) -> Certificate {
         let now = Timestamp::now();
-        Certificate {
-            cert_chain: Vec::new(),
-            private_key_der: None,
-            private_key_kind: PrivateKeyKind::None,
-            names: names.iter().map(|n| n.to_string()).collect(),
-            tags: Vec::new(),
-            managed: true,
-            issuer_key: String::new(),
-            hash: hash.to_string(),
-            ocsp_response: None,
-            ocsp_status: None,
-            not_after: now + SignedDuration::from_hours(90 * 24),
-            not_before: now - SignedDuration::from_hours(24),
-            ari: None,
-        }
+        let mut cert = Certificate::without_private_key(
+            Vec::new(),
+            names.iter().map(|n| n.to_string()).collect(),
+            hash.to_string(),
+            now - SignedDuration::from_hours(24),
+            now + SignedDuration::from_hours(90 * 24),
+        );
+        cert.managed = true;
+        cert
     }
 
     #[test]
@@ -1132,55 +1100,44 @@ mod tests {
     }
 
     #[test]
-    fn test_reconstruct_private_key_no_key() {
+    fn test_cert_to_certified_key_no_key() {
         let cert = make_test_cert(&["example.com"], "h1");
-        let result = reconstruct_private_key_der(&cert);
-        assert!(result.is_err());
+        let result = cert_to_certified_key(&cert);
+        assert!(matches!(
+            result,
+            Err(crate::Error::Crypto(CryptoError::InvalidKey(ref msg)))
+                if msg.contains("has no private key")
+        ));
     }
 
     #[test]
-    fn test_reconstruct_private_key_empty_bytes() {
-        let mut cert = make_test_cert(&["example.com"], "h1");
-        cert.private_key_der = Some(Vec::new());
-        cert.private_key_kind = PrivateKeyKind::Pkcs8;
-        let result = reconstruct_private_key_der(&cert);
-        assert!(result.is_err());
-    }
+    fn test_set_private_key_rejects_empty_bytes_and_accepts_all_formats() {
+        use rustls::pki_types::{PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
 
-    #[test]
-    fn test_reconstruct_private_key_none_kind() {
-        let mut cert = make_test_cert(&["example.com"], "h1");
-        cert.private_key_der = Some(vec![1, 2, 3]);
-        cert.private_key_kind = PrivateKeyKind::None;
-        let result = reconstruct_private_key_der(&cert);
-        assert!(result.is_err());
-    }
+        use crate::certificates::PrivateKeyKind;
 
-    #[test]
-    fn test_reconstruct_private_key_pkcs8() {
         let mut cert = make_test_cert(&["example.com"], "h1");
-        cert.private_key_der = Some(vec![1, 2, 3, 4]);
-        cert.private_key_kind = PrivateKeyKind::Pkcs8;
-        let result = reconstruct_private_key_der(&cert);
-        assert!(result.is_ok());
-    }
+        assert!(
+            cert.set_private_key(Some(PrivatePkcs8KeyDer::from(&[][..]).into()))
+                .is_err()
+        );
+        assert!(!cert.has_private_key());
+        assert_eq!(cert.private_key_kind(), None);
 
-    #[test]
-    fn test_reconstruct_private_key_pkcs1() {
-        let mut cert = make_test_cert(&["example.com"], "h1");
-        cert.private_key_der = Some(vec![1, 2, 3, 4]);
-        cert.private_key_kind = PrivateKeyKind::Pkcs1;
-        let result = reconstruct_private_key_der(&cert);
-        assert!(result.is_ok());
-    }
+        cert.set_private_key(Some(PrivatePkcs8KeyDer::from(&[1u8, 2, 3, 4][..]).into()))
+            .unwrap();
+        assert_eq!(cert.private_key_kind(), Some(PrivateKeyKind::Pkcs8));
+        assert_eq!(cert.private_key_der().unwrap().secret_der(), &[1, 2, 3, 4]);
 
-    #[test]
-    fn test_reconstruct_private_key_sec1() {
-        let mut cert = make_test_cert(&["example.com"], "h1");
-        cert.private_key_der = Some(vec![1, 2, 3, 4]);
-        cert.private_key_kind = PrivateKeyKind::Sec1;
-        let result = reconstruct_private_key_der(&cert);
-        assert!(result.is_ok());
+        cert.set_private_key(Some(PrivatePkcs1KeyDer::from(&[5u8, 6, 7][..]).into()))
+            .unwrap();
+        assert_eq!(cert.private_key_kind(), Some(PrivateKeyKind::Pkcs1));
+        assert_eq!(cert.private_key_der().unwrap().secret_der(), &[5, 6, 7]);
+
+        cert.set_private_key(Some(PrivateSec1KeyDer::from(&[8u8, 9][..]).into()))
+            .unwrap();
+        assert_eq!(cert.private_key_kind(), Some(PrivateKeyKind::Sec1));
+        assert_eq!(cert.private_key_der().unwrap().secret_der(), &[8, 9]);
     }
 
     #[test]

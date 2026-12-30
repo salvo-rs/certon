@@ -1,5 +1,28 @@
 # Upgrading certon
 
+## Private key encapsulation and `Error::NoRetry` source chain
+
+- `Certificate::private_key_der` and `Certificate::private_key_kind` are no longer
+  public mutable fields, and `PrivateKeyKind::None` was removed. Private key
+  material is now stored inside an opaque, format-validated, reference-counted,
+  zeroize-on-drop `CertificatePrivateKey` handle:
+  - Borrow key DER bytes without copying via `cert.private_key_der()` (returns
+    `Option<PrivateKeyDer<'_>>`) and inspect the format via
+    `cert.private_key_kind()` (returns `Option<PrivateKeyKind>`) or
+    `cert.has_private_key()`.
+  - Use `cert.clone_private_key_der_owned()` only when an API requires an owned
+    `PrivateKeyDer<'static>`.
+  - Update, move, or clear keys with `cert.set_private_key(...)`,
+    `cert.replace_private_key(...)`, `cert.take_private_key()`, or
+    `cert.clear_private_key()`.
+  - Construct metadata-only certificates without private key material via
+    `Certificate::without_private_key(...)`.
+- `Error::NoRetry` now wraps `Box<Error>` (`Error::NoRetry(#[source] Box<Error>)`)
+  instead of flattening the inner error to a `String`, and `Error`'s category
+  variants expose their inner error via `std::error::Error::source()`, allowing
+  callers to traverse `err.source()` to inspect underlying errors (such as
+  `StorageError::Io` and `std::io::Error`).
+
 ## Issuer and storage changes
 
 - Include a wildcard arm when matching `KeyType`. Its RSA variants depend on
