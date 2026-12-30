@@ -1254,12 +1254,11 @@ impl CertManager {
     /// checked already and its cached ARI state attached. Compares `candidate`
     /// against `current` using the same validity and `(not_before, not_after)`
     /// ordering as [`Self::load_cert_resource_for_operation`]:
-    /// - A still-valid, unrevoked serving certificate is only replaced by a
-    ///   strictly newer candidate (`(not_before, not_after)`), preventing
-    ///   rollbacks to older fallback issuers or stale storage reads.
-    /// - An expired, not-yet-valid, or revoked serving certificate can still
-    ///   recover to any valid, unrevoked candidate that covers its SANs and is
-    ///   not due for renewal.
+    /// - A still-valid, unrevoked serving certificate is only replaced by a strictly newer
+    ///   candidate (`(not_before, not_after)`), preventing rollbacks to older fallback issuers or
+    ///   stale storage reads.
+    /// - An expired, not-yet-valid, or revoked serving certificate can still recover to any valid,
+    ///   unrevoked candidate that covers its SANs and is not due for renewal.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn evaluate_hot_reload_candidate(
         cache: &CertCache,
