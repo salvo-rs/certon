@@ -747,7 +747,7 @@ impl CertResolver {
     /// Execute the on-demand obtain (rate limit already checked synchronously).
     async fn do_on_demand_obtain(on_demand: &OnDemandConfig, name: &str) {
         if let Some(ref obtain) = on_demand.obtain_func
-            && let Err(e) = obtain(name.to_owned()).await
+            && let Err(e) = crate::cache::with_on_demand_admission(obtain(name.to_owned())).await
         {
             warn!(
                 sni = %name,

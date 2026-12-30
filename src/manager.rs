@@ -43,6 +43,7 @@ use crate::error::{CertError, Error, Result, StorageError};
 use crate::handshake::{CertResolver, OnDemandConfig};
 use crate::ocsp::{OcspConfig, OcspStatus, staple_ocsp};
 use crate::policy::{CertificateSelector, IssuerPolicy, Policy};
+use crate::rate_limiter::RateLimiter;
 use crate::storage::{CertificateResource, Storage, acquire};
 
 mod issuer_retries;
@@ -193,6 +194,8 @@ pub struct CertManager {
 
     key_source: Option<Arc<dyn crate::CertificateKeySource>>,
     certificate_managers: Vec<Arc<dyn crate::Manager>>,
+    obtain_rate_limiter: Option<Arc<RateLimiter>>,
+    renew_rate_limiter: Option<Arc<RateLimiter>>,
 
     /// Background job queue for async certificate operations.
     job_queue: Arc<JobQueue>,
@@ -234,6 +237,9 @@ pub struct CertManagerBuilder {
     storage: Option<Arc<dyn Storage>>,
     certificates: Option<Arc<dyn CertStore>>,
     cache: Option<Arc<CertCache>>,
+    cache_capacity: Option<usize>,
+    obtain_rate_limiter: Option<Arc<RateLimiter>>,
+    renew_rate_limiter: Option<Arc<RateLimiter>>,
     on_event: Option<EventCallback>,
     subject_transformer: Option<SubjectTransformer>,
     cert_selection: Option<Arc<dyn CertificateSelector>>,
@@ -329,6 +335,37 @@ impl CertManagerBuilder {
     /// Set the shared certificate cache.
     pub fn cache(mut self, cache: Arc<CertCache>) -> Self {
         self.cache = Some(cache);
+        self
+    }
+
+    /// Set the maximum certificate capacity of the in-memory [`CertCache`].
+    ///
+    /// When no custom cache is supplied via [`Self::cache`], the default cache
+    /// is created with this capacity. If a custom cache is also supplied, its
+    /// capacity is updated to match while preserving its other
+    /// [`CacheOptions`](crate::CacheOptions). A value of `0` means unlimited capacity.
+    pub fn cache_capacity(mut self, capacity: usize) -> Self {
+        self.cache_capacity = Some(capacity);
+        self
+    }
+
+    /// Set an optional rate limiter for certificate obtain operations.
+    ///
+    /// Checked only after acquiring the domain lifecycle lock and confirming
+    /// that no valid certificate already exists in shared storage, so cache or
+    /// storage hits consume zero tokens.
+    pub fn obtain_rate_limiter(mut self, limiter: Arc<RateLimiter>) -> Self {
+        self.obtain_rate_limiter = Some(limiter);
+        self
+    }
+
+    /// Set an optional rate limiter for certificate renewal operations.
+    ///
+    /// Checked only after acquiring the domain and leaf lifecycle locks and
+    /// confirming that the stored certificate still requires CA renewal, so
+    /// cross-node reloads consume zero tokens.
+    pub fn renew_rate_limiter(mut self, limiter: Arc<RateLimiter>) -> Self {
+        self.renew_rate_limiter = Some(limiter);
         self
     }
 
@@ -437,9 +474,18 @@ impl CertManagerBuilder {
             )
         })?;
 
-        let cache = self
-            .cache
-            .unwrap_or_else(|| CertCache::new(CacheOptions::default()));
+        let cache = match self.cache {
+            Some(cache) => {
+                if let Some(capacity) = self.cache_capacity {
+                    cache.set_capacity(capacity);
+                }
+                cache
+            }
+            None => CertCache::new(CacheOptions {
+                capacity: self.cache_capacity.unwrap_or(0),
+                ..CacheOptions::default()
+            }),
+        };
 
         let issuers = self.issuers.unwrap_or_default();
 
@@ -460,6 +506,8 @@ impl CertManagerBuilder {
             cert_selection: self.cert_selection,
             key_source: self.key_source,
             certificate_managers: self.certificate_managers,
+            obtain_rate_limiter: self.obtain_rate_limiter,
+            renew_rate_limiter: self.renew_rate_limiter,
             job_queue: Arc::new(JobQueue::certificate_jobs("cert_management")),
             background_retry: self.background_retry,
             issuer_retries: Arc::default(),
@@ -487,6 +535,16 @@ impl CertManager {
         &self.certificates
     }
 
+    /// Optional rate limiter configured for certificate obtain operations.
+    pub fn obtain_rate_limiter(&self) -> Option<&Arc<RateLimiter>> {
+        self.obtain_rate_limiter.as_ref()
+    }
+
+    /// Optional rate limiter configured for certificate renewal operations.
+    pub fn renew_rate_limiter(&self) -> Option<&Arc<RateLimiter>> {
+        self.renew_rate_limiter.as_ref()
+    }
+
     /// Background jobs share the queue and storage but never prompt the user.
     pub(crate) fn detached(&self) -> Self {
         let mut manager = self.clone();
@@ -509,6 +567,9 @@ impl CertManager {
             storage: None,
             certificates: None,
             cache: None,
+            cache_capacity: None,
+            obtain_rate_limiter: None,
+            renew_rate_limiter: None,
             on_event: None,
             subject_transformer: None,
             cert_selection: None,
@@ -772,6 +833,7 @@ impl CertManager {
         self.background_retry.validate()?;
         for domain in domains {
             let domain = self.canonical_subject(&domain.to_lowercase())?;
+            self.cache.promote_managed_to_static(&domain);
 
             // A rejected retry may have left the old leaf managed in cache.
             // Explicit resubmission must still be able to renew that due leaf.
@@ -849,6 +911,7 @@ impl CertManager {
 
     /// Manage a single domain name.
     async fn manage_one(&self, domain: &str, r#async: bool) -> Result<()> {
+        self.cache.promote_managed_to_static(domain);
         if self.managed_and_current(domain) {
             return Ok(());
         }
@@ -1398,6 +1461,17 @@ impl CertManager {
             &serde_json::json!({"identifier": domain, "renewal": false}),
         )?;
 
+        if let Some(ref limiter) = self.obtain_rate_limiter {
+            let waited = limiter.wait().await;
+            if !waited.is_zero() {
+                debug!(
+                    domain = %domain,
+                    waited_ms = waited.as_millis(),
+                    "waited for obtain rate limiter"
+                );
+            }
+        }
+
         let domains = vec![domain.to_string()];
         let (private_key, private_key_pem) = if self.policy.reuse_private_keys {
             self.load_or_generate_private_key(domain).await?
@@ -1914,6 +1988,17 @@ impl CertManager {
                 "forced": force,
             }),
         )?;
+
+        if let Some(ref limiter) = self.renew_rate_limiter {
+            let waited = limiter.wait().await;
+            if !waited.is_zero() {
+                debug!(
+                    domain = %domain,
+                    waited_ms = waited.as_millis(),
+                    "waited for renew rate limiter"
+                );
+            }
+        }
 
         // Reuse the resource selected for this renewal, rather than searching
         // issuer order again and reviving an older issuer's private key.
