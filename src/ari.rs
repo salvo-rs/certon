@@ -428,7 +428,8 @@ async fn current_leaf(
     };
     let stored_leaf = resource_leaf_hash(&resource)?;
     if stored_leaf != leaf {
-        try_hot_reload_rotated_resource(manager, cert, name, &stored_leaf, &mut resource).await;
+        try_hot_reload_rotated_resource(manager, cert, name, leaf, &stored_leaf, &mut resource)
+            .await;
         return Ok(false);
     }
     Ok(!cert.expired()
@@ -442,6 +443,7 @@ async fn try_hot_reload_rotated_resource(
     manager: &CertManager,
     cert: &Certificate,
     name: &str,
+    current_leaf: &str,
     stored_leaf: &str,
     resource: &mut crate::CertificateResource,
 ) {
@@ -487,13 +489,22 @@ async fn try_hot_reload_rotated_resource(
         manager.policy.disable_ari,
     )
     .await;
-    if needs_renewal(
+    let crate::manager::HotReloadFreshness::Accept {
+        current_has_revocation_intent,
+    } = CertManager::evaluate_hot_reload_candidate(
+        &manager.cache,
+        Some(manager.storage.as_ref()),
         &stored_cert,
+        cert,
+        name,
         manager.policy.renewal_window_ratio,
         manager.policy.disable_ari,
-    ) {
+        manager.policy.ocsp.replace_revoked,
+    )
+    .await
+    else {
         return;
-    }
+    };
     if !manager.policy.ocsp.disable_stapling {
         if let Err(error) = crate::ocsp::staple_ocsp(
             manager.storage.as_ref(),
@@ -507,6 +518,9 @@ async fn try_hot_reload_rotated_resource(
         if manager.policy.ocsp.replace_revoked
             && stored_cert.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked)
         {
+            if current_has_revocation_intent {
+                manager.cache.deny_revoked_certificate(current_leaf).await;
+            }
             return;
         }
     }
@@ -520,6 +534,9 @@ async fn try_hot_reload_rotated_resource(
             old_hash = %cert.hash,
             "ARI: certificate already rotated in shared storage; hot-reloaded into cache",
         );
+    }
+    if current_has_revocation_intent {
+        manager.cache.deny_revoked_certificate(current_leaf).await;
     }
 }
 

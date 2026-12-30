@@ -1714,12 +1714,20 @@ async fn load_reload_candidate(
         ctx.disable_ari,
     )
     .await;
-    if stored_cert.hash != cached_cert.hash
-        && stored_cert.not_before <= jiff::Timestamp::now()
-        && !stored_cert.expired()
-        && !crate::ari::needs_renewal(&stored_cert, ctx.renewal_ratio, ctx.disable_ari)
-        && crate::manager::CertManager::covers_certificate(&stored_cert, cached_cert)
-    {
+    if matches!(
+        crate::manager::CertManager::evaluate_hot_reload_candidate(
+            ctx.cache,
+            None,
+            &stored_cert,
+            cached_cert,
+            domain,
+            ctx.renewal_ratio,
+            ctx.disable_ari,
+            ctx.ocsp_config.replace_revoked,
+        )
+        .await,
+        crate::manager::HotReloadFreshness::Accept { .. }
+    ) {
         Ok(Some(stored_cert))
     } else {
         Ok(None)
@@ -1767,45 +1775,42 @@ async fn publish_reload_candidate(
 }
 
 /// Check storage for a certificate that may have been renewed by another
-/// instance. Only reload a currently valid certificate that does not need
-/// renewal, returning `true` to skip local issuance.
+/// instance. Only reload a currently valid certificate that outranks
+/// `cached_cert` and does not need renewal, returning `true` to skip local
+/// issuance.
 async fn try_reload_from_storage(
     ctx: ReloadContext<'_>,
     cached_cert: &Certificate,
     domain: &str,
 ) -> bool {
+    let mut candidates = Vec::new();
     match load_reload_candidate(ctx, &cached_cert.issuer_key, cached_cert, domain).await {
-        Ok(Some(stored_cert)) => {
-            if publish_reload_candidate(ctx, cached_cert, stored_cert, domain).await {
-                return true;
-            }
-        }
+        Ok(Some(stored_cert)) => candidates.push(stored_cert),
         Ok(None) => {}
         Err(()) => return false,
     }
 
-    let Some(manager) = ctx.ari_manager else {
-        return false;
-    };
-    let mut seen = HashSet::from([cached_cert.issuer_key.clone()]);
-    let mut fallbacks = Vec::new();
-    for issuer in &manager.issuers {
-        let issuer_key = issuer.issuer_key();
-        if !seen.insert(issuer_key.clone()) {
-            continue;
-        }
-        match load_reload_candidate(ctx, &issuer_key, cached_cert, domain).await {
-            Ok(Some(stored_cert)) => fallbacks.push(stored_cert),
-            Ok(None) => {}
-            Err(()) => return false,
+    if let Some(manager) = ctx.ari_manager {
+        let mut seen = HashSet::from([cached_cert.issuer_key.clone()]);
+        for issuer in &manager.issuers {
+            let issuer_key = issuer.issuer_key();
+            if !seen.insert(issuer_key.clone()) {
+                continue;
+            }
+            match load_reload_candidate(ctx, &issuer_key, cached_cert, domain).await {
+                Ok(Some(stored_cert)) => candidates.push(stored_cert),
+                Ok(None) => {}
+                Err(()) => return false,
+            }
         }
     }
-    fallbacks.sort_by(|a, b| {
+
+    candidates.sort_by(|a, b| {
         b.not_before
             .cmp(&a.not_before)
             .then_with(|| b.not_after.cmp(&a.not_after))
     });
-    for stored_cert in fallbacks {
+    for stored_cert in candidates {
         if publish_reload_candidate(ctx, cached_cert, stored_cert, domain).await {
             return true;
         }

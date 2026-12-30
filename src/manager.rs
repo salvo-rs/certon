@@ -1247,6 +1247,99 @@ impl CertManager {
                 .all(|name| Self::validate_certificate_name(replacement, name).is_ok())
     }
 
+    /// Shared hot-reload freshness check for maintenance preflight, ARI
+    /// rotation detection, and post-lock renewal shortcuts.
+    ///
+    /// Expects `candidate`'s own persisted revocation marker to have been
+    /// checked already and its cached ARI state attached. Compares `candidate`
+    /// against `current` using the same validity and `(not_before, not_after)`
+    /// ordering as [`Self::load_cert_resource_for_operation`]:
+    /// - A still-valid, unrevoked serving certificate is only replaced by a
+    ///   strictly newer candidate (`(not_before, not_after)`), preventing
+    ///   rollbacks to older fallback issuers or stale storage reads.
+    /// - An expired, not-yet-valid, or revoked serving certificate can still
+    ///   recover to any valid, unrevoked candidate that covers its SANs and is
+    ///   not due for renewal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn evaluate_hot_reload_candidate(
+        cache: &CertCache,
+        current_revocation_storage: Option<&dyn Storage>,
+        candidate: &Certificate,
+        current: &Certificate,
+        domain: &str,
+        renewal_ratio: f64,
+        disable_ari: bool,
+        replace_revoked: bool,
+    ) -> HotReloadFreshness {
+        let now = jiff::Timestamp::now();
+        if candidate.hash == current.hash
+            || candidate.not_before > now
+            || now >= candidate.not_after
+            || candidate.expired()
+            || (replace_revoked && candidate.ocsp_status == Some(OcspStatus::Revoked))
+            || crate::storage::certificate_leaf_hash(candidate)
+                .as_deref()
+                .is_some_and(|leaf| cache.client_leaf_is_revoked(domain, leaf))
+            || crate::ari::needs_renewal(candidate, renewal_ratio, disable_ari)
+            || !Self::covers_certificate(candidate, current)
+        {
+            return HotReloadFreshness::Reject;
+        }
+
+        // Fast path: an updated chain for the exact same leaf, or a replacement
+        // leaf with strictly newer validity timestamps, outranks `current`
+        // without needing any additional storage lookup.
+        let same_leaf_different_chain = candidate
+            .cert_chain
+            .first()
+            .is_some_and(|leaf| current.cert_chain.first() == Some(leaf));
+        if same_leaf_different_chain
+            || (candidate.not_before, candidate.not_after) > (current.not_before, current.not_after)
+        {
+            return HotReloadFreshness::Accept {
+                current_has_revocation_intent: false,
+            };
+        }
+
+        // Candidate is not newer than `current`; only allow replacement when
+        // `current` is no longer a valid, unrevoked serving certificate.
+        let current_time_valid =
+            current.not_before <= now && now < current.not_after && !current.expired();
+        if !current_time_valid || current.ocsp_status == Some(OcspStatus::Revoked) {
+            return HotReloadFreshness::Accept {
+                current_has_revocation_intent: false,
+            };
+        }
+        let current_leaf = crate::storage::certificate_leaf_hash(current);
+        if current_leaf
+            .as_deref()
+            .is_some_and(|leaf| cache.client_leaf_is_revoked(domain, leaf))
+        {
+            return HotReloadFreshness::Accept {
+                current_has_revocation_intent: false,
+            };
+        }
+        if let (Some(storage), Some(leaf)) = (current_revocation_storage, current_leaf.as_deref()) {
+            match crate::storage::load_revocation(storage, leaf).await {
+                Ok(Some(_)) => {
+                    return HotReloadFreshness::Accept {
+                        current_has_revocation_intent: true,
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        %domain,
+                        %error,
+                        "cannot verify current certificate revocation status for hot-reload"
+                    );
+                }
+            }
+        }
+
+        HotReloadFreshness::Reject
+    }
+
     async fn publish_certificate(&self, cert: Certificate, domain: &str) -> Result<()> {
         let incoming_hash = cert.hash.clone();
         let previous = self.cache.all_matching_certificates(domain).await;
@@ -1284,6 +1377,12 @@ impl CertManager {
 // ---------------------------------------------------------------------------
 // CertManager — obtain
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HotReloadFreshness {
+    Reject,
+    Accept { current_has_revocation_intent: bool },
+}
 
 impl CertManager {
     /// Obtain a new certificate synchronously (foreground, no retries).

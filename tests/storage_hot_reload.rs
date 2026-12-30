@@ -135,6 +135,14 @@ impl CaWithOcsp {
     }
 
     fn sign_good_ocsp(&self, leaf_der: &[u8]) -> Vec<u8> {
+        self.sign_ocsp_with_status(leaf_der, false)
+    }
+
+    fn sign_revoked_ocsp(&self, leaf_der: &[u8]) -> Vec<u8> {
+        self.sign_ocsp_with_status(leaf_der, true)
+    }
+
+    fn sign_ocsp_with_status(&self, leaf_der: &[u8], revoked: bool) -> Vec<u8> {
         let now = Timestamp::now();
         let this_update = now - SignedDuration::from_mins(2);
         let next_update = now + SignedDuration::from_hours(4);
@@ -153,11 +161,16 @@ impl CaWithOcsp {
             ]
             .concat(),
         );
+        let cert_status = if revoked {
+            der(0xa1, &generalized_time(this_update)) // revoked [1] IMPLICIT RevokedInfo
+        } else {
+            der(0x80, &[]) // good [0] IMPLICIT NULL
+        };
         let single = der(
             0x30,
             &[
                 cert_id,
-                der(0x80, &[]), // good [0] IMPLICIT NULL
+                cert_status,
                 generalized_time(this_update),
                 der(0xa0, &generalized_time(next_update)),
             ]
@@ -756,4 +769,673 @@ async fn ari_refresh_hot_reloads_early_rotated_storage_certificate_with_zero_ext
         Some(rotated_ocsp.as_slice()),
         "ARI hot-reloaded certificate must also have its OCSP staple attached immediately"
     );
+}
+
+struct CsrPublicKey(Vec<u8>);
+
+impl rcgen::PublicKeyData for CsrPublicKey {
+    fn der_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    }
+}
+
+struct IssuingCaIssuer {
+    key: String,
+    ca: Arc<CaWithOcsp>,
+    fail: std::sync::atomic::AtomicBool,
+    issue_calls: AtomicUsize,
+    next_serial: std::sync::atomic::AtomicU64,
+    issued_leaves: Mutex<Vec<Vec<u8>>>,
+}
+
+impl IssuingCaIssuer {
+    fn new(key: &str, ca: Arc<CaWithOcsp>, fail: bool, start_serial: u64) -> Self {
+        Self {
+            key: key.to_owned(),
+            ca,
+            fail: std::sync::atomic::AtomicBool::new(fail),
+            issue_calls: AtomicUsize::new(0),
+            next_serial: std::sync::atomic::AtomicU64::new(start_serial),
+            issued_leaves: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CertIssuer for IssuingCaIssuer {
+    async fn issue(&self, csr_der: &[u8], domains: &[String]) -> Result<IssuedCertificate> {
+        self.issue_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(certon::Error::Other(format!(
+                "issuer {} simulated transient failure",
+                self.key
+            )));
+        }
+        let (_, csr) =
+            x509_parser::certification_request::X509CertificationRequest::from_der(csr_der)
+                .unwrap();
+        let public = CsrPublicKey(
+            csr.certification_request_info
+                .subject_pki
+                .subject_public_key
+                .data
+                .to_vec(),
+        );
+        let issuer = rcgen::Issuer::new(self.ca.ca_params.clone(), &self.ca.key);
+        let mut leaf_params = CertificateParams::new(domains.to_vec()).unwrap();
+        if let Some(first) = domains.first() {
+            leaf_params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, first);
+        }
+        leaf_params.serial_number = Some(self.next_serial.fetch_add(1, Ordering::SeqCst).into());
+        leaf_params.use_authority_key_identifier_extension = true;
+        let epoch = rcgen::date_time_ymd(1970, 1, 1);
+        let now = Timestamp::now().as_second();
+        leaf_params.not_before = epoch + Duration::from_secs((now - 60) as u64);
+        leaf_params.not_after = epoch + Duration::from_secs((now + 90 * 86400) as u64);
+        let leaf = leaf_params.signed_by(&public, &issuer).unwrap();
+        self.issued_leaves.lock().unwrap().push(leaf.der().to_vec());
+        let chain_pem = format!("{}{}", leaf.pem(), self.ca.root_pem).into_bytes();
+        Ok(IssuedCertificate {
+            certificate_pem: chain_pem,
+            private_key_pem: Vec::new(),
+            metadata: serde_json::Value::Null,
+        })
+    }
+
+    fn issuer_key(&self) -> String {
+        self.key.clone()
+    }
+}
+
+struct RevocationCountingStorage {
+    inner: FileStorage,
+    revocation_loads: AtomicUsize,
+}
+
+impl RevocationCountingStorage {
+    fn new(path: &std::path::Path) -> Self {
+        Self {
+            inner: FileStorage::new(path),
+            revocation_loads: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Storage for RevocationCountingStorage {
+    async fn store(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.inner.store(key, value).await
+    }
+
+    async fn load(&self, key: &str) -> Result<Vec<u8>> {
+        if key.starts_with("revocations/") {
+            self.revocation_loads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.load(key).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key).await
+    }
+
+    async fn exists(&self, key: &str) -> Result<bool> {
+        self.inner.exists(key).await
+    }
+
+    async fn list(&self, path: &str, recursive: bool) -> Result<Vec<String>> {
+        self.inner.list(path, recursive).await
+    }
+
+    async fn stat(&self, key: &str) -> Result<certon::KeyInfo> {
+        self.inner.stat(key).await
+    }
+
+    async fn lock(&self, name: &str) -> Result<certon::LockToken> {
+        self.inner.lock(name).await
+    }
+
+    async fn unlock(&self, name: &str, token: &certon::LockToken) -> Result<()> {
+        self.inner.unlock(name, token).await
+    }
+}
+
+#[tokio::test]
+async fn maintenance_does_not_rollback_due_primary_to_older_fallback_and_proceeds_to_renewal() {
+    certon::install_default_crypto_provider();
+    let primary_ca = Arc::new(CaWithOcsp::new("Primary Short-Lived CA"));
+    let fallback_ca = Arc::new(CaWithOcsp::new("Fallback Older CA"));
+    let domain = "no-rollback-fallback.example";
+
+    // Case 1: Primary CA succeeds on renewal — maintenance must reject the older
+    // fallback in storage and call primary-ca to renew rather than rolling back.
+    {
+        let (due_primary_res, due_primary_leaf) =
+            primary_ca.issue_resource(domain, "primary-ca", 4001, None, false, (5, 1));
+        let (older_fallback_res, older_fallback_leaf) =
+            fallback_ca.issue_resource(domain, "fallback-ca", 4002, None, false, (10, 80));
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(dir.path()));
+        let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
+        store.save("primary-ca", &due_primary_res).await.unwrap();
+        store
+            .save("fallback-ca", &older_fallback_res)
+            .await
+            .unwrap();
+
+        let cache = CertCache::new(CacheOptions {
+            renew_check_interval: Duration::from_millis(20),
+            ocsp_check_interval: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        let primary_issuer = Arc::new(IssuingCaIssuer::new(
+            "primary-ca",
+            primary_ca.clone(),
+            false,
+            4100,
+        ));
+        let fallback_issuer = Arc::new(RejectingIssuer::new("fallback-ca", None));
+        let manager = CertManager::builder()
+            .storage(storage)
+            .certificates(store)
+            .issuers(vec![primary_issuer.clone(), fallback_issuer.clone()])
+            .cache(cache)
+            .disable_ari(true)
+            .ocsp(OcspConfig {
+                disable_stapling: true,
+                ..Default::default()
+            })
+            .build();
+
+        let initial = manager.cache_certificate(domain).await.unwrap();
+        assert_eq!(initial.issuer_key, "primary-ca");
+        assert!(initial.needs_renewal(1.0 / 3.0));
+        let (initial_served, _) = handshake_leaf_and_ocsp(
+            &manager,
+            &[primary_ca.root_der.clone(), fallback_ca.root_der.clone()],
+            domain,
+        )
+        .await;
+        assert_eq!(initial_served, due_primary_leaf);
+
+        let handle = start_maintenance_managed(&manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if primary_issuer.issue_calls.load(Ordering::SeqCst) >= 1
+                    && let Some(current) = manager.cache.get_by_name(domain).await
+                    && current.hash != initial.hash
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("maintenance must ignore older fallback and renew due primary via primary-ca");
+        handle.shutdown().await;
+
+        assert_eq!(primary_issuer.issue_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_issuer.issue_calls.load(Ordering::SeqCst), 0);
+
+        let issued_leaf = primary_issuer.issued_leaves.lock().unwrap()[0].clone();
+        let (served_leaf, _) = handshake_leaf_and_ocsp(
+            &manager,
+            &[primary_ca.root_der.clone(), fallback_ca.root_der.clone()],
+            domain,
+        )
+        .await;
+        assert_ne!(
+            served_leaf, older_fallback_leaf,
+            "TLS must never roll back to the older fallback leaf"
+        );
+        assert_eq!(served_leaf, issued_leaf);
+    }
+
+    // Case 2: Both issuers fail renewal transiently — maintenance must still have
+    // attempted renewal across both configured issuers and kept serving the newer
+    // (5, 1) primary leaf rather than rolling back to the (10, 80) fallback.
+    {
+        let (due_primary_res, due_primary_leaf) =
+            primary_ca.issue_resource(domain, "primary-ca", 4003, None, false, (5, 1));
+        let (older_fallback_res, older_fallback_leaf) =
+            fallback_ca.issue_resource(domain, "fallback-ca", 4004, None, false, (10, 80));
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(dir.path()));
+        let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
+        store.save("primary-ca", &due_primary_res).await.unwrap();
+        store
+            .save("fallback-ca", &older_fallback_res)
+            .await
+            .unwrap();
+
+        let cache = CertCache::new(CacheOptions {
+            renew_check_interval: Duration::from_millis(20),
+            ocsp_check_interval: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        let primary_issuer = Arc::new(IssuingCaIssuer::new(
+            "primary-ca",
+            primary_ca.clone(),
+            true,
+            4200,
+        ));
+        let fallback_issuer = Arc::new(RejectingIssuer::new("fallback-ca", None));
+        let failed_events = Arc::new(AtomicUsize::new(0));
+        let failed_events_cb = failed_events.clone();
+        let manager = CertManager::builder()
+            .storage(storage)
+            .certificates(store)
+            .issuers(vec![primary_issuer.clone(), fallback_issuer.clone()])
+            .cache(cache)
+            .disable_ari(true)
+            .on_event(Arc::new(move |event, _| {
+                if event == certon::manager::EVENT_CERT_FAILED {
+                    failed_events_cb.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }))
+            .ocsp(OcspConfig {
+                disable_stapling: true,
+                ..Default::default()
+            })
+            .build();
+
+        let initial = manager.cache_certificate(domain).await.unwrap();
+        assert_eq!(initial.issuer_key, "primary-ca");
+
+        let handle = start_maintenance_managed(&manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while failed_events.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("maintenance must proceed to renewal when stored fallback is older than primary");
+        handle.shutdown().await;
+
+        assert_eq!(primary_issuer.issue_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_issuer.issue_calls.load(Ordering::SeqCst), 1);
+
+        let (served_leaf, _) = handshake_leaf_and_ocsp(
+            &manager,
+            &[primary_ca.root_der.clone(), fallback_ca.root_der.clone()],
+            domain,
+        )
+        .await;
+        assert_ne!(served_leaf, older_fallback_leaf);
+        assert_eq!(
+            served_leaf, due_primary_leaf,
+            "failed renewal must retain the newer due primary leaf rather than rolling back to older fallback"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ari_refresh_ignores_stale_storage_read_and_keeps_healthy_serving_leaf() {
+    certon::install_default_crypto_provider();
+    let ca = CaWithOcsp::new("ARI Stale Read CA");
+    let ocsp_server = OcspHttpServer::start(Vec::new()).await;
+    let domain = "ari-stale-read.example";
+
+    let (fresh_res, fresh_leaf) = ca.issue_resource(
+        domain,
+        "ari-ca",
+        5002,
+        Some(&ocsp_server.url),
+        false,
+        (1, 89),
+    );
+    let fresh_ocsp = ca.sign_good_ocsp(&fresh_leaf);
+    *ocsp_server.active_response.lock().unwrap() = fresh_ocsp.clone();
+
+    let (preceding_res, preceding_leaf) = ca.issue_resource(
+        domain,
+        "ari-ca",
+        5001,
+        Some(&ocsp_server.url),
+        false,
+        (20, 70),
+    );
+    let preceding_cert = certon::Certificate::from_pem(
+        &preceding_res.certificate_pem,
+        &preceding_res.private_key_pem,
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let tracking_storage = Arc::new(RevocationCountingStorage::new(dir.path()));
+    let storage: Arc<dyn Storage> = tracking_storage.clone();
+    let store = Arc::new(CountingCertStore::new(storage.clone()));
+    store.save("ari-ca", &fresh_res).await.unwrap();
+
+    let future_window = RenewalInfo {
+        suggested_window: Some(RenewalWindow {
+            start: (Timestamp::now() + SignedDuration::from_hours(48)).to_string(),
+            end: (Timestamp::now() + SignedDuration::from_hours(72)).to_string(),
+        }),
+        retry_after: Some(3600),
+        ..Default::default()
+    };
+    let issuer = Arc::new(RejectingIssuer::new("ari-ca", Some(future_window)));
+    let cache = CertCache::new(CacheOptions {
+        renew_check_interval: Duration::from_secs(3600),
+        ocsp_check_interval: Duration::from_secs(3600),
+        ..Default::default()
+    });
+    let manager = CertManager::builder()
+        .storage(storage)
+        .certificates(store.clone())
+        .issuers(vec![issuer.clone()])
+        .cache(cache)
+        .ocsp(OcspConfig::default())
+        .build();
+
+    let cached_fresh = manager.cache_certificate(domain).await.unwrap();
+    assert!(!cached_fresh.needs_renewal(1.0 / 3.0));
+    let (initial_served, initial_ocsp) =
+        handshake_leaf_and_ocsp(&manager, std::slice::from_ref(&ca.root_der), domain).await;
+    assert_eq!(initial_served, fresh_leaf);
+    assert_eq!(initial_ocsp.as_deref(), Some(fresh_ocsp.as_slice()));
+
+    // Simulate an eventually-consistent / stale CertStore replica returning the
+    // preceding (20, 70) certificate when ARI checks `current_leaf`.
+    *ocsp_server.active_response.lock().unwrap() = ca.sign_good_ocsp(&preceding_leaf);
+    store.save("ari-ca", &preceding_res).await.unwrap();
+    store.loads.store(0, Ordering::SeqCst);
+    tracking_storage.revocation_loads.store(0, Ordering::SeqCst);
+
+    let handle = start_maintenance_managed(&manager);
+    // Wait until ARI's `current_leaf` loads the stale resource AND completes both
+    // revocation marker checks (stored_leaf + current_leaf) inside the shared
+    // freshness evaluator.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.loads.load(Ordering::SeqCst) < 1
+            || tracking_storage.revocation_loads.load(Ordering::SeqCst) < 2
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ARI refresh must inspect the stale stored resource and evaluate freshness");
+    // Give `try_hot_reload_rotated_resource` one scheduling turn to finish after
+    // the second marker load before shutting down maintenance.
+    tokio::task::yield_now().await;
+    handle.shutdown().await;
+
+    assert_eq!(issuer.issue_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        manager
+            .cache
+            .get_by_hash(&preceding_cert.hash)
+            .await
+            .is_none(),
+        "stale preceding leaf must not be hot-reloaded into cache"
+    );
+    let current = manager.cache.get_by_name(domain).await.unwrap();
+    assert_eq!(current.hash, cached_fresh.hash);
+
+    let (served_leaf, served_ocsp) =
+        handshake_leaf_and_ocsp(&manager, std::slice::from_ref(&ca.root_der), domain).await;
+    assert_ne!(served_leaf, preceding_leaf);
+    assert_eq!(
+        served_leaf, fresh_leaf,
+        "TLS must keep serving the healthy 1-day-old leaf after a stale ARI storage read"
+    );
+    assert_eq!(served_ocsp.as_deref(), Some(fresh_ocsp.as_slice()));
+}
+
+#[tokio::test]
+async fn hot_reload_preserves_recovery_for_expired_and_revoked_serving_leaves() {
+    certon::install_default_crypto_provider();
+    let primary_ca = CaWithOcsp::new("Recovery Primary CA");
+    let fallback_ca = CaWithOcsp::new("Recovery Fallback CA");
+
+    // 1. Expired serving leaf recovers to an older valid fallback without CA issuance.
+    {
+        let domain = "expired-recovery.example";
+        let (expired_primary_res, _) =
+            primary_ca.issue_resource(domain, "primary-ca", 6001, None, false, (5, -1));
+        let (valid_fallback_res, valid_fallback_leaf) =
+            fallback_ca.issue_resource(domain, "fallback-ca", 6002, None, false, (10, 80));
+        let fallback_cert = certon::Certificate::from_pem(
+            &valid_fallback_res.certificate_pem,
+            &valid_fallback_res.private_key_pem,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(dir.path()));
+        let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
+        store
+            .save("primary-ca", &expired_primary_res)
+            .await
+            .unwrap();
+        store
+            .save("fallback-ca", &valid_fallback_res)
+            .await
+            .unwrap();
+
+        let cache = CertCache::new(CacheOptions {
+            renew_check_interval: Duration::from_millis(20),
+            ocsp_check_interval: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        // Seed an in-memory managed leaf that has already expired while cached.
+        let mut expired_cached = certon::Certificate::from_pem(
+            &expired_primary_res.certificate_pem,
+            &expired_primary_res.private_key_pem,
+        )
+        .unwrap();
+        expired_cached.managed = true;
+        expired_cached.issuer_key = "primary-ca".to_owned();
+        expired_cached.names = vec![domain.to_owned()];
+        cache.add(expired_cached).await;
+
+        let primary_issuer = Arc::new(RejectingIssuer::new("primary-ca", None));
+        let fallback_issuer = Arc::new(RejectingIssuer::new("fallback-ca", None));
+        let manager = CertManager::builder()
+            .storage(storage)
+            .certificates(store)
+            .issuers(vec![primary_issuer.clone(), fallback_issuer.clone()])
+            .cache(cache)
+            .disable_ari(true)
+            .ocsp(OcspConfig {
+                disable_stapling: true,
+                ..Default::default()
+            })
+            .build();
+
+        let handle = start_maintenance_managed(&manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager
+                .cache
+                .get_by_hash(&fallback_cert.hash)
+                .await
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("maintenance must recover expired serving leaf using older valid fallback");
+        handle.shutdown().await;
+
+        assert_eq!(primary_issuer.issue_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback_issuer.issue_calls.load(Ordering::SeqCst), 0);
+        let (served_leaf, _) = handshake_leaf_and_ocsp(
+            &manager,
+            &[primary_ca.root_der.clone(), fallback_ca.root_der.clone()],
+            domain,
+        )
+        .await;
+        assert_eq!(served_leaf, valid_fallback_leaf);
+    }
+
+    // 2. OCSP-revoked due primary recovers to an older valid fallback without CA issuance.
+    {
+        let domain = "ocsp-revoked-recovery.example";
+        let ocsp_server = OcspHttpServer::start(Vec::new()).await;
+        let (revoked_primary_res, revoked_primary_leaf) = primary_ca.issue_resource(
+            domain,
+            "primary-ca",
+            6003,
+            Some(&ocsp_server.url),
+            false,
+            (5, 1),
+        );
+        let (valid_fallback_res, valid_fallback_leaf) =
+            fallback_ca.issue_resource(domain, "fallback-ca", 6004, None, false, (10, 80));
+        let fallback_cert = certon::Certificate::from_pem(
+            &valid_fallback_res.certificate_pem,
+            &valid_fallback_res.private_key_pem,
+        )
+        .unwrap();
+
+        *ocsp_server.active_response.lock().unwrap() =
+            primary_ca.sign_good_ocsp(&revoked_primary_leaf);
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(dir.path()));
+        let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
+        store
+            .save("primary-ca", &revoked_primary_res)
+            .await
+            .unwrap();
+
+        let cache = CertCache::new(CacheOptions {
+            renew_check_interval: Duration::from_millis(20),
+            ocsp_check_interval: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        let primary_issuer = Arc::new(RejectingIssuer::new("primary-ca", None));
+        let fallback_issuer = Arc::new(RejectingIssuer::new("fallback-ca", None));
+        let manager = CertManager::builder()
+            .storage(storage)
+            .certificates(store.clone())
+            .issuers(vec![primary_issuer.clone(), fallback_issuer.clone()])
+            .cache(cache)
+            .disable_ari(true)
+            .ocsp(OcspConfig::default())
+            .build();
+
+        let mut cached_primary = manager.cache_certificate(domain).await.unwrap();
+        assert_eq!(cached_primary.issuer_key, "primary-ca");
+
+        // Mark the serving primary leaf OCSP-revoked in cache while a valid older
+        // fallback is available in storage.
+        store
+            .save("fallback-ca", &valid_fallback_res)
+            .await
+            .unwrap();
+        *ocsp_server.active_response.lock().unwrap() =
+            primary_ca.sign_revoked_ocsp(&revoked_primary_leaf);
+        cached_primary.ocsp_status = Some(certon::ocsp::OcspStatus::Revoked);
+        cached_primary.ocsp_response = None;
+        manager
+            .cache
+            .replace(&cached_primary.hash, cached_primary.clone())
+            .await;
+
+        let handle = start_maintenance_managed(&manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager
+                .cache
+                .get_by_hash(&fallback_cert.hash)
+                .await
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("maintenance must recover OCSP-revoked serving leaf using older valid fallback");
+        handle.shutdown().await;
+
+        assert_eq!(primary_issuer.issue_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback_issuer.issue_calls.load(Ordering::SeqCst), 0);
+        let (served_leaf, _) = handshake_leaf_and_ocsp(
+            &manager,
+            &[primary_ca.root_der.clone(), fallback_ca.root_der.clone()],
+            domain,
+        )
+        .await;
+        assert_eq!(served_leaf, valid_fallback_leaf);
+    }
+
+    // 3. Cached leaf with persisted revocation intent recovers during ARI refresh
+    // to an older valid stored backup leaf.
+    {
+        let domain = "ari-revoked-recovery.example";
+        let (revoked_res, _) =
+            primary_ca.issue_resource(domain, "ari-ca", 6005, None, false, (1, 89));
+        let (backup_res, backup_leaf) =
+            primary_ca.issue_resource(domain, "ari-ca", 6006, None, false, (10, 80));
+        let backup_cert =
+            certon::Certificate::from_pem(&backup_res.certificate_pem, &backup_res.private_key_pem)
+                .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(dir.path()));
+        let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
+        store.save("ari-ca", &revoked_res).await.unwrap();
+
+        let issuer = Arc::new(RejectingIssuer::new("ari-ca", None));
+        let cache = CertCache::new(CacheOptions {
+            renew_check_interval: Duration::from_secs(3600),
+            ocsp_check_interval: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        let manager = CertManager::builder()
+            .storage(storage.clone())
+            .certificates(store.clone())
+            .issuers(vec![issuer.clone()])
+            .cache(cache)
+            .ocsp(OcspConfig {
+                disable_stapling: true,
+                ..Default::default()
+            })
+            .build();
+
+        let cached_revoked = manager.cache_certificate(domain).await.unwrap();
+        let revoked_leaf_hash =
+            certon::certificates::hash_certificate_chain(&cached_revoked.cert_chain[..1]);
+        storage
+            .store(
+                &format!("revocations/{revoked_leaf_hash}.json"),
+                br#"{"version":1,"confirmed":true}"#,
+            )
+            .await
+            .unwrap();
+        store.save("ari-ca", &backup_res).await.unwrap();
+
+        let handle = start_maintenance_managed(&manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.cache.get_by_hash(&backup_cert.hash).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ARI refresh must recover revoked serving leaf using valid stored backup");
+        handle.shutdown().await;
+
+        assert_eq!(issuer.issue_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            manager
+                .cache
+                .get_by_hash(&cached_revoked.hash)
+                .await
+                .is_none()
+        );
+        let (served_leaf, _) =
+            handshake_leaf_and_ocsp(&manager, std::slice::from_ref(&primary_ca.root_der), domain)
+                .await;
+        assert_eq!(served_leaf, backup_leaf);
+    }
 }
