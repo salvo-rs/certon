@@ -44,6 +44,36 @@ fn certificate_private_key_rejects_empty_der_and_redacts_debug() {
     assert!(!debug.contains("deadbeef"), "{debug}");
 }
 
+#[test]
+fn certificate_private_key_is_format_tagged_storage_and_defers_asn1_parsing_to_signing_key() {
+    certon::install_default_crypto_provider();
+
+    let generated = rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
+    let valid_cert = Certificate::from_pem(
+        generated.cert.pem().as_bytes(),
+        generated.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let pkcs8_bytes = valid_cert.private_key_der().unwrap().secret_der().to_vec();
+
+    // Non-empty opaque bytes are accepted by format-tagged storage, then
+    // rejected when converted to a cryptographic signing key.
+    let mut malformed = valid_cert.clone();
+    malformed.replace_private_key(Some(
+        CertificatePrivateKey::try_new(PrivateKeyKind::Pkcs8, vec![0xde, 0xad, 0xbe, 0xef])
+            .unwrap(),
+    ));
+    assert!(cert_to_certified_key(&malformed).is_err());
+
+    // Valid EC PKCS#8 DER bytes tagged as RSA PKCS#1 are stored verbatim and
+    // rejected when parsed as an RSA key during CertifiedKey creation.
+    let mut mismatched = valid_cert;
+    mismatched.replace_private_key(Some(
+        CertificatePrivateKey::try_new(PrivateKeyKind::Pkcs1, pkcs8_bytes).unwrap(),
+    ));
+    assert!(cert_to_certified_key(&mismatched).is_err());
+}
+
 #[tokio::test]
 async fn certificate_key_borrowing_and_owned_client_credentials_work_end_to_end() {
     certon::install_default_crypto_provider();

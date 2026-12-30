@@ -1,11 +1,28 @@
 # Upgrading certon
 
-## Private key encapsulation and `Error::NoRetry` source chain
+## From 0.8 to 0.9
+
+Use `certon = "0.9"` in `Cargo.toml` and Rust 1.95 or newer. Upgrade
+middleware and application dependencies together when they exchange certon types.
+
+### Private key encapsulation and `Error::NoRetry` source chain
 
 - `Certificate::private_key_der` and `Certificate::private_key_kind` are no longer
   public mutable fields, and `PrivateKeyKind::None` was removed. Private key
-  material is now stored inside an opaque, format-validated, reference-counted,
-  zeroize-on-drop `CertificatePrivateKey` handle:
+  bytes are now stored inside an opaque, non-empty, format-tagged
+  (`PrivateKeyKind`), reference-counted, zeroize-on-drop `CertificatePrivateKey`
+  handle:
+  - `CertificatePrivateKey::try_new` and `CertificatePrivateKey::from_der`
+    enforce non-empty DER storage paired with a supported `PrivateKeyKind`
+    (`Pkcs8`, `Pkcs1`, or `Sec1`), zeroizing rejected buffers on error, without
+    parsing the ASN.1 key structure at construction time.
+  - Key parsing and cryptographic validation happen at explicit lifecycle
+    boundaries: PEM decoding and format-tag detection in
+    `Certificate::from_pem` / `Certificate::from_pem_files`, cryptographic
+    signing-key parsing when building a TLS `CertifiedKey` in
+    `handshake::cert_to_certified_key` (`handshake::signing_key_from_der`), and
+    leaf public-key correspondence verification during managed certificate
+    admission (`CertManager::validate_managed_certificate`).
   - Borrow key DER bytes without copying via `cert.private_key_der()` (returns
     `Option<PrivateKeyDer<'_>>`) and inspect the format via
     `cert.private_key_kind()` (returns `Option<PrivateKeyKind>`) or

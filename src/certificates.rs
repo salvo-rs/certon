@@ -130,20 +130,35 @@ impl Drop for PrivateKeyMaterial {
     }
 }
 
-/// Format-validated, reference-counted, zeroize-on-drop private key material
-/// stored on a [`Certificate`].
+/// Non-empty, format-tagged, reference-counted, zeroize-on-drop private key
+/// DER storage attached to a [`Certificate`].
 ///
-/// Construction guarantees that the stored DER bytes are non-empty and paired
-/// with an explicit [`PrivateKeyKind`]. Cloning a [`Certificate`] or
-/// [`CertificatePrivateKey`] shares the underlying handle without copying key
-/// bytes on the heap, and dropping the last holder automatically zeroizes the
-/// key buffer.
+/// Construction guarantees that the stored DER buffer is non-empty and paired
+/// with a supported [`PrivateKeyKind`], zeroizing rejected buffers on error.
+/// `CertificatePrivateKey` does not parse or cryptographically validate the
+/// ASN.1 key bytes itself; parsing and key validation happen at explicit
+/// lifecycle boundaries:
+///
+/// - PEM decoding and key format-tag detection in [`Certificate::from_pem`] and
+///   [`Certificate::from_pem_files`];
+/// - cryptographic signing-key parsing when building a TLS `CertifiedKey` in
+///   [`crate::handshake::cert_to_certified_key`] (via [`crate::handshake::signing_key_from_der`]);
+/// - leaf public-key correspondence verification during managed certificate admission in
+///   `CertManager::validate_managed_certificate`.
+///
+/// Cloning a [`Certificate`] or [`CertificatePrivateKey`] shares the
+/// underlying handle without copying key bytes on the heap, and dropping the
+/// last holder automatically zeroizes the key buffer.
 #[derive(Clone)]
 pub struct CertificatePrivateKey(Arc<PrivateKeyMaterial>);
 
 impl CertificatePrivateKey {
-    /// Construct validated private key material from a format tag and owned DER
-    /// bytes.
+    /// Construct non-empty, format-tagged private key storage from a
+    /// [`PrivateKeyKind`] and owned DER bytes.
+    ///
+    /// This constructor checks only that `der` is non-empty; ASN.1 and
+    /// cryptographic key parsing occur later when building a TLS signing key
+    /// (see [`crate::handshake::cert_to_certified_key`]).
     ///
     /// # Errors
     ///
@@ -158,7 +173,13 @@ impl CertificatePrivateKey {
         )
     }
 
-    /// Construct validated private key material from a [`PrivateKeyDer`].
+    /// Construct non-empty, format-tagged private key storage from a
+    /// [`PrivateKeyDer`].
+    ///
+    /// This constructor checks that `key` uses a supported [`PrivateKeyDer`]
+    /// variant (`Pkcs8`, `Pkcs1`, or `Sec1`) and contains non-empty bytes;
+    /// ASN.1 and cryptographic key parsing occur later when building a TLS
+    /// signing key (see [`crate::handshake::cert_to_certified_key`]).
     ///
     /// # Errors
     ///
@@ -291,8 +312,8 @@ pub struct Certificate {
     /// The first entry is the leaf certificate.
     pub cert_chain: Vec<CertificateDer<'static>>,
 
-    /// Format-validated, reference-counted, zeroize-on-drop private key
-    /// material, or `None` when the certificate is metadata-only.
+    /// Non-empty, format-tagged, reference-counted, zeroize-on-drop private
+    /// key DER storage, or `None` when the certificate is metadata-only.
     private_key: Option<CertificatePrivateKey>,
 
     /// Subject names extracted from the leaf certificate (CN + SANs),
@@ -422,9 +443,14 @@ impl Certificate {
             .map(CertificatePrivateKey::to_owned_der)
     }
 
-    /// Validate and replace (or clear) the private key on this certificate.
+    /// Replace (or clear) the private key stored on this certificate after
+    /// checking that `key` uses a supported [`PrivateKeyDer`] format and
+    /// contains non-empty bytes.
     ///
-    /// If `key` is invalid (for example empty DER bytes), the existing private
+    /// Does not parse the ASN.1 key structure; cryptographic key parsing occurs
+    /// when converting the certificate into a TLS signing key (see
+    /// [`crate::handshake::cert_to_certified_key`]). If `key` is rejected (for
+    /// example empty DER bytes or an unsupported variant), the existing private
     /// key on `self` is left unchanged and an error is returned. When replacing
     /// an existing uniquely owned key, the old key material is zeroized
     /// immediately.
@@ -587,7 +613,7 @@ impl Certificate {
             .into());
         }
 
-        // Parse the private key from PEM into validated zeroizing storage.
+        // Decode the private key PEM block into non-empty, format-tagged zeroizing storage.
         let private_key = parse_private_key_from_pem(key_pem_str)?;
 
         Self::from_der_with_stored_key(cert_ders, Some(private_key))
@@ -1074,7 +1100,7 @@ fn parse_cert_chain_from_pem(pem_str: &str) -> Result<Vec<CertificateDer<'static
     Ok(certs)
 }
 
-/// Parse a private key from PEM data into validated zeroizing key storage.
+/// Decode a private key PEM block into non-empty, format-tagged zeroizing key storage.
 ///
 /// Recognises `PRIVATE KEY` (PKCS#8), `RSA PRIVATE KEY` (PKCS#1), and
 /// `EC PRIVATE KEY` (SEC 1) tags.
@@ -1573,15 +1599,37 @@ mod tests {
             generated.signing_key.serialize_pem().as_bytes(),
         )
         .unwrap();
+        // Force a certificate hash containing both decimal ("222") and hex
+        // ("deadbeef") substrings of the private-key marker bytes so redaction
+        // assertions stay deterministic even when unrelated public fields
+        // collide with individual byte digits.
+        cert.hash = "0123456789abcdef452222ccdeadbeef".to_owned();
         let marker = [222u8, 173, 190, 239, 222, 173];
         cert.set_private_key(Some(PrivatePkcs8KeyDer::from(&marker[..]).into()))
             .unwrap();
-        let cert_debug = format!("{cert:?}");
+
         let key_debug = format!("{:?}", cert.private_key().unwrap());
-        for debug in [&cert_debug, &key_debug] {
-            assert!(debug.contains("[REDACTED]"), "{debug}");
-            assert!(!debug.contains("222"), "{debug}");
-            assert!(!debug.contains("deadbeef"), "{debug}");
+        assert_eq!(
+            key_debug,
+            r#"CertificatePrivateKey { kind: Pkcs8, der: "[REDACTED]" }"#
+        );
+        for token in ["222", "173", "190", "239", "deadbeef"] {
+            assert!(!key_debug.contains(token), "{key_debug}");
+        }
+
+        let cert_debug = format!("{cert:?}");
+        assert!(
+            cert_debug.contains(r#"hash: "0123456789abcdef452222ccdeadbeef""#),
+            "{cert_debug}"
+        );
+        assert!(
+            cert_debug.contains(
+                r#"private_key: Some(CertificatePrivateKey { kind: Pkcs8, der: "[REDACTED]" })"#
+            ),
+            "{cert_debug}"
+        );
+        for leaked_marker in ["222, 173", "173, 190", "190, 239", "239, 222", "[222"] {
+            assert!(!cert_debug.contains(leaked_marker), "{cert_debug}");
         }
     }
 
