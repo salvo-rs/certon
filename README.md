@@ -97,7 +97,7 @@ Add `certon` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-certon = "0.8"
+certon = "0.9"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -114,7 +114,7 @@ The default `aws-lc-rs` backend requires no extra configuration. To use `ring` i
 
 ```toml
 [dependencies]
-certon = { version = "0.8", default-features = false, features = ["ring", "zerossl", "dns-01", "rsa-keys"] }
+certon = { version = "0.9", default-features = false, features = ["ring", "zerossl", "dns-01", "rsa-keys"] }
 ```
 
 ### Optional Features

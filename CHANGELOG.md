@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.0 — 2026-12-31
+
+### Breaking changes
+
+- Replace raw certificate private key fields with a zeroizing `CertificatePrivateKey` and preserve the source of `Error::NoRetry`. (#136)
+
+### Added and fixed
+
+- Add a maintenance handle, bound concurrent authorizations and apply issuance rate limits. (#133–135)
+- Improve OCSP and Link parsing, storage reloads and static certificate retention. Document private key directory permissions. (#134, #135, #137)
+
 ## 0.8.0 — 2026-12-27
 
 ### Breaking changes
