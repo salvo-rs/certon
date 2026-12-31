@@ -542,27 +542,83 @@ Certon requires persistent storage for certificates, private keys, metadata, OCS
 
 The built-in `FileStorage` stores everything on the local file system with these properties:
 
-- **Atomic writes** -- data is written to a temporary file, then atomically renamed into place, preventing partial reads
-- **Distributed locking** -- lock files contain a JSON timestamp refreshed by a background keepalive task every 5 seconds; stale locks (older than 10 seconds) are automatically broken
+- **Atomic writes** -- data is written to a `.certon-write-<hex>.tmp` sibling file in the destination directory, synced, and atomically renamed into place, preventing partial reads
+- **Process & cluster locking** -- permanent lock files under `<root>/locks/<name>.lock` use OS advisory locks tied to open file handles; crashed processes release ownership automatically without timestamp-eviction races
 - **Platform-aware paths** -- defaults to `~/.local/share/certon` (Linux), `~/Library/Application Support/certon` (macOS), or `%APPDATA%/certon` (Windows)
 
-**Clustering:** Any instances sharing the same storage backend are considered part of the same cluster. For `FileStorage`, mounting a shared network folder is sufficient. For custom backends, ensure that all instances point to the same database/service.
+**Clustering:** Any instances sharing the same storage backend are considered part of the same cluster. For `FileStorage`, a shared filesystem must correctly implement cross-host OS advisory locking. For custom backends, ensure that all instances point to the same database/service.
 
 **Storage layout:**
 
 ```
 <root>/
   certificates/<issuer>/<domain>/
-    <domain>.crt    -- PEM certificate chain
-    <domain>.key    -- PEM private key
-    <domain>.json   -- metadata (SANs, issuer info)
+    _certon/resource.v1.key -- atomic private snapshot (cert chain, key, metadata)
+    <domain>.crt            -- PEM certificate chain
+    <domain>.key            -- PEM private key
+    <domain>.json           -- metadata (SANs, issuer info)
+  revocations/
+    <leaf-hash>.json        -- persistent revocation intent
   ocsp/
-    <domain>-<hash> -- cached OCSP responses
+    <domain>-<hash>         -- cached OCSP responses
   acme/<issuer>/
-    users/<email>/  -- ACME account data
+    users/...               -- ACME account data and signing keys
   locks/
-    <name>.lock     -- distributed lock files
+    <name>.lock             -- permanent OS advisory lock files
 ```
+
+### Deployment Access Boundary Verification
+
+`FileStorage` stores certificate private keys and ACME account signing keys under `<root>`. On Unix, `FileStorage` creates directories with mode `0700` and `.key` / `.lock` files with mode `0600`, but does **not** alter ancestor directory ownership or configure Windows NTFS ACLs. Before production traffic, verify the storage boundary across all four lifecycle stages using both the **dedicated service account** and an **unrelated ordinary local account**:
+
+1. **Service account preparation & read/write check**
+   - **Unix (Linux / macOS):** Assign `<root>` to a dedicated service identity with mode `0700`, and ensure every ancestor directory is owned by `root` (or the service user) without group/world write access:
+     ```sh
+     sudo install -d -m 0700 -o certon -g certon /var/lib/certon
+     # Verify the service account can write, read, overwrite, and remove files:
+     sudo -u certon sh -c '
+       printf test > /var/lib/certon/.probe &&
+       cat /var/lib/certon/.probe >/dev/null &&
+       rm -f /var/lib/certon/.probe
+     '
+     ```
+   - **Windows (NTFS ACLs):** Reset any pre-existing explicit ACEs, disable DACL inheritance on `<root>`, and grant object-inherit + container-inherit full control (`(OI)(CI)F`) **only** to the dedicated service account, `NT AUTHORITY\SYSTEM` (`*S-1-5-18`), and `BUILTIN\Administrators` (`*S-1-5-32-544`), stripping `BUILTIN\Users`, `Authenticated Users`, and `Everyone`:
+     ```powershell
+     New-Item -ItemType Directory -Force -Path "C:\ProgramData\certon" | Out-Null
+     icacls "C:\ProgramData\certon" /reset /t
+     icacls "C:\ProgramData\certon" /inheritance:r /grant:r `
+       "NT SERVICE\MyTlsApp:(OI)(CI)F" `
+       "*S-1-5-18:(OI)(CI)F" `
+       "*S-1-5-32-544:(OI)(CI)F"
+     ```
+     *(Using well-known SIDs `*S-1-5-18` for `SYSTEM` and `*S-1-5-32-544` for `Administrators` works identically on English and localized Windows installations; running `/reset` before `/inheritance:r` clears any explicit `Users` ACEs left on an existing directory.)*
+
+2. **Directory inheritance verification**
+   - After initial issuance creates nested directories (`certificates/<issuer>/<domain>/`, `certificates/<issuer>/<domain>/_certon/`, `acme/` or `accounts/`, and `locks/`), confirm every directory inherited restricted permissions:
+     - **Unix:** `find /var/lib/certon -type d ! -perm 0700` must return no paths.
+     - **Windows:** `icacls "C:\ProgramData\certon\certificates" "C:\ProgramData\certon\acme" "C:\ProgramData\certon\locks"` must list only `(I)(OI)(CI)(F)` entries for the service account, `NT AUTHORITY\SYSTEM`, and `BUILTIN\Administrators` — with **no** `BUILTIN\Users`, `Authenticated Users`, or `Everyone` ACEs.
+
+3. **Temporary staging files (`.certon-write-*.tmp`)**
+   - `FileStorage::store` stages every write in a newly created `.certon-write-<hex>.tmp` file beside the target `.key` file and atomically renames it into place.
+   - **Why directory `(OI)(CI)` inheritance is critical on Windows:** Same-volume `MoveFileEx` carries the `.certon-write-*.tmp` file's inherited DACL onto the replaced `.key` file, and Windows grants `SeChangeNotifyPrivilege` (bypass traverse checking) to standard users by default. If an operator locks only an existing `.key` file without locking the parent directory's `(OI)(CI)` DACL, the next certificate renewal creates `.certon-write-*.tmp` with the parent directory's permissive ACL and renames it over `.key`, silently exposing the rotated private key.
+   - Verify any `.certon-write-*.tmp` file created in the target directory receives mode `0600` on Unix and only inherited service / `SYSTEM` / `Administrators` ACEs on Windows before rename.
+
+4. **Post-rotation verification with service and ordinary accounts**
+   - Trigger a certificate renewal (or overwrite an existing `.key` entry) so `.certon-write-*.tmp` replaces the previous key file, then test **both** identities:
+     - **Service account** — confirm the service reloads and updates the rotated `.key` / `resource.v1.key` without permission errors.
+     - **Unrelated ordinary account** — confirm directory listing and direct reads of `.certon-write-*.tmp`, the initial `.key`, and the **post-rotation `.key`** all fail with `Permission denied` / `Access is denied`:
+       ```sh
+       # Unix: test as an unrelated unprivileged user (must fail with Permission denied)
+       sudo -u nobody ls /var/lib/certon
+       sudo -u nobody cat /var/lib/certon/certificates/<issuer>/<domain>/<domain>.key
+       ```
+       ```powershell
+       # Windows: confirm icacls shows only inherited service/SYSTEM/Administrators ACEs on rotated .key,
+       # and test from an unrelated standard local account (runas / scheduled task / session):
+       icacls "C:\ProgramData\certon\certificates\<issuer>\<domain>\<domain>.key"
+       # Running as an unrelated ordinary user must fail with "Access is denied":
+       # Get-Content "C:\ProgramData\certon\certificates\<issuer>\<domain>\<domain>.key"
+       ```
 
 ## Certificate Maintenance
 

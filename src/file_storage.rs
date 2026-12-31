@@ -150,6 +150,11 @@ impl Drop for TemporaryWrite {
     }
 }
 
+struct HeldLock {
+    token: LockToken,
+    file: Arc<std::fs::File>,
+}
+
 /// A [`Storage`] implementation backed by the local file system.
 ///
 /// This is the default storage backend, suitable for single-server
@@ -166,9 +171,61 @@ impl Drop for TemporaryWrite {
 /// directories or links beneath the root. Do not use an attacker-writable tree
 /// or allow untrusted uploads in the storage directory.
 ///
-/// Unix writes create restricted files and directories, and attempt to restrict
-/// the immediate parent directory. Existing ancestors retain their permissions;
-/// Windows ACLs must be configured by the operator before use.
+/// Unix writes create restricted files (`0600` for `.key` assets and lock
+/// files, `0644` for non-key metadata) and directories (`0700`), and attempt to
+/// restrict the immediate parent directory. Existing ancestors retain their
+/// permissions; Windows ACLs must be configured by the operator before use.
+///
+/// # Deployment verification
+///
+/// Before placing [`FileStorage`] into production, verify the access boundary
+/// across all four lifecycle stages using both the **dedicated service
+/// account** and an **unrelated ordinary local account**:
+///
+/// 1. **Service account preparation and read/write check** — Run the service under a dedicated
+///    account that owns (or has explicit full control on) the storage root:
+///    - **Unix**: set `0700` on `<root>` and verify every writable ancestor cannot be modified or
+///      replaced by untrusted users:
+///
+///      ```text
+///      install -d -m 0700 -o certon -g certon /var/lib/certon
+///      ```
+///
+///    - **Windows**: reset any pre-existing explicit ACEs, disable DACL inheritance on `<root>`,
+///      and grant `(OI)(CI)F` (object-inherit + container-inherit full control) **only** to the
+///      service account, `NT AUTHORITY\SYSTEM` (`*S-1-5-18`), and `BUILTIN\Administrators`
+///      (`*S-1-5-32-544`), removing `BUILTIN\Users`, `Authenticated Users`, and `Everyone`:
+///
+///      ```text
+///      icacls "C:\ProgramData\certon" /reset /t
+///      icacls "C:\ProgramData\certon" /inheritance:r /grant:r "<ServiceAccount>:(OI)(CI)F"
+/// "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"      ```
+///
+///    - Confirm the service account can `store`, `load`, overwrite (rotate), and `delete` under
+///      `<root>`.
+/// 2. **Directory inheritance** — After initial startup or key creation, verify newly created
+///    subdirectories (`certificates/<issuer>/<domain>/`, `certificates/<issuer>/<domain>/_certon/`,
+///    `acme/` or `accounts/`, and `locks/`) carry `0700` on Unix (`stat` shows no group/other bits)
+///    and inherited `(I)(OI)(CI)(F)` entries for only the service account, `SYSTEM`, and
+///    `Administrators` on Windows (`icacls` lists no `BUILTIN\Users`, `Authenticated Users`, or
+///    `Everyone` entries).
+/// 3. **Temporary staging files (`.certon-write-*.tmp`)** — Every [`Storage::store`] call writes to
+///    a freshly created `.certon-write-<hex>.tmp` sibling in the destination directory and
+///    atomically renames it over the target `.key` file. On Unix, temporary files for `.key`
+///    targets are opened with mode `0600`. On Windows, same-volume rename (`MoveFileEx`) carries
+///    the `.certon-write-*.tmp` file's inherited DACL onto the replaced `.key` file, and standard
+///    users hold `SeChangeNotifyPrivilege` (bypass traverse checking) by default: restricting only
+///    an existing `.key` file without `(OI)(CI)` inheritance on the parent directory silently
+///    exposes the new private key on the next renewal. Verify `.certon-write-*.tmp` files inherit
+///    only the restricted DACL (`0600` on Unix) before rename.
+/// 4. **Post-rotation verification with two accounts** — Trigger a certificate renewal or overwrite
+///    an existing `.key` entry via [`Storage::store`], then verify:
+///    - The **service account** can read and update the rotated `.key` file.
+///    - An **unrelated ordinary account** (`setpriv --reuid=<uid> --regid=<gid> --clear-groups` /
+///      `su -s /bin/sh <user>` on Unix; `runas` / scheduled task / unprivileged user session on
+///      Windows) fails with `Permission denied` / `Access is denied` when listing the storage
+///      directory and when reading `.certon-write-*.tmp`, the initial `.key` file, and the
+///      post-rotation `.key` file.
 ///
 /// # Locking
 ///
@@ -197,11 +254,6 @@ impl Drop for TemporaryWrite {
 /// even if its caller or runtime shuts down. The storage API does not identify
 /// which lock belongs to a write, so this can also briefly extend unrelated
 /// locks held by the same instance; it does not serialize independent writes.
-struct HeldLock {
-    token: LockToken,
-    file: Arc<std::fs::File>,
-}
-
 pub struct FileStorage {
     /// Root directory for all stored data.
     pub path: PathBuf,
@@ -713,6 +765,10 @@ impl Storage for FileStorage {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "file_storage/access_boundary_tests.rs"]
+mod access_boundary_tests;
 
 #[cfg(test)]
 #[path = "file_storage/commit_order_tests.rs"]

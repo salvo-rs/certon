@@ -490,27 +490,68 @@ Certon 需要持久化存储来保存证书、私钥、元数据、OCSP 装订�
 
 内置的 `FileStorage` 将所有数据存储在本地文件系统上，具有以下特性：
 
-- **原子写入** -- 数据先写入临时文件，再原子重命名到目标位置，防止部分读取
-- **分布式锁** -- 锁文件包含 JSON 时间戳，由后台保活任务每 5 秒刷新；超过 10 秒的过期锁会被自动清除
+- **原子写入** -- 数据先写入目标目录下的 `.certon-write-<hex>.tmp` 临时文件并落盘，再原子重命名到目标位置，防止部分读取
+- **进程与集群锁** -- `<root>/locks/<name>.lock` 持久化锁文件使用绑定到打开文件句柄的操作系统建议锁（advisory lock），进程退出或崩溃后由内核自动释放，避免基于时间戳抢占导致的竞态
 - **平台感知路径** -- 默认使用 `~/.local/share/certon`（Linux）、`~/Library/Application Support/certon`（macOS）或 `%APPDATA%/certon`（Windows）
 
-**集群：** 共享同一存储后端的实例被视为同一集群。对于 `FileStorage`，挂载共享网络文件夹即可。对于自定义后端，确保所有实例指向同一数据库/服务。
+**集群：** 共享同一存储后端的实例被视为同一集群。对于 `FileStorage`，共享网络文件系统必须正确支持跨主机操作系统建议锁。对于自定义后端，确保所有实例指向同一数据库/服务。
 
 **存储目录结构：**
 
 ```
 <root>/
   certificates/<issuer>/<domain>/
-    <domain>.crt    -- PEM 证书链
-    <domain>.key    -- PEM 私钥
-    <domain>.json   -- 元数据（SANs、颁发者信息）
+    _certon/resource.v1.key -- 原子私钥与证书快照（证书链、私钥、元数据）
+    <domain>.crt            -- PEM 证书链
+    <domain>.key            -- PEM 私钥
+    <domain>.json           -- 元数据（SANs、颁发者信息）
+  revocations/
+    <leaf-hash>.json        -- 持久化吊销状态
   ocsp/
-    <domain>-<hash> -- 缓存的 OCSP 响应
+    <domain>-<hash>         -- 缓存的 OCSP 响应
   acme/<issuer>/
-    users/<email>/  -- ACME 账户数据
+    users/...               -- ACME 账户数据与签名私钥
   locks/
-    <name>.lock     -- 分布式锁文件
+    <name>.lock             -- 持久化操作系统建议锁文件
 ```
+
+### 部署访问边界验证
+
+`FileStorage` 在 `<root>` 下保存证书私钥与 ACME 账户签名私钥。Unix 平台下 `FileStorage` 会以 `0700` 创建目录、以 `0600` 创建 `.key` 与 `.lock` 文件，但不会修改祖先目录归属，也不会自动配置 Windows NTFS ACL。上线前请同时使用**专用服务账户**与**无关普通本地账户**完成以下四个阶段的验证：
+
+1. **服务账户准备与读写验证**
+   - **Unix（Linux / macOS）：** 将 `<root>` 归属给专用服务账户并设为 `0700`，同时确认所有祖先目录不存在非授信账户的写/替换权限：
+     ```sh
+     sudo install -d -m 0700 -o certon -g certon /var/lib/certon
+     sudo -u certon sh -c '
+       printf test > /var/lib/certon/.probe &&
+       cat /var/lib/certon/.probe >/dev/null &&
+       rm -f /var/lib/certon/.probe
+     '
+     ```
+   - **Windows（NTFS ACL）：** 先重置可能残留的显式 ACE，再关闭 `<root>` 的 DACL 继承，仅向专用服务账户、`NT AUTHORITY\SYSTEM`（`*S-1-5-18`）和 `BUILTIN\Administrators`（`*S-1-5-32-544`）授予 `(OI)(CI)F`（对象继承 + 容器继承完全控制），显式移除 `BUILTIN\Users`、`Authenticated Users` 与 `Everyone`：
+     ```powershell
+     New-Item -ItemType Directory -Force -Path "C:\ProgramData\certon" | Out-Null
+     icacls "C:\ProgramData\certon" /reset /t
+     icacls "C:\ProgramData\certon" /inheritance:r /grant:r `
+       "NT SERVICE\MyTlsApp:(OI)(CI)F" `
+       "*S-1-5-18:(OI)(CI)F" `
+       "*S-1-5-32-544:(OI)(CI)F"
+     ```
+
+2. **子目录权限继承验证**
+   - 首次签发创建嵌套子目录（`certificates/<issuer>/<domain>/`、`certificates/<issuer>/<domain>/_certon/`、`acme/` 或 `accounts/`、`locks/`）后：
+     - **Unix：** `find /var/lib/certon -type d ! -perm 0700` 应无任何输出。
+     - **Windows：** `icacls` 检查上述子目录应仅包含服务账户、`SYSTEM` 与 `Administrators` 的 `(I)(OI)(CI)(F)` 继承项，不得出现 `BUILTIN\Users`、`Authenticated Users` 或 `Everyone`。
+
+3. **临时写入文件（`.certon-write-*.tmp`）权限验证**
+   - `FileStorage::store` 每次写入都会先在目标目录创建 `.certon-write-<hex>.tmp`，再原子重命名覆盖 `.key` 文件。
+   - **Windows 下父目录 `(OI)(CI)` 继承的关键原因：** 同卷原子重命名（`MoveFileEx`）会将 `.certon-write-*.tmp` 继承的 DACL 一并带到替换后的 `.key` 文件上，且 Windows 默认赋予普通用户 `SeChangeNotifyPrivilege`（绕过遍历检查）。如果仅收紧现有 `.key` 文件的 ACL 而未收紧父目录的 `(OI)(CI)` 继承，下次续期生成的私钥将继承父目录宽松权限而静默泄露。
+
+4. **证书轮换/续期后双账户验证**
+   - 触发一次证书续期或覆盖写入 `.key` 文件后，分别验证：
+     - **服务账户**：能够正常读取与再次更新轮换后的 `.key` / `resource.v1.key` 文件；
+     - **无关普通本地账户**（Unix 下 `sudo -u nobody` 或 `setpriv --reuid/--regid`；Windows 下通过无关普通用户会话、`runas` 或计划任务执行读取）：列举私钥目录、读取 `.certon-write-*.tmp`、读取初始 `.key` 以及读取**轮换后的新 `.key` 文件**均应因权限不足（`Permission denied` / `Access is denied`）失败。
 
 ## 证书维护
 
