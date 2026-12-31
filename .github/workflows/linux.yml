@@ -78,8 +78,19 @@ jobs:
       - name: check release build
         run: cargo check --locked --all --bins --examples --tests --release
 
+      - name: Configure unprivileged account for access-boundary tests
+        run: |
+          if ! id -u certon_probe >/dev/null 2>&1; then
+            sudo useradd --system --no-create-home --shell /bin/sh -G "$(id -gn)" certon_probe
+          fi
+          test "$(sudo -n -u certon_probe /bin/sh -c 'id -un')" = "certon_probe"
+          test "$(sudo -n -u certon_probe /bin/sh -c 'id -u')" != "$(id -u)"
+
       - name: Cargo test
         timeout-minutes: 40
+        env:
+          CERTON_TEST_UNPRIVILEGED_USER: certon_probe
+          CERTON_REQUIRE_UNPRIVILEGED_PROBE: "1"
         run: cargo test --locked --all --all-features --no-fail-fast -- --nocapture
 
       - name: Clippy (all targets and features)
@@ -106,7 +117,17 @@ jobs:
       - name: Resolve dependencies once
         run: |
           if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
-      - run: cargo test --locked --no-default-features --features "${{ matrix.features }}"
+      - name: Configure unprivileged account for access-boundary tests
+        run: |
+          if ! id -u certon_probe >/dev/null 2>&1; then
+            sudo useradd --system --no-create-home --shell /bin/sh -G "$(id -gn)" certon_probe
+          fi
+          test "$(sudo -n -u certon_probe /bin/sh -c 'id -un')" = "certon_probe"
+          test "$(sudo -n -u certon_probe /bin/sh -c 'id -u')" != "$(id -u)"
+      - env:
+          CERTON_TEST_UNPRIVILEGED_USER: certon_probe
+          CERTON_REQUIRE_UNPRIVILEGED_PROBE: "1"
+        run: cargo test --locked --no-default-features --features "${{ matrix.features }}"
       - run: cargo clippy --locked --all-targets --no-default-features --features "${{ matrix.features }}" -- -D warnings
       - run: cargo doc --locked --no-default-features --features "${{ matrix.features }}" --no-deps
         env:

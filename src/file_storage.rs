@@ -191,17 +191,35 @@ struct HeldLock {
 ///      install -d -m 0700 -o certon -g certon /var/lib/certon
 ///      ```
 ///
-///    - **Windows**: reset any pre-existing explicit ACEs, disable DACL inheritance on `<root>`,
-///      and grant `(OI)(CI)F` (object-inherit + container-inherit full control) **only** to the
-///      service account, `NT AUTHORITY\SYSTEM` (`*S-1-5-18`), and `BUILTIN\Administrators`
-///      (`*S-1-5-32-544`), removing `BUILTIN\Users`, `Authenticated Users`, and `Everyone`:
+///    - **Windows**: atomically replace `<root>`'s DACL **first** — disabling inheritance and
+///      granting `(OI)(CI)` full control **only** to the service account, `NT AUTHORITY\SYSTEM`
+///      (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`), stripping all inherited and
+///      pre-existing explicit ACEs (`BUILTIN\Users`, `Authenticated Users`, `Everyone`, etc.) — and
+///      **then** reset any pre-existing descendants (`"$root\*"`) so they inherit directly from the
+///      already-hardened `<root>` (never run `icacls "$root" /reset /t` on an existing directory
+///      before locking `<root>`, as resetting `<root>` itself temporarily restores parent
+///      `BUILTIN\Users` inheritance):
 ///
 ///      ```powershell
-///      icacls "C:\ProgramData\certon" /reset /t
-///      icacls "C:\ProgramData\certon" /inheritance:r /grant:r `
-///        "<ServiceAccount>:(OI)(CI)F" `
-///        "*S-1-5-18:(OI)(CI)F" `
-///        "*S-1-5-32-544:(OI)(CI)F"
+///      $root = "C:\ProgramData\certon"
+///      New-Item -ItemType Directory -Force -Path $root | Out-Null
+///      $acl = New-Object System.Security.AccessControl.DirectorySecurity
+///      $acl.SetAccessRuleProtection($true, $false)
+///      foreach ($id in @(
+///          [System.Security.Principal.NTAccount]"<ServiceAccount>",
+///          [System.Security.Principal.SecurityIdentifier]"S-1-5-18",
+///          [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
+///      )) {
+///          $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+///              $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
+///          )))
+///      }
+///      if ($PSVersionTable.PSEdition -eq "Core") {
+///          [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]$root,
+/// $acl)      } else {
+///          ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
+///      }
+///      icacls "$root\*" /reset /t
 ///      ```
 ///
 ///    - Confirm the service account can `store`, `load`, overwrite (rotate), and `delete` under
@@ -210,17 +228,18 @@ struct HeldLock {
 ///    subdirectories (`certificates/<issuer>/<domain>/`, `certificates/<issuer>/<domain>/_certon/`,
 ///    `acme/` or `accounts/`, and `locks/`) carry `0700` on Unix (`stat` shows no group/other bits)
 ///    and inherited `(I)(OI)(CI)(F)` entries for only the service account, `SYSTEM`, and
-///    `Administrators` on Windows (`icacls` lists no `BUILTIN\Users`, `Authenticated Users`, or
-///    `Everyone` entries).
+///    `Administrators` on Windows (inspecting each directory individually with `icacls` lists no
+///    `BUILTIN\Users`, `Authenticated Users`, or `Everyone` entries).
 /// 3. **Temporary staging files (`.certon-write-*.tmp`)** — Every [`Storage::store`] call writes to
 ///    a freshly created `.certon-write-<hex>.tmp` sibling in the destination directory and
-///    atomically renames it over the target `.key` file. On Unix, temporary files for `.key`
-///    targets are opened with mode `0600`. On Windows, same-volume rename (`MoveFileEx`) carries
-///    the `.certon-write-*.tmp` file's inherited DACL onto the replaced `.key` file, and standard
-///    users hold `SeChangeNotifyPrivilege` (bypass traverse checking) by default: restricting only
-///    an existing `.key` file without `(OI)(CI)` inheritance on the parent directory silently
-///    exposes the new private key on the next renewal. Verify `.certon-write-*.tmp` files inherit
-///    only the restricted DACL (`0600` on Unix) before rename.
+///    atomically renames it over the target file. On Unix, temporary files for `.key` targets are
+///    opened with mode `0600` (and `0644` for non-key metadata inside `0700` directories). On
+///    Windows, same-volume rename (`MoveFileEx`) carries the `.certon-write-*.tmp` file's inherited
+///    DACL onto the replaced `.key` file, and standard users hold `SeChangeNotifyPrivilege` (bypass
+///    traverse checking) by default: restricting only an existing `.key` file without `(OI)(CI)`
+///    inheritance on the parent directory silently exposes the new private key on the next renewal.
+///    Verify `.certon-write-*.tmp` files for `.key` writes carry mode `0600` on Unix and inherit
+///    only the restricted DACL on Windows before rename.
 /// 4. **Post-rotation verification with two accounts** — Trigger a certificate renewal or overwrite
 ///    an existing `.key` entry via [`Storage::store`], then verify:
 ///    - The **service account** can read and update the rotated `.key` file.

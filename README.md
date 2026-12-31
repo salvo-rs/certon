@@ -67,7 +67,7 @@ async fn main() -> certon::Result<()> {
 - **Built-in rate limiting** -- prevents overwhelming CAs with too many requests
 - **Retry with exponential backoff** -- failed certificate operations are retried with increasing delays (up to 30 days)
 - **Distributed challenge solving** -- `DistributedSolver` coordinates challenges across multiple instances via shared `Storage`, enabling clustered deployments behind load balancers
-- **File system storage with atomic writes** -- default `FileStorage` uses write-to-temp-then-rename for crash safety; distributed lock files with background keepalive for cluster coordination
+- **File system storage with atomic writes** -- default `FileStorage` uses write-to-temp-then-rename for crash safety and permanent OS advisory lock files tied to open handles for process and cluster coordination
 - **Custom storage backends** -- implement the `Storage` trait to use databases, KV stores, or any other persistence layer
 - **Event callbacks** -- observe certificate lifecycle events (`cert_obtaining`, `cert_obtained`, `cert_renewed`, `cert_failed`, `cert_revoked`, etc.)
 - **Builder pattern** -- ergonomic `CertManager::builder()`, `AcmeIssuer::builder()`, and `ZeroSslIssuer::builder()` for easy configuration
@@ -569,7 +569,7 @@ The built-in `FileStorage` stores everything on the local file system with these
 
 ### Deployment Access Boundary Verification
 
-`FileStorage` stores certificate private keys and ACME account signing keys under `<root>`. On Unix, `FileStorage` creates directories with mode `0700` and `.key` / `.lock` files with mode `0600`, but does **not** alter ancestor directory ownership or configure Windows NTFS ACLs. Before production traffic, verify the storage boundary across all four lifecycle stages using both the **dedicated service account** and an **unrelated ordinary local account**:
+`FileStorage` stores certificate private keys and ACME account signing keys under `<root>`. On Unix, `FileStorage` creates directories with mode `0700`, `.key` / `.lock` files with mode `0600`, and non-key metadata files (`.crt`, `.json`, OCSP staples) with mode `0644`, but does **not** alter ancestor directory ownership or configure Windows NTFS ACLs. Before production traffic, verify the storage boundary across all four lifecycle stages using both the **dedicated service account** and an **unrelated ordinary local account**:
 
 1. **Service account preparation & read/write check**
    - **Unix (Linux / macOS):** Assign `<root>` to a dedicated service identity with mode `0700`, and ensure every ancestor directory is owned by `root` (or the service user) without group/world write access:
@@ -582,26 +582,39 @@ The built-in `FileStorage` stores everything on the local file system with these
        rm -f /var/lib/certon/.probe
      '
      ```
-   - **Windows (NTFS ACLs):** Reset any pre-existing explicit ACEs, disable DACL inheritance on `<root>`, and grant object-inherit + container-inherit full control (`(OI)(CI)F`) **only** to the dedicated service account, `NT AUTHORITY\SYSTEM` (`*S-1-5-18`), and `BUILTIN\Administrators` (`*S-1-5-32-544`), stripping `BUILTIN\Users`, `Authenticated Users`, and `Everyone`:
+   - **Windows (NTFS ACLs):** Atomically replace `<root>`'s DACL **first** — disabling inheritance and granting object-inherit + container-inherit full control (`(OI)(CI)F`) **only** to the dedicated service account, `NT AUTHORITY\SYSTEM` (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`), stripping all inherited and pre-existing explicit ACEs (`BUILTIN\Users`, `Authenticated Users`, `Everyone`, etc.) — and **then** reset any pre-existing descendants (`"$root\*"`) so they inherit directly from the already-hardened `<root>`:
      ```powershell
-     New-Item -ItemType Directory -Force -Path "C:\ProgramData\certon" | Out-Null
-     icacls "C:\ProgramData\certon" /reset /t
-     icacls "C:\ProgramData\certon" /inheritance:r /grant:r `
-       "NT SERVICE\MyTlsApp:(OI)(CI)F" `
-       "*S-1-5-18:(OI)(CI)F" `
-       "*S-1-5-32-544:(OI)(CI)F"
+     $root = "C:\ProgramData\certon"
+     New-Item -ItemType Directory -Force -Path $root | Out-Null
+     $acl = New-Object System.Security.AccessControl.DirectorySecurity
+     $acl.SetAccessRuleProtection($true, $false)
+     foreach ($id in @(
+         [System.Security.Principal.NTAccount]"NT SERVICE\MyTlsApp",
+         [System.Security.Principal.SecurityIdentifier]"S-1-5-18",
+         [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
+     )) {
+         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+             $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
+         )))
+     }
+     if ($PSVersionTable.PSEdition -eq "Core") {
+         [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]$root, $acl)
+     } else {
+         ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
+     }
+     icacls "$root\*" /reset /t
      ```
-     *(Using well-known SIDs `*S-1-5-18` for `SYSTEM` and `*S-1-5-32-544` for `Administrators` works identically on English and localized Windows installations; running `/reset` before `/inheritance:r` clears any explicit `Users` ACEs left on an existing directory.)*
+     *(Using well-known SIDs `S-1-5-18` for `SYSTEM` and `S-1-5-32-544` for `Administrators` works identically on English and localized Windows installations. Never run `icacls "$root" /reset /t` on an existing storage directory before locking `<root>`: resetting `<root>` itself temporarily restores inherited `C:\ProgramData` `BUILTIN\Users` permissions onto existing private keys, whereas locking `<root>` first and resetting only `"$root\*"` propagates the already-restricted `<root>` DACL without any exposure window.)*
 
 2. **Directory inheritance verification**
    - After initial issuance creates nested directories (`certificates/<issuer>/<domain>/`, `certificates/<issuer>/<domain>/_certon/`, `acme/` or `accounts/`, and `locks/`), confirm every directory inherited restricted permissions:
      - **Unix:** `find /var/lib/certon -type d ! -perm 0700` must return no paths.
-     - **Windows:** `icacls "C:\ProgramData\certon\certificates" "C:\ProgramData\certon\acme" "C:\ProgramData\certon\locks"` must list only `(I)(OI)(CI)(F)` entries for the service account, `NT AUTHORITY\SYSTEM`, and `BUILTIN\Administrators` — with **no** `BUILTIN\Users`, `Authenticated Users`, or `Everyone` ACEs.
+     - **Windows:** `Get-ChildItem -LiteralPath "C:\ProgramData\certon" -Directory -Recurse | ForEach-Object { icacls $_.FullName }` (`icacls` accepts one path or wildcard pattern per invocation) must list only `(I)(OI)(CI)(F)` entries for the service account, `NT AUTHORITY\SYSTEM`, and `BUILTIN\Administrators` — with **no** `BUILTIN\Users`, `Authenticated Users`, or `Everyone` ACEs.
 
 3. **Temporary staging files (`.certon-write-*.tmp`)**
-   - `FileStorage::store` stages every write in a newly created `.certon-write-<hex>.tmp` file beside the target `.key` file and atomically renames it into place.
+   - `FileStorage::store` stages every write in a newly created `.certon-write-<hex>.tmp` sibling file in the destination directory (opened with mode `0600` for `.key` targets and `0644` for non-key metadata on Unix) and atomically renames it into place.
    - **Why directory `(OI)(CI)` inheritance is critical on Windows:** Same-volume `MoveFileEx` carries the `.certon-write-*.tmp` file's inherited DACL onto the replaced `.key` file, and Windows grants `SeChangeNotifyPrivilege` (bypass traverse checking) to standard users by default. If an operator locks only an existing `.key` file without locking the parent directory's `(OI)(CI)` DACL, the next certificate renewal creates `.certon-write-*.tmp` with the parent directory's permissive ACL and renames it over `.key`, silently exposing the rotated private key.
-   - Verify any `.certon-write-*.tmp` file created in the target directory receives mode `0600` on Unix and only inherited service / `SYSTEM` / `Administrators` ACEs on Windows before rename.
+   - Verify `.certon-write-*.tmp` staging files for `.key` writes receive mode `0600` on Unix (while non-key `.certon-write-*.tmp` files use `0644` inside `0700` directories) and inherit only service / `SYSTEM` / `Administrators` ACEs on Windows before rename.
 
 4. **Post-rotation verification with service and ordinary accounts**
    - Trigger a certificate renewal (or overwrite an existing `.key` entry) so `.certon-write-*.tmp` replaces the previous key file, then test **both** identities:

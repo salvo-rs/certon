@@ -51,7 +51,7 @@ mod unix_tests {
     use crate::file_storage::commit_order_tests::{Stage, gate};
     use crate::file_storage::{FileStorage, Storage};
 
-    fn assert_exact_mode(path: &Path, expected: u32) {
+    fn assert_mode(path: &Path, expected: u32) {
         let mode = std::fs::metadata(path)
             .unwrap_or_else(|err| panic!("metadata failed for {}: {err}", path.display()))
             .permissions()
@@ -63,12 +63,22 @@ mod unix_tests {
             "unexpected mode {mode:04o} (expected {expected:04o}) on {}",
             path.display()
         );
+    }
+
+    fn assert_exact_mode(path: &Path, expected: u32) {
+        assert_mode(path, expected);
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(
             mode & 0o077,
             0,
             "group/other bits must be zero on {}",
             path.display()
         );
+    }
+
+    fn parse_require_flag(raw: Option<&str>) -> bool {
+        raw.map(str::trim)
+            .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"))
     }
 
     enum UnprivilegedReader {
@@ -78,69 +88,199 @@ mod unix_tests {
 
     impl UnprivilegedReader {
         fn detect(control_file: &Path) -> Option<Self> {
-            let euid = std::fs::metadata(control_file).ok()?.uid();
-            if euid == 0 {
+            let configured_user = std::env::var("CERTON_TEST_UNPRIVILEGED_USER").ok();
+            let require_flag = std::env::var("CERTON_REQUIRE_UNPRIVILEGED_PROBE").ok();
+            let require_probe = parse_require_flag(require_flag.as_deref());
+            let probe = Self::detect_with(control_file, configured_user.as_deref(), require_probe);
+            if require_probe {
+                assert!(
+                    probe.is_some(),
+                    "CERTON_REQUIRE_UNPRIVILEGED_PROBE required an active cross-account Unix probe"
+                );
+            }
+            probe
+        }
+
+        fn detect_with(
+            control_file: &Path,
+            configured_user: Option<&str>,
+            require_probe: bool,
+        ) -> Option<Self> {
+            let owner_uid = std::fs::metadata(control_file)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "control file metadata failed for {}: {err}",
+                        control_file.display()
+                    )
+                })
+                .uid();
+
+            if let Some(user) = configured_user.map(str::trim).filter(|s| !s.is_empty()) {
+                let candidate = Self::SudoUser(user.to_owned());
+                let probe_uid = candidate.effective_uid().unwrap_or_else(|err| {
+                    panic!(
+                        "configured CERTON_TEST_UNPRIVILEGED_USER={user:?} failed to execute via non-interactive sudo: {err}"
+                    )
+                });
+                assert_ne!(
+                    probe_uid, owner_uid,
+                    "configured CERTON_TEST_UNPRIVILEGED_USER={user:?} resolved to same UID ({probe_uid}) as test owner; cross-account probe requires a distinct UID"
+                );
+                assert!(
+                    candidate.can_read_file(control_file),
+                    "configured CERTON_TEST_UNPRIVILEGED_USER={user:?} (uid={probe_uid}) could not read 0644 positive-control file {}",
+                    control_file.display()
+                );
+                return Some(candidate);
+            }
+
+            if owner_uid == 0 {
                 let candidate = Self::UidDrop {
                     uid: 65534,
                     gid: 65534,
                 };
-                if candidate.can_read_file(control_file) {
-                    return Some(candidate);
-                }
-            }
-            if let Ok(user) = std::env::var("CERTON_TEST_UNPRIVILEGED_USER") {
-                let trimmed = user.trim();
-                if !trimmed.is_empty() {
-                    let candidate = Self::SudoUser(trimmed.to_owned());
-                    if candidate.can_read_file(control_file) {
+                match candidate.effective_uid() {
+                    Ok(probe_uid)
+                        if probe_uid != owner_uid && candidate.can_read_file(control_file) =>
+                    {
                         return Some(candidate);
                     }
+                    other if require_probe => panic!(
+                        "root UidDrop(65534) cross-account probe failed positive control on {} (uid check: {other:?})",
+                        control_file.display()
+                    ),
+                    _ => {}
                 }
             }
+
+            if require_probe {
+                panic!(
+                    "CERTON_REQUIRE_UNPRIVILEGED_PROBE is enabled, but test is neither running as root nor configured with a non-empty CERTON_TEST_UNPRIVILEGED_USER"
+                );
+            }
+
+            eprintln!(
+                "note: skipping cross-account Unix read probe (set CERTON_TEST_UNPRIVILEGED_USER=<user> to enforce)"
+            );
             None
         }
 
-        fn run_shell(&self, script: &str, target: &Path) -> Option<std::process::Output> {
+        fn run_shell(&self, script: &str, target: &Path) -> std::io::Result<std::process::Output> {
             match self {
                 Self::UidDrop { uid, gid } => Command::new("/bin/sh")
                     .args(["-c", script, "sh"])
                     .arg(target)
                     .uid(*uid)
                     .gid(*gid)
-                    .output()
-                    .ok(),
+                    .output(),
                 Self::SudoUser(user) => Command::new("sudo")
                     .args(["-n", "-u", user, "/bin/sh", "-c", script, "sh"])
                     .arg(target)
-                    .output()
-                    .ok(),
+                    .output(),
             }
         }
 
+        fn effective_uid(&self) -> Result<u32, String> {
+            let output = self
+                .run_shell("id -u", Path::new("/"))
+                .map_err(|err| format!("spawn failed: {err}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "status={}, stderr={}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            text.trim()
+                .parse::<u32>()
+                .map_err(|err| format!("invalid uid output {text:?}: {err}"))
+        }
+
         fn can_read_file(&self, path: &Path) -> bool {
-            self.run_shell("cat \"$1\" >/dev/null 2>&1", path)
-                .is_some_and(|out| out.status.success())
+            self.run_shell("cat \"$1\" >/dev/null", path)
+                .is_ok_and(|out| out.status.success())
         }
 
         fn assert_file_denied(&self, path: &Path) {
+            assert!(
+                std::fs::symlink_metadata(path).is_ok(),
+                "target file must exist before unprivileged denial check: {}",
+                path.display()
+            );
             let output = self
-                .run_shell("cat \"$1\" >/dev/null 2>&1", path)
+                .run_shell("cat \"$1\" >/dev/null", path)
                 .expect("unprivileged file read command must execute");
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 !output.status.success(),
                 "unprivileged account unexpectedly read private file {}",
                 path.display()
             );
+            assert!(
+                !stderr.contains("sudo:"),
+                "sudo failed instead of exercising filesystem permission check on {}: {stderr}",
+                path.display()
+            );
         }
 
         fn assert_dir_denied(&self, path: &Path) {
+            assert!(
+                std::fs::symlink_metadata(path).is_ok(),
+                "target directory must exist before unprivileged denial check: {}",
+                path.display()
+            );
             let output = self
-                .run_shell("ls \"$1\" >/dev/null 2>&1", path)
+                .run_shell("ls \"$1\" >/dev/null", path)
                 .expect("unprivileged dir list command must execute");
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 !output.status.success(),
                 "unprivileged account unexpectedly listed private directory {}",
                 path.display()
+            );
+            assert!(
+                !stderr.contains("sudo:"),
+                "sudo failed instead of exercising filesystem permission check on {}: {stderr}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to execute via non-interactive sudo")]
+    fn explicit_invalid_unprivileged_user_never_silently_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control.pub");
+        std::fs::write(&control, b"ok").unwrap();
+        std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = UnprivilegedReader::detect_with(
+            &control,
+            Some("__certon_nonexistent_probe_user_9f8e7d__"),
+            false,
+        );
+    }
+
+    #[test]
+    fn require_probe_flag_rejects_missing_unprivileged_configuration_for_non_root() {
+        assert!(parse_require_flag(Some("1")));
+        assert!(parse_require_flag(Some("true")));
+        assert!(!parse_require_flag(None));
+        assert!(!parse_require_flag(Some("")));
+        assert!(!parse_require_flag(Some("0")));
+        assert!(!parse_require_flag(Some("false")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control.pub");
+        std::fs::write(&control, b"ok").unwrap();
+        std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let owner_uid = std::fs::metadata(&control).unwrap().uid();
+        if owner_uid != 0 {
+            let result =
+                std::panic::catch_unwind(|| UnprivilegedReader::detect_with(&control, None, true));
+            assert!(
+                result.is_err(),
+                "detect_with(_, None, true) must panic instead of silently skipping when non-root"
             );
         }
     }
@@ -250,6 +390,33 @@ mod unix_tests {
             .unlock("issue_cert_example.com", &lock_token)
             .await
             .unwrap();
+
+        // Non-key metadata files (.crt / .json) use 0644 temporary and final modes on Unix while
+        // remaining protected from unrelated accounts by the 0700 parent directory hierarchy.
+        let cert_pem_key = "certificates/acme/example.com/example.com.crt";
+        let cert_pem_path = storage.filename(cert_pem_key).unwrap();
+        let (crt_entered, crt_release) = gate(cert_pem_path.clone(), Stage::BeforeRename);
+        let crt_writer = tokio::spawn({
+            let storage = Arc::clone(&storage);
+            async move {
+                storage
+                    .store(cert_pem_key, b"public-cert-chain-v1")
+                    .await
+                    .unwrap();
+            }
+        });
+        crt_entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let crt_staging_tmp = find_staging_temp_file(&cert_dir);
+        assert_mode(&crt_staging_tmp, 0o644);
+        if let Some(probe) = &unprivileged {
+            probe.assert_file_denied(&crt_staging_tmp);
+        }
+        drop(crt_release);
+        crt_writer.await.unwrap();
+        assert_mode(&cert_pem_path, 0o644);
+        if let Some(probe) = &unprivileged {
+            probe.assert_file_denied(&cert_pem_path);
+        }
 
         // 3. Simulate pre-rotation permission drift (0644) and verify post-rotation overwrite
         //    restores 0600 on both .certon-write-*.tmp and rotated .key.
@@ -614,24 +781,68 @@ try {
         );
     }
 
-    fn harden_storage_root(root: &Path, service_sid: &str) {
+    const HARDEN_ROOT_DACL_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$root = $env:CERTON_HARDEN_ROOT
+$serviceSid = $env:CERTON_HARDEN_SERVICE_SID
+$acl = New-Object System.Security.AccessControl.DirectorySecurity
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($sid in @($serviceSid, 'S-1-5-18', 'S-1-5-32-544')) {
+    $id = New-Object System.Security.Principal.SecurityIdentifier($sid)
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+        $id, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'
+    )))
+}
+if ($PSVersionTable.PSEdition -eq 'Core') {
+    [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]$root, $acl)
+} else {
+    ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
+}
+"#;
+
+    fn apply_protected_root_dacl(root: &Path, service_sid: &str) {
         std::fs::create_dir_all(root).unwrap();
+        let run_with = |program: &str| {
+            Command::new(program)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    HARDEN_ROOT_DACL_SCRIPT,
+                ])
+                .env("CERTON_HARDEN_ROOT", root.as_os_str())
+                .env("CERTON_HARDEN_SERVICE_SID", service_sid)
+                .output()
+        };
+        let output = match run_with("powershell.exe") {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => run_with("pwsh.exe")
+                .expect("failed to invoke powershell.exe or pwsh.exe for root DACL hardening"),
+            Err(err) => panic!("failed to invoke powershell.exe for root DACL hardening: {err}"),
+        };
+        assert!(
+            output.status.success(),
+            "root DACL hardening failed for {}:\nstdout: {}\nstderr: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn reset_descendant_acls(root: &Path) {
+        let wildcard = root.join("*");
         run_icacls([
-            root.as_os_str(),
+            wildcard.as_os_str(),
             std::ffi::OsStr::new("/reset"),
             std::ffi::OsStr::new("/t"),
         ]);
-        let service_grant = format!("*{service_sid}:(OI)(CI)F");
-        let system_grant = format!("*{SYSTEM_SID}:(OI)(CI)F");
-        let admins_grant = format!("*{ADMINS_SID}:(OI)(CI)F");
-        run_icacls([
-            root.as_os_str(),
-            std::ffi::OsStr::new("/inheritance:r"),
-            std::ffi::OsStr::new("/grant:r"),
-            std::ffi::OsStr::new(&service_grant),
-            std::ffi::OsStr::new(&system_grant),
-            std::ffi::OsStr::new(&admins_grant),
-        ]);
+    }
+
+    fn harden_storage_root(root: &Path, service_sid: &str) {
+        apply_protected_root_dacl(root, service_sid);
+        reset_descendant_acls(root);
     }
 
     fn read_sddl(target: &Path, scratch_dir: &Path) -> String {
@@ -844,7 +1055,7 @@ try {
         ]);
         prober.assert_file_allowed(&unicode_control_file);
 
-        // 1. Harden storage root with icacls (/reset + /inheritance:r + (OI)(CI)F).
+        // 1. Harden storage root (atomic protected DACL on <root> first, then descendant reset).
         let root = outer.path().join("certon-storage");
         harden_storage_root(&root, &service_sid);
         assert_restricted_dacl(&root, sddl_scratch.path(), &service_sid, true, false, true);
@@ -1062,5 +1273,98 @@ try {
         // directory and renames it over .key, carrying the permissive inherited DACL with it.
         storage.store(cert_key, b"renewed-secret").await.unwrap();
         prober.assert_file_allowed(&destination);
+    }
+
+    #[tokio::test]
+    async fn windows_hardening_existing_directory_never_transiently_widens_existing_private_keys() {
+        let outer = tempfile::tempdir().unwrap();
+        let sddl_scratch = tempfile::tempdir().unwrap();
+        let service_sid = current_user_sid();
+        let mut prober = RestrictedTokenProber::spawn(&service_sid);
+
+        // Simulate C:\ProgramData parent granting BUILTIN\Users and Authenticated Users
+        // (OI)(CI)(RX).
+        let program_data_like = outer.path().join("ProgramDataLike");
+        std::fs::create_dir_all(&program_data_like).unwrap();
+        let users_inherit = format!("*{USERS_SID}:(OI)(CI)(RX)");
+        let auth_inherit = format!("*{AUTHENTICATED_USERS_SID}:(OI)(CI)(RX)");
+        run_icacls([
+            program_data_like.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new(&users_inherit),
+            std::ffi::OsStr::new(&auth_inherit),
+        ]);
+
+        // Pre-populate an existing storage tree containing both an already-restricted .key file
+        // and a drifted .key file, plus an explicit BUILTIN\Users ACE on <root>.
+        let root = program_data_like.join("certon");
+        let storage = FileStorage::new(&root);
+        let tight_key = "certificates/acme/example.com/tight.key";
+        let drifted_key = "certificates/acme/example.com/drifted.key";
+        storage.store(tight_key, b"tight-secret-v1").await.unwrap();
+        storage
+            .store(drifted_key, b"drifted-secret-v1")
+            .await
+            .unwrap();
+
+        let tight_path = storage.filename(tight_key).unwrap();
+        let drifted_path = storage.filename(drifted_key).unwrap();
+        let cert_dir = tight_path.parent().unwrap().to_owned();
+
+        run_icacls([
+            root.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new(&users_inherit),
+        ]);
+
+        let service_file = format!("*{service_sid}:F");
+        let system_file = format!("*{SYSTEM_SID}:F");
+        let admins_file = format!("*{ADMINS_SID}:F");
+        run_icacls([
+            tight_path.as_os_str(),
+            std::ffi::OsStr::new("/inheritance:r"),
+            std::ffi::OsStr::new("/grant:r"),
+            std::ffi::OsStr::new(&service_file),
+            std::ffi::OsStr::new(&system_file),
+            std::ffi::OsStr::new(&admins_file),
+        ]);
+        prober.assert_file_denied(&tight_path);
+        prober.assert_file_allowed(&drifted_path);
+
+        // Step 1: Atomically lock <root> FIRST. Between Step 1 and Step 2, the pre-existing
+        // tight.key must remain DENIED (never reset to ProgramDataLike's BUILTIN\Users ACL).
+        apply_protected_root_dacl(&root, &service_sid);
+        assert_restricted_dacl(&root, sddl_scratch.path(), &service_sid, true, false, true);
+        prober.assert_dir_denied(&root);
+        prober.assert_file_denied(&tight_path);
+
+        // Step 2: Reset only descendants ("<root>\*") so existing subdirectories and files
+        // inherit directly from the already-hardened <root>.
+        reset_descendant_acls(&root);
+        assert_restricted_dacl(&root, sddl_scratch.path(), &service_sid, true, false, true);
+        assert_restricted_dacl(
+            &cert_dir,
+            sddl_scratch.path(),
+            &service_sid,
+            false,
+            true,
+            true,
+        );
+        for key_path in [&tight_path, &drifted_path] {
+            assert_restricted_dacl(
+                key_path,
+                sddl_scratch.path(),
+                &service_sid,
+                false,
+                true,
+                false,
+            );
+            prober.assert_file_denied(key_path);
+        }
+        assert_eq!(storage.load(tight_key).await.unwrap(), b"tight-secret-v1");
+        assert_eq!(
+            storage.load(drifted_key).await.unwrap(),
+            b"drifted-secret-v1"
+        );
     }
 }
