@@ -31,7 +31,7 @@ pub(super) fn pause_commit(destination: &Path, stage: Stage) {
     }
 }
 
-struct Release(Option<mpsc::Sender<()>>);
+pub(super) struct Release(Option<mpsc::Sender<()>>);
 impl Drop for Release {
     fn drop(&mut self) {
         if let Some(release) = self.0.take() {
@@ -40,7 +40,7 @@ impl Drop for Release {
     }
 }
 
-fn gate(destination: PathBuf, stage: Stage) -> (mpsc::Receiver<()>, Release) {
+pub(super) fn gate(destination: PathBuf, stage: Stage) -> (mpsc::Receiver<()>, Release) {
     let (entered, receive) = mpsc::channel();
     let (release, wait) = mpsc::channel();
     GATES
