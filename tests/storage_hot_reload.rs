@@ -1637,11 +1637,12 @@ async fn maintenance_and_post_lock_renew_do_not_rollback_due_primary_to_same_iss
         );
     }
 
-    // 2. Succeeding issuer: same-issuer stale (10, 80) leaf in storage is ignored
-    // by both preflight and `do_renew`, CA issues a fresh replacement, and TLS
-    // serves the newly issued leaf.
+    // 2. Succeeding issuer (default fresh-key rotation): same-issuer stale
+    // (10, 80) leaf in storage is ignored by both preflight and `do_renew`, CA
+    // issues a fresh replacement with a newly generated key, and TLS serves the
+    // newly issued leaf.
     {
-        let (due_primary_res, _) =
+        let (due_primary_res, due_leaf) =
             primary_ca.issue_resource(domain, "primary-ca", 7003, None, false, (5, 1));
         let (older_primary_res, older_primary_leaf) =
             primary_ca.issue_resource(domain, "primary-ca", 7002, None, false, (10, 80));
@@ -1701,6 +1702,16 @@ async fn maintenance_and_post_lock_renew_do_not_rollback_due_primary_to_same_iss
                 .await;
         assert_ne!(served_leaf, older_primary_leaf);
         assert_eq!(served_leaf, issued_leaf);
+        let spki = |der: &[u8]| {
+            X509Certificate::from_der(der)
+                .unwrap()
+                .1
+                .public_key()
+                .raw
+                .to_vec()
+        };
+        assert_ne!(spki(&served_leaf), spki(&due_leaf));
+        assert_ne!(spki(&served_leaf), spki(&older_primary_leaf));
     }
 
     // 3. Preserve existing no-op for an identical healthy leaf and retain a newer
@@ -1749,5 +1760,218 @@ async fn maintenance_and_post_lock_renew_do_not_rollback_due_primary_to_same_iss
                 .await;
         assert_ne!(served_after_stale, stale_leaf);
         assert_eq!(served_after_stale, fresh_leaf);
+    }
+}
+
+#[tokio::test]
+async fn reuse_private_keys_preserves_active_serving_key_across_stale_storage_and_rejects_unavailable_key()
+ {
+    certon::install_default_crypto_provider();
+    let primary_ca = Arc::new(CaWithOcsp::new("Key Reuse Stale Storage CA"));
+    let spki = |der: &[u8]| {
+        X509Certificate::from_der(der)
+            .unwrap()
+            .1
+            .public_key()
+            .raw
+            .to_vec()
+    };
+
+    // 1. Managed maintenance with `reuse_private_keys(true)` and stale non-due
+    // (10, 80) storage resource must reuse the active due (5, 1) serving leaf's
+    // private key rather than reverting to the stale predecessor's key.
+    {
+        let domain = "key-reuse-stale-maintenance.example";
+        let (due_primary_res, due_leaf) =
+            primary_ca.issue_resource(domain, "primary-ca", 8003, None, false, (5, 1));
+        let (older_primary_res, older_primary_leaf) =
+            primary_ca.issue_resource(domain, "primary-ca", 8002, None, false, (10, 80));
+        assert_ne!(spki(&due_leaf), spki(&older_primary_leaf));
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(dir.path()));
+        let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
+        store.save("primary-ca", &due_primary_res).await.unwrap();
+
+        let cache = CertCache::new(CacheOptions {
+            renew_check_interval: Duration::from_millis(20),
+            ocsp_check_interval: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        let primary_issuer = Arc::new(IssuingCaIssuer::new(
+            "primary-ca",
+            primary_ca.clone(),
+            false,
+            8100,
+        ));
+        let manager = CertManager::builder()
+            .storage(storage)
+            .certificates(store.clone())
+            .issuers(vec![primary_issuer.clone()])
+            .cache(cache)
+            .reuse_private_keys(true)
+            .disable_ari(true)
+            .ocsp(OcspConfig {
+                disable_stapling: true,
+                ..Default::default()
+            })
+            .build();
+
+        let initial = manager.cache_certificate(domain).await.unwrap();
+        assert!(initial.needs_renewal(1.0 / 3.0));
+        store.save("primary-ca", &older_primary_res).await.unwrap();
+
+        let handle = start_maintenance_managed(&manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if primary_issuer.issue_calls.load(Ordering::SeqCst) >= 1
+                    && let Some(current) = manager.cache.get_by_name(domain).await
+                    && current.hash != initial.hash
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("maintenance with reuse_private_keys(true) must renew active due leaf");
+        handle.shutdown().await;
+
+        assert_eq!(primary_issuer.issue_calls.load(Ordering::SeqCst), 1);
+        let issued_leaf = primary_issuer.issued_leaves.lock().unwrap()[0].clone();
+        let (served_leaf, _) =
+            handshake_leaf_and_ocsp(&manager, std::slice::from_ref(&primary_ca.root_der), domain)
+                .await;
+        assert_ne!(served_leaf, older_primary_leaf);
+        assert_eq!(served_leaf, issued_leaf);
+        assert_eq!(
+            spki(&served_leaf),
+            spki(&due_leaf),
+            "renewal with reuse_private_keys(true) must preserve the active serving public key"
+        );
+        assert_ne!(
+            spki(&served_leaf),
+            spki(&older_primary_leaf),
+            "renewal must not revert to the stale stored certificate's public key"
+        );
+
+        // Verify persisted storage was also healed with the active key + new cert.
+        let healed = store.load("primary-ca", domain).await.unwrap().unwrap();
+        let healed_cert =
+            certon::Certificate::from_pem(&healed.certificate_pem, &healed.private_key_pem)
+                .unwrap();
+        assert_eq!(spki(healed_cert.cert_chain[0].as_ref()), spki(&due_leaf));
+    }
+
+    // 2. Forced renewal (`renew(domain, true)`) and stale-due storage (`(85, 5)`
+    // in storage vs `(5, 1)` active serving leaf in cache) must also reuse the
+    // active serving certificate's key rather than the stale stored resource's key.
+    {
+        let domain = "key-reuse-forced-and-stale-due.example";
+        let (active_res, active_leaf) =
+            primary_ca.issue_resource(domain, "primary-ca", 8005, None, false, (1, 89));
+        let (stale_due_res, stale_due_leaf) =
+            primary_ca.issue_resource(domain, "primary-ca", 8004, None, false, (85, 5));
+        assert_ne!(spki(&active_leaf), spki(&stale_due_leaf));
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(dir.path()));
+        let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
+        store.save("primary-ca", &active_res).await.unwrap();
+
+        let primary_issuer = Arc::new(IssuingCaIssuer::new(
+            "primary-ca",
+            primary_ca.clone(),
+            false,
+            8200,
+        ));
+        let manager = CertManager::builder()
+            .storage(storage)
+            .certificates(store.clone())
+            .issuers(vec![primary_issuer.clone()])
+            .reuse_private_keys(true)
+            .disable_ari(true)
+            .ocsp(OcspConfig {
+                disable_stapling: true,
+                ..Default::default()
+            })
+            .build();
+
+        manager.cache_certificate(domain).await.unwrap();
+        store.save("primary-ca", &stale_due_res).await.unwrap();
+
+        manager.renew(domain, true).await.unwrap();
+        assert_eq!(primary_issuer.issue_calls.load(Ordering::SeqCst), 1);
+        let (served_leaf, _) =
+            handshake_leaf_and_ocsp(&manager, std::slice::from_ref(&primary_ca.root_der), domain)
+                .await;
+        assert_eq!(spki(&served_leaf), spki(&active_leaf));
+        assert_ne!(spki(&served_leaf), spki(&stale_due_leaf));
+    }
+
+    // 3. When storage is stale, `reuse_private_keys(true)` is requested, and the
+    // active cached predecessor has no usable private key material, renewal must
+    // fail with a clear error (0 CA calls) and retain the active cached entry
+    // rather than silently reusing the stale stored key or generating a random key.
+    {
+        let domain = "key-reuse-unavailable-active-key.example";
+        let (due_primary_res, _) =
+            primary_ca.issue_resource(domain, "primary-ca", 8007, None, false, (5, 1));
+        let (older_primary_res, _) =
+            primary_ca.issue_resource(domain, "primary-ca", 8006, None, false, (10, 80));
+        let older_cert = certon::Certificate::from_pem(
+            &older_primary_res.certificate_pem,
+            &older_primary_res.private_key_pem,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::new(dir.path()));
+        let store: Arc<dyn CertStore> = Arc::new(KeyValueCertStore::new(storage.clone()));
+        store.save("primary-ca", &older_primary_res).await.unwrap();
+
+        let cache = CertCache::new(CacheOptions::default());
+        let mut keyless_active = certon::Certificate::from_pem(
+            &due_primary_res.certificate_pem,
+            &due_primary_res.private_key_pem,
+        )
+        .unwrap();
+        keyless_active.managed = true;
+        keyless_active.issuer_key = "primary-ca".to_owned();
+        keyless_active.names = vec![domain.to_owned()];
+        keyless_active.clear_private_key();
+        let active_hash = keyless_active.hash.clone();
+        cache.add(keyless_active).await;
+
+        let primary_issuer = Arc::new(IssuingCaIssuer::new(
+            "primary-ca",
+            primary_ca.clone(),
+            false,
+            8300,
+        ));
+        let manager = CertManager::builder()
+            .storage(storage)
+            .certificates(store)
+            .issuers(vec![primary_issuer.clone()])
+            .cache(cache)
+            .reuse_private_keys(true)
+            .disable_ari(true)
+            .ocsp(OcspConfig {
+                disable_stapling: true,
+                ..Default::default()
+            })
+            .build();
+
+        let err = manager
+            .renew(domain, false)
+            .await
+            .expect_err("missing active key with reuse_private_keys(true) must return an error");
+        assert!(
+            err.to_string().contains("cannot reuse private key"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(primary_issuer.issue_calls.load(Ordering::SeqCst), 0);
+        assert!(manager.cache.get_by_hash(&active_hash).await.is_some());
+        assert!(manager.cache.get_by_hash(&older_cert.hash).await.is_none());
     }
 }
