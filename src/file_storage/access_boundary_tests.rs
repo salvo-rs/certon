@@ -647,8 +647,17 @@ try {
             .to_owned()
     }
 
+    fn matches_service_sddl_alias(raw: &str, service_sid: &str) -> bool {
+        let bytes = raw.as_bytes();
+        (service_sid.ends_with("-500") && matches!(bytes, [b'L' | b'l', b'A' | b'a']))
+            || (service_sid.eq_ignore_ascii_case("S-1-5-19")
+                && matches!(bytes, [b'L' | b'l', b'S' | b's']))
+            || (service_sid.eq_ignore_ascii_case("S-1-5-20")
+                && matches!(bytes, [b'N' | b'n', b'S' | b's']))
+    }
+
     fn canonical_trustee<'a>(raw: &'a str, service_sid: &'a str) -> Option<&'static str> {
-        if raw.eq_ignore_ascii_case(service_sid) {
+        if raw.eq_ignore_ascii_case(service_sid) || matches_service_sddl_alias(raw, service_sid) {
             Some("SERVICE")
         } else if raw.eq_ignore_ascii_case("SY") || raw.eq_ignore_ascii_case(SYSTEM_SID) {
             Some("SYSTEM")
@@ -658,6 +667,38 @@ try {
             Some("ADMINS")
         } else {
             None
+        }
+    }
+
+    #[test]
+    fn canonical_trustee_accepts_rid_500_sddl_alias_only_for_rid_500_service_sid() {
+        let rid_500 = "S-1-5-21-111111111-222222222-333333333-500";
+        let regular = "S-1-5-21-111111111-222222222-333333333-1001";
+        let local_admin_alias = concat!("L", "A");
+        let builtin_admins_alias = concat!("B", "A");
+
+        assert_eq!(
+            canonical_trustee(local_admin_alias, rid_500),
+            Some("SERVICE")
+        );
+        assert_eq!(canonical_trustee(rid_500, rid_500), Some("SERVICE"));
+        assert_eq!(canonical_trustee(local_admin_alias, regular), None);
+        assert_eq!(canonical_trustee(regular, regular), Some("SERVICE"));
+        assert_eq!(
+            canonical_trustee(builtin_admins_alias, rid_500),
+            Some("ADMINS")
+        );
+        assert_eq!(canonical_trustee("SY", rid_500), Some("SYSTEM"));
+        for forbidden in [
+            "BU",
+            "AU",
+            "WD",
+            USERS_SID,
+            AUTHENTICATED_USERS_SID,
+            EVERYONE_SID,
+        ] {
+            assert_eq!(canonical_trustee(forbidden, rid_500), None);
+            assert_eq!(canonical_trustee(forbidden, regular), None);
         }
     }
 
