@@ -407,7 +407,7 @@ async fn external_sources_run_in_order_and_skip_invalid_credentials() {
     .unwrap();
     wrong_cert.names = vec!["external.example.com".into()];
     let mut wrong_key = good_cert.clone();
-    wrong_key.private_key_der = wrong_cert.private_key_der.clone();
+    wrong_key.replace_private_key(wrong_cert.private_key().cloned());
 
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sources = [

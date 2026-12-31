@@ -184,46 +184,91 @@ pub enum CertError {
 /// The top-level error type for the certon library.
 ///
 /// This enum wraps every category-specific error and adds a few
-/// general-purpose variants (`Config`, `Timeout`, `Other`).
-#[derive(Debug, Error)]
+/// general-purpose variants (`Config`, `Timeout`, `Other`, `NoRetry`).
+#[derive(Debug)]
 pub enum Error {
     /// An ACME protocol error.
-    #[error(transparent)]
-    Acme(#[from] AcmeError),
+    Acme(AcmeError),
 
     /// A storage error.
-    #[error(transparent)]
-    Storage(#[from] StorageError),
+    Storage(StorageError),
 
     /// A cryptographic error.
-    #[error(transparent)]
-    Crypto(#[from] CryptoError),
+    Crypto(CryptoError),
 
     /// A certificate validation error.
-    #[error(transparent)]
-    Cert(#[from] CertError),
+    Cert(CertError),
 
     /// A configuration error.
-    #[error("configuration error: {0}")]
     Config(String),
 
     /// An operation timed out.
-    #[error("operation timed out: {0}")]
     Timeout(String),
 
     /// Catch-all for errors that do not fit another variant.
-    #[error("{0}")]
     Other(String),
 
-    /// An error that should not be retried, wrapping the original error
-    /// message. Used to explicitly signal that retrying would be futile.
-    #[error("no retry: {0}")]
-    NoRetry(String),
+    /// An error that should not be retried, wrapping the original error while
+    /// preserving its [`std::error::Error::source`] chain. Used to explicitly
+    /// signal that retrying would be futile.
+    NoRetry(Box<Error>),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Acme(err) => std::fmt::Display::fmt(err, f),
+            Self::Storage(err) => std::fmt::Display::fmt(err, f),
+            Self::Crypto(err) => std::fmt::Display::fmt(err, f),
+            Self::Cert(err) => std::fmt::Display::fmt(err, f),
+            Self::Config(msg) => write!(f, "configuration error: {msg}"),
+            Self::Timeout(msg) => write!(f, "operation timed out: {msg}"),
+            Self::Other(msg) => f.write_str(msg),
+            Self::NoRetry(err) => write!(f, "no retry: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Acme(err) => Some(err),
+            Self::Storage(err) => Some(err),
+            Self::Crypto(err) => Some(err),
+            Self::Cert(err) => Some(err),
+            Self::NoRetry(err) => Some(err.as_ref()),
+            Self::Config(_) | Self::Timeout(_) | Self::Other(_) => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Convenience conversions
 // ---------------------------------------------------------------------------
+
+impl From<AcmeError> for Error {
+    fn from(err: AcmeError) -> Self {
+        Self::Acme(err)
+    }
+}
+
+impl From<StorageError> for Error {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}
+
+impl From<CryptoError> for Error {
+    fn from(err: CryptoError) -> Self {
+        Self::Crypto(err)
+    }
+}
+
+impl From<CertError> for Error {
+    fn from(err: CertError) -> Self {
+        Self::Cert(err)
+    }
+}
 
 impl From<std::io::Error> for Error {
     fn from(err: std::io::Error) -> Self {

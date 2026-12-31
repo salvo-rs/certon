@@ -445,7 +445,7 @@ impl CertificateSelector for Selector {
         assert_eq!(choices.len(), if ed25519 { 1 } else { 2 });
         for cert in choices {
             assert_eq!(
-                cert.private_key_der.as_ref().unwrap().as_ptr() as usize,
+                cert.private_key_der().unwrap().secret_der().as_ptr() as usize,
                 self.pointers[&cert.hash],
                 "selector must borrow cached bytes, not deep clones"
             );
@@ -496,7 +496,7 @@ async fn custom_selection_receives_real_hello_and_only_shared_compatible_candida
     for cert in [old, fresh, ed25519] {
         pointers.insert(
             cert.hash.clone(),
-            cert.private_key_der.as_ref().unwrap().as_ptr() as usize,
+            cert.private_key_der().unwrap().secret_der().as_ptr() as usize,
         );
         cache.add(cert).await;
     }

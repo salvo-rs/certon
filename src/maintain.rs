@@ -2285,7 +2285,7 @@ mod tests {
 
     use super::*;
     use crate::cache::CacheOptions;
-    use crate::certificates::{Certificate, PrivateKeyKind};
+    use crate::certificates::Certificate;
 
     #[test]
     fn cleanup_retention_deadlines_are_strict_and_preserve_overflow() {
@@ -3000,21 +3000,15 @@ mod tests {
     /// Helper: build a minimal managed test certificate.
     fn make_managed_cert(names: &[&str], hash: &str, days_remaining: i64) -> Certificate {
         let now = Timestamp::now();
-        Certificate {
-            cert_chain: Vec::new(),
-            private_key_der: None,
-            private_key_kind: PrivateKeyKind::None,
-            names: names.iter().map(|n| n.to_string()).collect(),
-            tags: Vec::new(),
-            managed: true,
-            issuer_key: String::new(),
-            hash: hash.to_string(),
-            ocsp_response: None,
-            ocsp_status: None,
-            not_after: now + SignedDuration::from_hours(days_remaining * 24),
-            not_before: now - SignedDuration::from_hours((90 - days_remaining) * 24),
-            ari: None,
-        }
+        let mut cert = Certificate::without_private_key(
+            Vec::new(),
+            names.iter().map(|n| n.to_string()).collect(),
+            hash.to_string(),
+            now - SignedDuration::from_hours((90 - days_remaining) * 24),
+            now + SignedDuration::from_hours(days_remaining * 24),
+        );
+        cert.managed = true;
+        cert
     }
 
     #[test]

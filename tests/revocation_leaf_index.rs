@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use certon::cache::{CacheEvent, CacheOptions, SubjectIssuer};
 use certon::{CertCache, CertManager, Certificate, Error, FileStorage, Storage};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::CertificateDer;
 
 const DOMAIN: &str = "leaf-index.example.com";
 
@@ -434,10 +434,7 @@ async fn concurrent_republication_and_quarantine_cannot_restore_any_chain_of_the
                         let result = cache
                             .cache_unmanaged_certified_key(
                                 identity.without_root.cert_chain.clone(),
-                                PrivatePkcs8KeyDer::from(
-                                    identity.without_root.private_key_der.clone().unwrap(),
-                                )
-                                .into(),
+                                identity.without_root.clone_private_key_der_owned().unwrap(),
                                 Vec::new(),
                             )
                             .await;

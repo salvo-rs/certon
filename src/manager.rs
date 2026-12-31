@@ -2455,36 +2455,11 @@ impl CertManager {
 
         let cert_chain = cert.cert_chain.clone();
 
-        let pk_bytes = cert.private_key_der.as_ref().ok_or_else(|| {
+        // rustls client authentication APIs take ownership of `PrivateKeyDer<'static>`
+        // (which itself zeroizes its buffer on drop).
+        let pk_der = cert.clone_private_key_der_owned().ok_or_else(|| {
             Error::Config(format!("certificate for '{domain}' has no private key"))
         })?;
-
-        if pk_bytes.is_empty() {
-            return Err(Error::Config(format!(
-                "certificate for '{domain}' has empty private key bytes"
-            )));
-        }
-
-        use rustls::pki_types::{
-            PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
-        };
-
-        use crate::certificates::PrivateKeyKind;
-
-        let pk_der = match cert.private_key_kind {
-            PrivateKeyKind::Pkcs8 => {
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pk_bytes.clone()))
-            }
-            PrivateKeyKind::Pkcs1 => {
-                PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(pk_bytes.clone()))
-            }
-            PrivateKeyKind::Sec1 => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(pk_bytes.clone())),
-            PrivateKeyKind::None => {
-                return Err(Error::Config(format!(
-                    "certificate for '{domain}' has unknown private key kind"
-                )));
-            }
-        };
 
         Ok((cert_chain, pk_der))
     }

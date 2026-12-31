@@ -19,9 +19,12 @@
 
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+};
 use x509_parser::prelude::*;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -30,15 +33,10 @@ use crate::error::{CertError, CryptoError, Result};
 use crate::ocsp::OcspStatus;
 
 // ---------------------------------------------------------------------------
-// PrivateKeyKind
+// PrivateKeyKind & CertificatePrivateKey
 // ---------------------------------------------------------------------------
 
-/// Indicates which variant of [`PrivateKeyDer`] the stored raw bytes represent.
-///
-/// Because [`PrivateKeyDer`] does not implement `Clone`, `Certificate` stores
-/// the private key as plain `Vec<u8>` bytes and uses this enum to record which
-/// PEM/DER format the bytes correspond to, so the correct [`PrivateKeyDer`]
-/// variant can be reconstructed when needed (e.g. for TLS configuration).
+/// Indicates which DER format a certificate private key uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivateKeyKind {
     /// PKCS#8 format (PEM tag `PRIVATE KEY`).
@@ -47,8 +45,233 @@ pub enum PrivateKeyKind {
     Pkcs1,
     /// SEC 1 EC format (PEM tag `EC PRIVATE KEY`).
     Sec1,
-    /// No private key is present (the certificate was loaded without one).
-    None,
+}
+
+enum PrivateKeyInner {
+    Pkcs8(Zeroizing<Vec<u8>>),
+    Pkcs1(Zeroizing<Vec<u8>>),
+    Sec1(Zeroizing<Vec<u8>>),
+}
+
+impl PrivateKeyInner {
+    fn kind(&self) -> PrivateKeyKind {
+        match self {
+            Self::Pkcs8(_) => PrivateKeyKind::Pkcs8,
+            Self::Pkcs1(_) => PrivateKeyKind::Pkcs1,
+            Self::Sec1(_) => PrivateKeyKind::Sec1,
+        }
+    }
+
+    #[cfg(test)]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Pkcs8(der) | Self::Pkcs1(der) | Self::Sec1(der) => der.as_slice(),
+        }
+    }
+
+    fn as_der(&self) -> PrivateKeyDer<'_> {
+        match self {
+            Self::Pkcs8(der) => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.as_slice())),
+            Self::Pkcs1(der) => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der.as_slice())),
+            Self::Sec1(der) => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der.as_slice())),
+        }
+    }
+
+    fn to_owned_der(&self) -> PrivateKeyDer<'static> {
+        match self {
+            Self::Pkcs8(der) => {
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.as_slice().to_vec()))
+            }
+            Self::Pkcs1(der) => {
+                PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der.as_slice().to_vec()))
+            }
+            Self::Sec1(der) => {
+                PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der.as_slice().to_vec()))
+            }
+        }
+    }
+}
+
+impl Zeroize for PrivateKeyInner {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Pkcs8(der) | Self::Pkcs1(der) | Self::Sec1(der) => der.zeroize(),
+        }
+    }
+}
+
+struct PrivateKeyMaterial {
+    inner: PrivateKeyInner,
+    #[cfg(test)]
+    on_zeroize: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl PrivateKeyMaterial {
+    fn zeroize_in_place(&mut self) {
+        #[cfg(test)]
+        let had_secret = !self.inner.as_bytes().is_empty();
+        self.inner.zeroize();
+        #[cfg(test)]
+        if had_secret && let Some(observer) = self.on_zeroize.take() {
+            observer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Zeroize for PrivateKeyMaterial {
+    fn zeroize(&mut self) {
+        self.zeroize_in_place();
+    }
+}
+
+impl Drop for PrivateKeyMaterial {
+    fn drop(&mut self) {
+        self.zeroize_in_place();
+    }
+}
+
+/// Non-empty, format-tagged, reference-counted, zeroize-on-drop private key
+/// DER storage attached to a [`Certificate`].
+///
+/// Construction guarantees that the stored DER buffer is non-empty and paired
+/// with a supported [`PrivateKeyKind`], zeroizing rejected buffers on error.
+/// `CertificatePrivateKey` does not parse or cryptographically validate the
+/// ASN.1 key bytes itself; parsing and key validation happen at explicit
+/// lifecycle boundaries:
+///
+/// - PEM decoding and key format-tag detection in [`Certificate::from_pem`] and
+///   [`Certificate::from_pem_files`];
+/// - cryptographic signing-key parsing when building a TLS `CertifiedKey` in
+///   [`crate::handshake::cert_to_certified_key`] (via [`crate::handshake::signing_key_from_der`]);
+/// - leaf public-key correspondence verification during managed certificate admission in
+///   `CertManager::validate_managed_certificate`.
+///
+/// Cloning a [`Certificate`] or [`CertificatePrivateKey`] shares the
+/// underlying handle without copying key bytes on the heap, and dropping the
+/// last holder automatically zeroizes the key buffer.
+#[derive(Clone)]
+pub struct CertificatePrivateKey(Arc<PrivateKeyMaterial>);
+
+impl CertificatePrivateKey {
+    /// Construct non-empty, format-tagged private key storage from a
+    /// [`PrivateKeyKind`] and owned DER bytes.
+    ///
+    /// This constructor checks only that `der` is non-empty; ASN.1 and
+    /// cryptographic key parsing occur later when building a TLS signing key
+    /// (see [`crate::handshake::cert_to_certified_key`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::InvalidKey`] if `der` is empty. Any rejected
+    /// buffer is zeroized before returning.
+    pub fn try_new(kind: PrivateKeyKind, der: Vec<u8>) -> Result<Self> {
+        Self::try_from_zeroizing(
+            kind,
+            Zeroizing::new(der),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    /// Construct non-empty, format-tagged private key storage from a
+    /// [`PrivateKeyDer`].
+    ///
+    /// This constructor checks that `key` uses a supported [`PrivateKeyDer`]
+    /// variant (`Pkcs8`, `Pkcs1`, or `Sec1`) and contains non-empty bytes;
+    /// ASN.1 and cryptographic key parsing occur later when building a TLS
+    /// signing key (see [`crate::handshake::cert_to_certified_key`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::InvalidKey`] if the key bytes are empty or if
+    /// `key` uses an unsupported [`PrivateKeyDer`] variant.
+    pub fn from_der(key: PrivateKeyDer<'_>) -> Result<Self> {
+        let (kind, bytes) = match &key {
+            PrivateKeyDer::Pkcs8(der) => (PrivateKeyKind::Pkcs8, der.secret_pkcs8_der()),
+            PrivateKeyDer::Pkcs1(der) => (PrivateKeyKind::Pkcs1, der.secret_pkcs1_der()),
+            PrivateKeyDer::Sec1(der) => (PrivateKeyKind::Sec1, der.secret_sec1_der()),
+            _ => {
+                return Err(
+                    CryptoError::InvalidKey("unsupported private key DER format".into()).into(),
+                );
+            }
+        };
+        if bytes.is_empty() {
+            return Err(CryptoError::InvalidKey("private key bytes are empty".into()).into());
+        }
+        Self::try_new(kind, bytes.to_vec())
+    }
+
+    fn try_from_zeroizing(
+        kind: PrivateKeyKind,
+        mut der: Zeroizing<Vec<u8>>,
+        #[cfg(test)] on_zeroize: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Result<Self> {
+        if der.is_empty() {
+            der.zeroize();
+            #[cfg(test)]
+            if let Some(observer) = on_zeroize {
+                observer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Err(CryptoError::InvalidKey("private key bytes are empty".into()).into());
+        }
+        let inner = match kind {
+            PrivateKeyKind::Pkcs8 => PrivateKeyInner::Pkcs8(der),
+            PrivateKeyKind::Pkcs1 => PrivateKeyInner::Pkcs1(der),
+            PrivateKeyKind::Sec1 => PrivateKeyInner::Sec1(der),
+        };
+        Ok(Self(Arc::new(PrivateKeyMaterial {
+            inner,
+            #[cfg(test)]
+            on_zeroize,
+        })))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_new_observed(
+        kind: PrivateKeyKind,
+        der: Vec<u8>,
+        observer: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<Self> {
+        Self::try_from_zeroizing(kind, Zeroizing::new(der), Some(observer))
+    }
+
+    /// Returns the DER format of this private key.
+    pub fn kind(&self) -> PrivateKeyKind {
+        self.0.inner.kind()
+    }
+
+    /// Borrow this key as a [`PrivateKeyDer`] without allocating or copying
+    /// secret bytes.
+    pub fn as_der(&self) -> PrivateKeyDer<'_> {
+        self.0.inner.as_der()
+    }
+
+    /// Create an owned `'static` [`PrivateKeyDer`] copy for APIs that require
+    /// ownership (such as rustls client configuration builders).
+    ///
+    /// Note: [`rustls::pki_types::PrivateKeyDer`] zeroizes its owned secret
+    /// buffer automatically when dropped.
+    pub fn to_owned_der(&self) -> PrivateKeyDer<'static> {
+        self.0.inner.to_owned_der()
+    }
+}
+
+impl PartialEq for CertificatePrivateKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.as_der() == other.as_der()
+    }
+}
+
+impl Eq for CertificatePrivateKey {}
+
+impl std::fmt::Debug for CertificatePrivateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertificatePrivateKey")
+            .field("kind", &self.kind())
+            .field("der", &"[REDACTED]")
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -89,13 +312,9 @@ pub struct Certificate {
     /// The first entry is the leaf certificate.
     pub cert_chain: Vec<CertificateDer<'static>>,
 
-    /// The raw DER bytes of the private key, together with a tag indicating
-    /// its format (`Pkcs1`, `Pkcs8`, or `Sec1`). Stored as raw bytes so that
-    /// `Certificate` does not require `PrivateKeyDer: Clone`.
-    pub private_key_der: Option<Vec<u8>>,
-
-    /// Which variant of [`PrivateKeyDer`] the stored bytes represent.
-    pub private_key_kind: PrivateKeyKind,
+    /// Non-empty, format-tagged, reference-counted, zeroize-on-drop private
+    /// key DER storage, or `None` when the certificate is metadata-only.
+    private_key: Option<CertificatePrivateKey>,
 
     /// Subject names extracted from the leaf certificate (CN + SANs),
     /// lower-cased.
@@ -141,7 +360,7 @@ pub struct Certificate {
 
 impl Zeroize for Certificate {
     fn zeroize(&mut self) {
-        self.private_key_der.zeroize();
+        self.clear_private_key();
     }
 }
 
@@ -155,17 +374,118 @@ impl std::fmt::Debug for Certificate {
             .field("tags", &self.tags)
             .field("not_before", &self.not_before)
             .field("not_after", &self.not_after)
-            .field(
-                "private_key_der",
-                &self.private_key_der.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("private_key_kind", &self.private_key_kind)
+            .field("private_key", &self.private_key)
             .field("ocsp_status", &self.ocsp_status)
             .finish_non_exhaustive()
     }
 }
 
 impl Certificate {
+    /// Construct a metadata-only [`Certificate`] without private key material
+    /// or X.509 DER parsing.
+    ///
+    /// Use [`Certificate::from_pem`] or [`Certificate::from_der`] when loading
+    /// X.509 certificates for TLS serving.
+    pub fn without_private_key(
+        cert_chain: Vec<CertificateDer<'static>>,
+        names: Vec<String>,
+        hash: String,
+        not_before: Timestamp,
+        not_after: Timestamp,
+    ) -> Self {
+        Self {
+            cert_chain,
+            private_key: None,
+            names,
+            tags: Vec::new(),
+            managed: false,
+            issuer_key: String::new(),
+            hash,
+            ocsp_response: None,
+            ocsp_status: None,
+            not_after,
+            not_before,
+            ari: None,
+        }
+    }
+
+    /// Returns `true` if private key material is attached to this certificate.
+    pub fn has_private_key(&self) -> bool {
+        self.private_key.is_some()
+    }
+
+    /// Returns a reference to the stored [`CertificatePrivateKey`], if present.
+    pub fn private_key(&self) -> Option<&CertificatePrivateKey> {
+        self.private_key.as_ref()
+    }
+
+    /// Returns the DER format of the attached private key, or `None` if no
+    /// private key is present.
+    pub fn private_key_kind(&self) -> Option<PrivateKeyKind> {
+        self.private_key.as_ref().map(CertificatePrivateKey::kind)
+    }
+
+    /// Borrow the private key as a [`PrivateKeyDer`] without allocating or
+    /// copying secret bytes.
+    pub fn private_key_der(&self) -> Option<PrivateKeyDer<'_>> {
+        self.private_key.as_ref().map(CertificatePrivateKey::as_der)
+    }
+
+    /// Create an owned `'static` [`PrivateKeyDer`] copy for APIs that require
+    /// ownership (such as rustls client configuration builders).
+    ///
+    /// Prefer [`Certificate::private_key_der`] whenever a borrowed key suffices.
+    /// Note that [`rustls::pki_types::PrivateKeyDer`] zeroizes its owned buffer
+    /// automatically when dropped.
+    pub fn clone_private_key_der_owned(&self) -> Option<PrivateKeyDer<'static>> {
+        self.private_key
+            .as_ref()
+            .map(CertificatePrivateKey::to_owned_der)
+    }
+
+    /// Replace (or clear) the private key stored on this certificate after
+    /// checking that `key` uses a supported [`PrivateKeyDer`] format and
+    /// contains non-empty bytes.
+    ///
+    /// Does not parse the ASN.1 key structure; cryptographic key parsing occurs
+    /// when converting the certificate into a TLS signing key (see
+    /// [`crate::handshake::cert_to_certified_key`]). If `key` is rejected (for
+    /// example empty DER bytes or an unsupported variant), the existing private
+    /// key on `self` is left unchanged and an error is returned. When replacing
+    /// an existing uniquely owned key, the old key material is zeroized
+    /// immediately.
+    pub fn set_private_key(&mut self, key: Option<PrivateKeyDer<'_>>) -> Result<()> {
+        let next = key.map(CertificatePrivateKey::from_der).transpose()?;
+        self.clear_private_key();
+        self.private_key = next;
+        Ok(())
+    }
+
+    /// Replace the stored [`CertificatePrivateKey`] handle directly without
+    /// copying key bytes, returning the previous handle if present.
+    pub fn replace_private_key(
+        &mut self,
+        key: Option<CertificatePrivateKey>,
+    ) -> Option<CertificatePrivateKey> {
+        std::mem::replace(&mut self.private_key, key)
+    }
+
+    /// Remove and return the stored [`CertificatePrivateKey`] handle without
+    /// copying key bytes.
+    pub fn take_private_key(&mut self) -> Option<CertificatePrivateKey> {
+        self.private_key.take()
+    }
+
+    /// Clear the private key from this certificate, zeroizing the underlying
+    /// buffer immediately if this [`Certificate`] is the sole holder.
+    pub fn clear_private_key(&mut self) {
+        if let Some(mut key) = self.private_key.take() {
+            if let Some(material) = Arc::get_mut(&mut key.0) {
+                material.zeroize();
+            }
+            drop(key);
+        }
+    }
     /// Returns `true` if the certificate struct has no certificate data.
     pub fn is_empty(&self) -> bool {
         self.cert_chain.is_empty()
@@ -293,42 +613,10 @@ impl Certificate {
             .into());
         }
 
-        // Parse the private key from PEM.
+        // Decode the private key PEM block into non-empty, format-tagged zeroizing storage.
         let private_key = parse_private_key_from_pem(key_pem_str)?;
 
-        // Parse the leaf certificate to extract metadata.
-        let leaf_der = cert_ders[0].as_ref();
-        let (_, leaf) = X509Certificate::from_der(leaf_der).map_err(|e| {
-            CryptoError::InvalidCertificate(format!("failed to parse leaf certificate: {e}"))
-        })?;
-
-        // Extract subject names (CN + SANs).
-        let names = extract_names(&leaf)?;
-
-        // Extract validity period.
-        let not_before = asn1_time_to_timestamp(leaf.validity().not_before)?;
-        let not_after = asn1_time_to_timestamp(leaf.validity().not_after)?;
-
-        // Compute hash of the entire chain.
-        let hash = hash_certificate_chain(&cert_ders);
-
-        let (pk_der, pk_kind) = private_key_to_raw(private_key);
-
-        Ok(Certificate {
-            cert_chain: cert_ders,
-            private_key_der: Some(pk_der),
-            private_key_kind: pk_kind,
-            names,
-            tags: Vec::new(),
-            managed: false,
-            issuer_key: String::new(),
-            hash,
-            ocsp_response: None,
-            ocsp_status: None,
-            not_after,
-            not_before,
-            ari: None,
-        })
+        Self::from_der_with_stored_key(cert_ders, Some(private_key))
     }
 
     /// Create a [`Certificate`] from PEM file paths (cert file + key file).
@@ -381,7 +669,17 @@ impl Certificate {
     /// bytes and metadata are already available.
     pub fn from_der(
         cert_chain: Vec<CertificateDer<'static>>,
-        private_key: Option<PrivateKeyDer<'static>>,
+        private_key: Option<PrivateKeyDer<'_>>,
+    ) -> Result<Self> {
+        let private_key = private_key
+            .map(CertificatePrivateKey::from_der)
+            .transpose()?;
+        Self::from_der_with_stored_key(cert_chain, private_key)
+    }
+
+    fn from_der_with_stored_key(
+        cert_chain: Vec<CertificateDer<'static>>,
+        private_key: Option<CertificatePrivateKey>,
     ) -> Result<Self> {
         if cert_chain.is_empty() {
             return Err(
@@ -399,18 +697,9 @@ impl Certificate {
         let not_after = asn1_time_to_timestamp(leaf.validity().not_after)?;
         let hash = hash_certificate_chain(&cert_chain);
 
-        let (pk_der, pk_kind) = match private_key {
-            Some(pk) => {
-                let (der, kind) = private_key_to_raw(pk);
-                (Some(der), kind)
-            }
-            None => (None, PrivateKeyKind::None),
-        };
-
         Ok(Certificate {
             cert_chain,
-            private_key_der: pk_der,
-            private_key_kind: pk_kind,
+            private_key,
             names,
             tags: Vec::new(),
             managed: false,
@@ -790,16 +1079,6 @@ pub fn match_wildcard(subject: &str, wildcard: &str) -> bool {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Convert a [`PrivateKeyDer`] into raw bytes and a [`PrivateKeyKind`] tag.
-fn private_key_to_raw(pk: PrivateKeyDer<'static>) -> (Vec<u8>, PrivateKeyKind) {
-    match pk {
-        PrivateKeyDer::Pkcs8(der) => (der.secret_pkcs8_der().to_vec(), PrivateKeyKind::Pkcs8),
-        PrivateKeyDer::Pkcs1(der) => (der.secret_pkcs1_der().to_vec(), PrivateKeyKind::Pkcs1),
-        PrivateKeyDer::Sec1(der) => (der.secret_sec1_der().to_vec(), PrivateKeyKind::Sec1),
-        _ => (Vec::new(), PrivateKeyKind::None),
-    }
-}
-
 /// Parse all `CERTIFICATE` PEM blocks from a PEM bundle and return them as
 /// owned `CertificateDer` values.
 fn parse_cert_chain_from_pem(pem_str: &str) -> Result<Vec<CertificateDer<'static>>> {
@@ -821,39 +1100,52 @@ fn parse_cert_chain_from_pem(pem_str: &str) -> Result<Vec<CertificateDer<'static
     Ok(certs)
 }
 
-/// Parse a private key from PEM data, returning a [`PrivateKeyDer`].
+/// Decode a private key PEM block into non-empty, format-tagged zeroizing key storage.
 ///
 /// Recognises `PRIVATE KEY` (PKCS#8), `RSA PRIVATE KEY` (PKCS#1), and
 /// `EC PRIVATE KEY` (SEC 1) tags.
-fn parse_private_key_from_pem(pem_str: &str) -> Result<PrivateKeyDer<'static>> {
+fn parse_private_key_from_pem(pem_str: &str) -> Result<CertificatePrivateKey> {
+    parse_private_key_from_pem_inner(
+        pem_str,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn parse_private_key_from_pem_inner(
+    pem_str: &str,
+    #[cfg(test)] on_zeroize: Option<Arc<std::sync::atomic::AtomicUsize>>,
+) -> Result<CertificatePrivateKey> {
     let parsed = ::pem::parse(pem_str)
         .map_err(|e| CryptoError::InvalidKey(format!("failed to parse key PEM: {e}")))?;
 
     let tag = parsed.tag().to_owned();
-    let mut der = parsed.into_contents();
+    let mut der = Zeroizing::new(parsed.into_contents());
 
-    match tag.as_str() {
-        "PRIVATE KEY" | "ED25519 PRIVATE KEY" => {
-            Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
-        }
-        "RSA PRIVATE KEY" => Ok(PrivateKeyDer::Pkcs1(
-            rustls::pki_types::PrivatePkcs1KeyDer::from(der),
-        )),
-        "EC PRIVATE KEY" => Ok(PrivateKeyDer::Sec1(
-            rustls::pki_types::PrivateSec1KeyDer::from(der),
-        )),
-        other if other.ends_with("PRIVATE KEY") => {
-            // Fallback: try PKCS#8.
-            Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
-        }
+    let kind = match tag.as_str() {
+        "PRIVATE KEY" | "ED25519 PRIVATE KEY" => PrivateKeyKind::Pkcs8,
+        "RSA PRIVATE KEY" => PrivateKeyKind::Pkcs1,
+        "EC PRIVATE KEY" => PrivateKeyKind::Sec1,
+        other if other.ends_with("PRIVATE KEY") => PrivateKeyKind::Pkcs8,
         _ => {
             der.zeroize();
-            Err(
-                CryptoError::InvalidKey(format!("unsupported PEM tag for private key: {tag}"))
-                    .into(),
-            )
+            #[cfg(test)]
+            if let Some(observer) = on_zeroize {
+                observer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Err(CryptoError::InvalidKey(format!(
+                "unsupported PEM tag for private key: {tag}"
+            ))
+            .into());
         }
-    }
+    };
+
+    CertificatePrivateKey::try_from_zeroizing(
+        kind,
+        der,
+        #[cfg(test)]
+        on_zeroize,
+    )
 }
 
 /// Extract subject names from an X.509 certificate.
@@ -1307,10 +1599,38 @@ mod tests {
             generated.signing_key.serialize_pem().as_bytes(),
         )
         .unwrap();
-        cert.private_key_der = Some(vec![222, 173, 190, 239, 222, 173]);
-        let debug = format!("{cert:?}");
-        assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains("[222, 173, 190, 239, 222, 173]"));
+        // Force a certificate hash containing both decimal ("222") and hex
+        // ("deadbeef") substrings of the private-key marker bytes so redaction
+        // assertions stay deterministic even when unrelated public fields
+        // collide with individual byte digits.
+        cert.hash = "0123456789abcdef452222ccdeadbeef".to_owned();
+        let marker = [222u8, 173, 190, 239, 222, 173];
+        cert.set_private_key(Some(PrivatePkcs8KeyDer::from(&marker[..]).into()))
+            .unwrap();
+
+        let key_debug = format!("{:?}", cert.private_key().unwrap());
+        assert_eq!(
+            key_debug,
+            r#"CertificatePrivateKey { kind: Pkcs8, der: "[REDACTED]" }"#
+        );
+        for token in ["222", "173", "190", "239", "deadbeef"] {
+            assert!(!key_debug.contains(token), "{key_debug}");
+        }
+
+        let cert_debug = format!("{cert:?}");
+        assert!(
+            cert_debug.contains(r#"hash: "0123456789abcdef452222ccdeadbeef""#),
+            "{cert_debug}"
+        );
+        assert!(
+            cert_debug.contains(
+                r#"private_key: Some(CertificatePrivateKey { kind: Pkcs8, der: "[REDACTED]" })"#
+            ),
+            "{cert_debug}"
+        );
+        for leaked_marker in ["222, 173", "173, 190", "190, 239", "239, 222", "[222"] {
+            assert!(!cert_debug.contains(leaked_marker), "{cert_debug}");
+        }
     }
 
     #[tokio::test]
@@ -1370,7 +1690,7 @@ mod tests {
                 .into_bytes(),
             private_key_pem: ::pem::encode(&::pem::Pem::new(
                 "PRIVATE KEY",
-                cert.private_key_der.clone().unwrap(),
+                cert.private_key_der().unwrap().secret_der(),
             ))
             .into_bytes(),
             issuer_key: "test-ca".into(),
@@ -1421,7 +1741,7 @@ mod tests {
                     .into_bytes(),
                 private_key_pem: ::pem::encode(&::pem::Pem::new(
                     "PRIVATE KEY",
-                    cert.private_key_der.clone().unwrap(),
+                    cert.private_key_der().unwrap().secret_der(),
                 ))
                 .into_bytes(),
                 issuer_key: "test-ca".into(),
@@ -1505,5 +1825,240 @@ mod tests {
                 assert!(cache.get_by_hash(&cert.hash).await.is_none());
             }
         }
+    }
+
+    #[test]
+    fn private_key_zero_copy_borrow_and_clone_share_single_buffer() {
+        let generated = rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
+        let cert = Certificate::from_pem(
+            generated.cert.pem().as_bytes(),
+            generated.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        assert!(cert.has_private_key());
+        assert_eq!(cert.private_key_kind(), Some(PrivateKeyKind::Pkcs8));
+
+        let ptr_first = cert.private_key_der().unwrap().secret_der().as_ptr();
+        let ptr_second = cert.private_key_der().unwrap().secret_der().as_ptr();
+        assert_eq!(
+            ptr_first, ptr_second,
+            "borrowing private_key_der must not reallocate"
+        );
+
+        let cloned = cert.clone();
+        let ptr_cloned = cloned.private_key_der().unwrap().secret_der().as_ptr();
+        assert_eq!(
+            ptr_first, ptr_cloned,
+            "Certificate::clone must share the key handle without copying key bytes"
+        );
+
+        let owned = cert.clone_private_key_der_owned().unwrap();
+        assert_eq!(
+            owned.secret_der(),
+            cert.private_key_der().unwrap().secret_der()
+        );
+        assert_ne!(
+            owned.secret_der().as_ptr(),
+            ptr_first,
+            "explicit owned conversion must allocate an independent owned buffer"
+        );
+    }
+
+    #[test]
+    fn private_key_observer_tracks_drop_clone_replace_take_zeroize_and_failed_construction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Failed construction with empty DER bytes zeroizes immediately.
+        let empty_obs = Arc::new(AtomicUsize::new(0));
+        assert!(
+            CertificatePrivateKey::try_new_observed(
+                PrivateKeyKind::Pkcs8,
+                Vec::new(),
+                Arc::clone(&empty_obs),
+            )
+            .is_err()
+        );
+        assert_eq!(empty_obs.load(Ordering::SeqCst), 1);
+
+        // 2. Failed PEM parse with unsupported tag zeroizes decoded secret bytes.
+        let bad_pem_obs = Arc::new(AtomicUsize::new(0));
+        let bad_pem = ::pem::encode(&::pem::Pem::new("PUBLIC KEY", vec![0xaa, 0xbb, 0xcc]));
+        assert!(
+            parse_private_key_from_pem_inner(&bad_pem, Some(Arc::clone(&bad_pem_obs))).is_err()
+        );
+        assert_eq!(bad_pem_obs.load(Ordering::SeqCst), 1);
+
+        // 3. Failed Certificate::from_der_with_stored_key drops & zeroizes key immediately.
+        for bad_chain in [Vec::new(), vec![CertificateDer::from(vec![0xff, 0x00])]] {
+            let chain_obs = Arc::new(AtomicUsize::new(0));
+            let key = CertificatePrivateKey::try_new_observed(
+                PrivateKeyKind::Sec1,
+                vec![1, 2, 3, 4],
+                Arc::clone(&chain_obs),
+            )
+            .unwrap();
+            assert_eq!(chain_obs.load(Ordering::SeqCst), 0);
+            assert!(Certificate::from_der_with_stored_key(bad_chain, Some(key)).is_err());
+            assert_eq!(chain_obs.load(Ordering::SeqCst), 1);
+        }
+
+        // 4. Clone shares key material and zeroizes only when the LAST holder drops.
+        let generated = rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
+        let base_cert = Certificate::from_pem(
+            generated.cert.pem().as_bytes(),
+            generated.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+
+        let clone_obs = Arc::new(AtomicUsize::new(0));
+        let observed_key = CertificatePrivateKey::try_new_observed(
+            PrivateKeyKind::Pkcs8,
+            vec![9, 8, 7, 6],
+            Arc::clone(&clone_obs),
+        )
+        .unwrap();
+        let mut c0 = base_cert.clone();
+        c0.replace_private_key(Some(observed_key));
+        let c1 = c0.clone();
+        let c2 = c1.clone();
+        drop(c0);
+        assert_eq!(clone_obs.load(Ordering::SeqCst), 0);
+        drop(c1);
+        assert_eq!(clone_obs.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.private_key_der().unwrap().secret_der(), &[9, 8, 7, 6]);
+        drop(c2);
+        assert_eq!(clone_obs.load(Ordering::SeqCst), 1);
+
+        // 5. Replacement zeroizes old key immediately; failed set_private_key preserves it.
+        let replace_obs_a = Arc::new(AtomicUsize::new(0));
+        let replace_obs_b = Arc::new(AtomicUsize::new(0));
+        let mut cert = base_cert.clone();
+        cert.replace_private_key(Some(
+            CertificatePrivateKey::try_new_observed(
+                PrivateKeyKind::Pkcs8,
+                vec![10, 20, 30],
+                Arc::clone(&replace_obs_a),
+            )
+            .unwrap(),
+        ));
+        assert!(
+            cert.set_private_key(Some(PrivatePkcs8KeyDer::from(&[][..]).into()))
+                .is_err()
+        );
+        assert_eq!(
+            replace_obs_a.load(Ordering::SeqCst),
+            0,
+            "failed set_private_key must leave existing key intact"
+        );
+        assert_eq!(cert.private_key_der().unwrap().secret_der(), &[10, 20, 30]);
+
+        cert.replace_private_key(Some(
+            CertificatePrivateKey::try_new_observed(
+                PrivateKeyKind::Pkcs1,
+                vec![40, 50],
+                Arc::clone(&replace_obs_b),
+            )
+            .unwrap(),
+        ));
+        assert_eq!(replace_obs_a.load(Ordering::SeqCst), 1);
+        assert_eq!(replace_obs_b.load(Ordering::SeqCst), 0);
+        drop(cert);
+        assert_eq!(replace_obs_b.load(Ordering::SeqCst), 1);
+
+        // 6. take_private_key moves without zeroizing until final holder drops.
+        let take_obs = Arc::new(AtomicUsize::new(0));
+        let mut source = base_cert.clone();
+        source.replace_private_key(Some(
+            CertificatePrivateKey::try_new_observed(
+                PrivateKeyKind::Sec1,
+                vec![77, 88],
+                Arc::clone(&take_obs),
+            )
+            .unwrap(),
+        ));
+        let taken = source.take_private_key();
+        assert!(!source.has_private_key());
+        assert_eq!(take_obs.load(Ordering::SeqCst), 0);
+        let mut target = Certificate::without_private_key(
+            Vec::new(),
+            vec!["example.com".into()],
+            "h".into(),
+            source.not_before,
+            source.not_after,
+        );
+        target.replace_private_key(taken);
+        drop(source);
+        assert_eq!(take_obs.load(Ordering::SeqCst), 0);
+        drop(target);
+        assert_eq!(take_obs.load(Ordering::SeqCst), 1);
+
+        // 7. Zeroize::zeroize / clear_private_key zeroizes immediately in-place once.
+        let zeroize_obs = Arc::new(AtomicUsize::new(0));
+        let mut zcert = base_cert;
+        zcert.replace_private_key(Some(
+            CertificatePrivateKey::try_new_observed(
+                PrivateKeyKind::Pkcs8,
+                vec![11, 22, 33],
+                Arc::clone(&zeroize_obs),
+            )
+            .unwrap(),
+        ));
+        zcert.zeroize();
+        assert!(!zcert.has_private_key());
+        assert_eq!(zeroize_obs.load(Ordering::SeqCst), 1);
+        drop(zcert);
+        assert_eq!(zeroize_obs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cache_eviction_and_removal_zeroize_stored_private_keys() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn make_observed_managed_cert(domain: &str, observer: Arc<AtomicUsize>) -> Certificate {
+            let generated = rcgen::generate_simple_self_signed(vec![domain.into()]).unwrap();
+            let mut cert = Certificate::from_pem(
+                generated.cert.pem().as_bytes(),
+                generated.signing_key.serialize_pem().as_bytes(),
+            )
+            .unwrap();
+            let real_der = cert.private_key_der().unwrap().secret_der().to_vec();
+            let observed =
+                CertificatePrivateKey::try_new_observed(PrivateKeyKind::Pkcs8, real_der, observer)
+                    .unwrap();
+            cert.replace_private_key(Some(observed));
+            cert.managed = true;
+            cert
+        }
+
+        let obs_a = Arc::new(AtomicUsize::new(0));
+        let obs_b = Arc::new(AtomicUsize::new(0));
+        let cache = crate::CertCache::new(crate::CacheOptions {
+            capacity: 1,
+            ..Default::default()
+        });
+
+        let cert_a = make_observed_managed_cert("a.example.com", Arc::clone(&obs_a));
+        cache.add(cert_a).await;
+        assert_eq!(obs_a.load(Ordering::SeqCst), 0);
+
+        // Adding a second managed certificate at capacity=1 evicts cert_a and
+        // drops its CachedCertificate, zeroizing cert_a's private key buffer.
+        let cert_b = make_observed_managed_cert("b.example.com", Arc::clone(&obs_b));
+        let hash_b = cert_b.hash.clone();
+        cache.add(cert_b).await;
+        assert_eq!(
+            obs_a.load(Ordering::SeqCst),
+            1,
+            "evicted certificate key must be zeroized immediately"
+        );
+        assert_eq!(obs_b.load(Ordering::SeqCst), 0);
+
+        // Explicit removal also zeroizes cert_b's private key buffer.
+        cache.remove(&hash_b).await;
+        assert_eq!(
+            obs_b.load(Ordering::SeqCst),
+            1,
+            "removed certificate key must be zeroized immediately"
+        );
     }
 }

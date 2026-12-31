@@ -60,21 +60,16 @@ impl Storage for Markers {
 
 fn certificate(id: u8) -> Certificate {
     let now = jiff::Timestamp::now();
-    Certificate {
-        cert_chain: vec![vec![id].into()],
-        private_key_der: None,
-        private_key_kind: crate::certificates::PrivateKeyKind::None,
-        names: vec![format!("leaf-{id}.example")],
-        tags: Vec::new(),
-        managed: true,
-        issuer_key: "retry-ca".into(),
-        hash: format!("chain-{id}"),
-        ocsp_response: None,
-        ocsp_status: None,
-        not_before: now - jiff::SignedDuration::from_hours(89 * 24),
-        not_after: now + jiff::SignedDuration::from_hours(24),
-        ari: None,
-    }
+    let mut cert = Certificate::without_private_key(
+        vec![vec![id].into()],
+        vec![format!("leaf-{id}.example")],
+        format!("chain-{id}"),
+        now - jiff::SignedDuration::from_hours(89 * 24),
+        now + jiff::SignedDuration::from_hours(24),
+    );
+    cert.managed = true;
+    cert.issuer_key = "retry-ca".into();
+    cert
 }
 
 fn policy(storage: Arc<Markers>, calls: Arc<AtomicUsize>) -> RenewalPolicy {
@@ -720,7 +715,9 @@ async fn permanent_callback_errors_never_retry_more_often_than_the_renewal_inter
                 calls.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
                     Err(match kind {
-                        0 => crate::Error::NoRetry("controlled permanent renewal failure".into()),
+                        0 => crate::async_jobs::no_retry(crate::Error::Other(
+                            "controlled permanent renewal failure".into(),
+                        )),
                         1 => crate::Error::Config("controlled permanent config failure".into()),
                         _ => crate::error::AcmeError::HttpResponse {
                             status: if kind == 2 { 400 } else { 403 },

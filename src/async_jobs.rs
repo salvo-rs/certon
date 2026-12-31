@@ -190,13 +190,18 @@ pub fn should_retry(err: &Error) -> bool {
     }
 }
 
-/// Wrap an error to signal that it should not be retried.
+/// Wrap an error to signal that it should not be retried while preserving its
+/// causal [`std::error::Error::source`] chain.
 ///
 /// This is useful when the caller knows that a particular error is permanent
 /// and retrying would be futile, even if the error type would normally be
-/// classified as retriable by [`should_retry`].
+/// classified as retriable by [`should_retry`]. Wrapping an already non-retry
+/// [`Error::NoRetry`] value is idempotent.
 pub fn no_retry(err: Error) -> Error {
-    Error::NoRetry(err.to_string())
+    match err {
+        Error::NoRetry(inner) => Error::NoRetry(inner),
+        other => Error::NoRetry(Box::new(other)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1945,5 +1950,46 @@ mod tests {
             _ => panic!("expired queued retry was not rejected"),
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn no_retry_preserves_error_source_chain_and_is_idempotent() {
+        use std::error::Error as StdError;
+        use std::io::ErrorKind;
+
+        use crate::error::StorageError;
+
+        let io_err = std::io::Error::new(ErrorKind::PermissionDenied, "secret");
+        let err = no_retry(Error::from(io_err));
+        assert!(!should_retry(&err));
+        assert_eq!(err.to_string(), "no retry: storage I/O error: secret");
+
+        // Idempotent re-wrapping must not add another NoRetry layer.
+        let err = no_retry(err);
+        assert!(!should_retry(&err));
+        assert_eq!(err.to_string(), "no retry: storage I/O error: secret");
+
+        let mut found_storage_io = false;
+        let mut found_permission_denied = false;
+        let mut current = StdError::source(&err);
+        while let Some(source) = current {
+            if let Some(StorageError::Io(_)) = source.downcast_ref::<StorageError>() {
+                found_storage_io = true;
+            }
+            if let Some(io) = source.downcast_ref::<std::io::Error>()
+                && io.kind() == ErrorKind::PermissionDenied
+            {
+                found_permission_denied = true;
+            }
+            current = source.source();
+        }
+        assert!(
+            found_storage_io,
+            "walking Error::source() must find StorageError::Io"
+        );
+        assert!(
+            found_permission_denied,
+            "walking Error::source() must find std::io::Error with PermissionDenied"
+        );
     }
 }
