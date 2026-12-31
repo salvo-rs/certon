@@ -341,6 +341,8 @@ mod windows_tests {
 
     const RESTRICTED_PROBE_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $env:LIB = $null
 $serviceSid = $env:CERTON_PROBE_SERVICE_SID
 $code = @'
@@ -435,11 +437,13 @@ public static class CertonRestrictedProbe {
                 if (kind == "DIR") {
                     Directory.GetFileSystemEntries(path);
                 } else {
-                    File.ReadAllBytes(path);
+                    using (File.OpenRead(path)) { }
                 }
                 return "ALLOWED";
             } catch (UnauthorizedAccessException) {
                 return "DENIED";
+            } catch (Exception ex) {
+                return "ERROR:" + ex.GetType().Name + ":" + ex.Message.Replace("\r", " ").Replace("\n", " ");
             }
         });
     }
@@ -469,23 +473,36 @@ try {
     }
 
     impl RestrictedTokenProber {
+        fn command(program: &str, service_sid: &str) -> Command {
+            let mut cmd = Command::new(program);
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                RESTRICTED_PROBE_SCRIPT,
+            ])
+            .env_remove("LIB")
+            .env("CERTON_PROBE_SERVICE_SID", service_sid)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+            cmd
+        }
+
         fn spawn(service_sid: &str) -> Self {
-            let mut child = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    RESTRICTED_PROBE_SCRIPT,
-                ])
-                .env_remove("LIB")
-                .env("CERTON_PROBE_SERVICE_SID", service_sid)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .expect("failed to spawn powershell.exe restricted token helper");
+            let mut child = match Self::command("powershell.exe", service_sid).spawn() {
+                Ok(child) => child,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Self::command("pwsh.exe", service_sid).spawn().expect(
+                        "failed to spawn powershell.exe or pwsh.exe restricted token helper",
+                    )
+                }
+                Err(err) => {
+                    panic!("failed to spawn powershell.exe restricted token helper: {err}")
+                }
+            };
             let stdin = child.stdin.take().expect("piped stdin");
             let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
             let mut ready = String::new();
@@ -812,6 +829,21 @@ try {
         ]);
         prober.assert_file_allowed(&control_file);
 
+        // Non-ASCII UTF-8 positive control: ensure UTF-8 paths round-trip cleanly
+        // across the PowerShell stdin/stdout pipe without OEM codepage corruption.
+        let unicode_control_dir = outer.path().join("密钥-ü");
+        std::fs::create_dir_all(&unicode_control_dir).unwrap();
+        let unicode_control_file = unicode_control_dir.join("control-密钥-ü.pub");
+        std::fs::write(&unicode_control_file, b"unicode-positive-control").unwrap();
+        run_icacls([
+            unicode_control_file.as_os_str(),
+            std::ffi::OsStr::new("/grant"),
+            std::ffi::OsStr::new(&users_read),
+            std::ffi::OsStr::new(&auth_read),
+            std::ffi::OsStr::new(&everyone_read),
+        ]);
+        prober.assert_file_allowed(&unicode_control_file);
+
         // 1. Harden storage root with icacls (/reset + /inheritance:r + (OI)(CI)F).
         let root = outer.path().join("certon-storage");
         harden_storage_root(&root, &service_sid);
@@ -880,6 +912,7 @@ try {
         let snapshot_key = "certificates/acme/example.com/_certon/resource.v1.key";
         let acme_account_key = "acme/letsencrypt/users/admin/admin.key";
         let custom_account_key = "accounts/default/account.key";
+        let unicode_secret_key = "certificates/acme/密钥-ü/私钥-ü.key";
         storage.store(snapshot_key, b"snapshot-v1").await.unwrap();
         storage
             .store(acme_account_key, b"acme-account-secret")
@@ -889,11 +922,16 @@ try {
             .store(custom_account_key, b"account-secret")
             .await
             .unwrap();
+        storage
+            .store(unicode_secret_key, b"unicode-private-key")
+            .await
+            .unwrap();
         let lock_token = storage.lock("issue_cert_example.com").await.unwrap();
         let lock_file = storage.lock_filename("issue_cert_example.com");
 
         for dir in [
             &cert_dir.join("_certon"),
+            &root.join("certificates/acme/密钥-ü"),
             &root.join("acme"),
             &root.join("acme/letsencrypt/users/admin"),
             &root.join("accounts"),
@@ -907,6 +945,7 @@ try {
             storage.filename(snapshot_key).unwrap(),
             storage.filename(acme_account_key).unwrap(),
             storage.filename(custom_account_key).unwrap(),
+            storage.filename(unicode_secret_key).unwrap(),
             lock_file,
         ] {
             assert_restricted_dacl(

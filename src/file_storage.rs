@@ -196,10 +196,13 @@ struct HeldLock {
 ///      service account, `NT AUTHORITY\SYSTEM` (`*S-1-5-18`), and `BUILTIN\Administrators`
 ///      (`*S-1-5-32-544`), removing `BUILTIN\Users`, `Authenticated Users`, and `Everyone`:
 ///
-///      ```text
+///      ```powershell
 ///      icacls "C:\ProgramData\certon" /reset /t
-///      icacls "C:\ProgramData\certon" /inheritance:r /grant:r "<ServiceAccount>:(OI)(CI)F"
-/// "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"      ```
+///      icacls "C:\ProgramData\certon" /inheritance:r /grant:r `
+///        "<ServiceAccount>:(OI)(CI)F" `
+///        "*S-1-5-18:(OI)(CI)F" `
+///        "*S-1-5-32-544:(OI)(CI)F"
+///      ```
 ///
 ///    - Confirm the service account can `store`, `load`, overwrite (rotate), and `delete` under
 ///      `<root>`.
