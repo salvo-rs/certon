@@ -201,25 +201,30 @@ struct HeldLock {
 ///      `BUILTIN\Users` inheritance):
 ///
 ///      ```powershell
-///      $root = "C:\ProgramData\certon"
-///      New-Item -ItemType Directory -Force -Path $root | Out-Null
-///      $acl = New-Object System.Security.AccessControl.DirectorySecurity
-///      $acl.SetAccessRuleProtection($true, $false)
-///      foreach ($id in @(
-///          [System.Security.Principal.NTAccount]"<ServiceAccount>",
-///          [System.Security.Principal.SecurityIdentifier]"S-1-5-18",
-///          [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
-///      )) {
-///          $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
-///              $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
-///          )))
+///      & {
+///          $ErrorActionPreference = 'Stop'
+///          $root = "C:\ProgramData\certon"
+///          New-Item -ItemType Directory -Force -Path $root | Out-Null
+///          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+///          $acl.SetAccessRuleProtection($true, $false)
+///          foreach ($id in @(
+///              [System.Security.Principal.NTAccount]"<ServiceAccount>",
+///              [System.Security.Principal.SecurityIdentifier]"S-1-5-18",
+///              [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
+///          )) {
+///              $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+///                  $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
+///              )))
+///          }
+///          if ($PSVersionTable.PSEdition -eq "Core") {
+///              $dir = [System.IO.DirectoryInfo]$root
+///              [System.IO.FileSystemAclExtensions]::SetAccessControl($dir, $acl)
+///          } else {
+///              ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
+///          }
+///          icacls "$root\*" /reset /t
+///          if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" }
 ///      }
-///      if ($PSVersionTable.PSEdition -eq "Core") {
-///          [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]$root,
-/// $acl)      } else {
-///          ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
-///      }
-///      icacls "$root\*" /reset /t
 ///      ```
 ///
 ///    - Confirm the service account can `store`, `load`, overwrite (rotate), and `delete` under

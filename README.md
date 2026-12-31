@@ -584,25 +584,29 @@ The built-in `FileStorage` stores everything on the local file system with these
      ```
    - **Windows (NTFS ACLs):** Atomically replace `<root>`'s DACL **first** — disabling inheritance and granting object-inherit + container-inherit full control (`(OI)(CI)F`) **only** to the dedicated service account, `NT AUTHORITY\SYSTEM` (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`), stripping all inherited and pre-existing explicit ACEs (`BUILTIN\Users`, `Authenticated Users`, `Everyone`, etc.) — and **then** reset any pre-existing descendants (`"$root\*"`) so they inherit directly from the already-hardened `<root>`:
      ```powershell
-     $root = "C:\ProgramData\certon"
-     New-Item -ItemType Directory -Force -Path $root | Out-Null
-     $acl = New-Object System.Security.AccessControl.DirectorySecurity
-     $acl.SetAccessRuleProtection($true, $false)
-     foreach ($id in @(
-         [System.Security.Principal.NTAccount]"NT SERVICE\MyTlsApp",
-         [System.Security.Principal.SecurityIdentifier]"S-1-5-18",
-         [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
-     )) {
-         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
-             $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
-         )))
+     & {
+         $ErrorActionPreference = 'Stop'
+         $root = "C:\ProgramData\certon"
+         New-Item -ItemType Directory -Force -Path $root | Out-Null
+         $acl = New-Object System.Security.AccessControl.DirectorySecurity
+         $acl.SetAccessRuleProtection($true, $false)
+         foreach ($id in @(
+             [System.Security.Principal.NTAccount]"NT SERVICE\MyTlsApp",
+             [System.Security.Principal.SecurityIdentifier]"S-1-5-18",
+             [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
+         )) {
+             $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                 $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
+             )))
+         }
+         if ($PSVersionTable.PSEdition -eq "Core") {
+             [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]$root, $acl)
+         } else {
+             ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
+         }
+         icacls "$root\*" /reset /t
+         if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" }
      }
-     if ($PSVersionTable.PSEdition -eq "Core") {
-         [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]$root, $acl)
-     } else {
-         ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
-     }
-     icacls "$root\*" /reset /t
      ```
      *(Using well-known SIDs `S-1-5-18` for `SYSTEM` and `S-1-5-32-544` for `Administrators` works identically on English and localized Windows installations. Never run `icacls "$root" /reset /t` on an existing storage directory before locking `<root>`: resetting `<root>` itself temporarily restores inherited `C:\ProgramData` `BUILTIN\Users` permissions onto existing private keys, whereas locking `<root>` first and resetting only `"$root\*"` propagates the already-restricted `<root>` DACL without any exposure window.)*
 

@@ -531,25 +531,29 @@ Certon 需要持久化存储来保存证书、私钥、元数据、OCSP 装订�
      ```
    - **Windows（NTFS ACL）：** **先**一步原子替换 `<root>` 的 DACL（关闭继承并清除所有继承及历史显式 ACE，仅向专用服务账户、`NT AUTHORITY\SYSTEM` `S-1-5-18` 和 `BUILTIN\Administrators` `S-1-5-32-544` 授予 `(OI)(CI)` 完全控制，移除 `BUILTIN\Users`、`Authenticated Users` 与 `Everyone`），**随后**再对 `<root>\*` 下的既有子项执行 `/reset /t`，使其直接继承已收紧的 `<root>` DACL：
      ```powershell
-     $root = "C:\ProgramData\certon"
-     New-Item -ItemType Directory -Force -Path $root | Out-Null
-     $acl = New-Object System.Security.AccessControl.DirectorySecurity
-     $acl.SetAccessRuleProtection($true, $false)
-     foreach ($id in @(
-         [System.Security.Principal.NTAccount]"NT SERVICE\MyTlsApp",
-         [System.Security.Principal.SecurityIdentifier]"S-1-5-18",
-         [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
-     )) {
-         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
-             $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
-         )))
+     & {
+         $ErrorActionPreference = 'Stop'
+         $root = "C:\ProgramData\certon"
+         New-Item -ItemType Directory -Force -Path $root | Out-Null
+         $acl = New-Object System.Security.AccessControl.DirectorySecurity
+         $acl.SetAccessRuleProtection($true, $false)
+         foreach ($id in @(
+             [System.Security.Principal.NTAccount]"NT SERVICE\MyTlsApp",
+             [System.Security.Principal.SecurityIdentifier]"S-1-5-18",
+             [System.Security.Principal.SecurityIdentifier]"S-1-5-32-544"
+         )) {
+             $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                 $id, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"
+             )))
+         }
+         if ($PSVersionTable.PSEdition -eq "Core") {
+             [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]$root, $acl)
+         } else {
+             ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
+         }
+         icacls "$root\*" /reset /t
+         if ($LASTEXITCODE -ne 0) { throw "icacls failed ($LASTEXITCODE)" }
      }
-     if ($PSVersionTable.PSEdition -eq "Core") {
-         [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]$root, $acl)
-     } else {
-         ([System.IO.DirectoryInfo]$root).SetAccessControl($acl)
-     }
-     icacls "$root\*" /reset /t
      ```
      *（切勿在收紧 `<root>` 之前对已有存储根目录执行 `icacls "$root" /reset /t`：对 `<root>` 本身执行 `/reset /t` 会把根目录及现有私钥暂时回退为继承自 `C:\ProgramData` 的宽松 `BUILTIN\Users` 权限；先原子锁定 `<root>` 再对 `"$root\*"` 重置子项可全程避免权限暴露窗口。）*
 
