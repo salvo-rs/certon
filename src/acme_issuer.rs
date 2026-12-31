@@ -515,6 +515,9 @@ pub struct AcmeIssuer {
     /// Shared storage for accounts and challenge coordination.
     pub storage: Arc<dyn Storage>,
 
+    /// Optional custom rate limiter for ACME certificate issuance attempts.
+    rate_limiter: Option<Arc<RateLimiter>>,
+
     /// Lazily-initialised ACME client (for the production CA).
     client: Mutex<Option<Arc<AcmeClient>>>,
     /// Lazily-initialised ACME client (for the test CA, if different).
@@ -573,6 +576,7 @@ pub struct AcmeIssuerBuilder {
     not_before: Option<Duration>,
     not_after: Option<Duration>,
     profile: Option<String>,
+    rate_limiter: Option<Arc<RateLimiter>>,
     storage: Option<Arc<dyn Storage>>,
 }
 
@@ -726,6 +730,15 @@ impl AcmeIssuerBuilder {
         self
     }
 
+    /// Set a custom rate limiter for ACME certificate issuance attempts.
+    ///
+    /// When not configured, [`AcmeIssuer`] falls back to its built-in per-CA,
+    /// per-account sliding-window rate limiter.
+    pub fn rate_limiter(mut self, rate_limiter: Arc<RateLimiter>) -> Self {
+        self.rate_limiter = Some(rate_limiter);
+        self
+    }
+
     /// Set the shared storage backend (required).
     pub fn storage(mut self, storage: Arc<dyn Storage>) -> Self {
         self.storage = Some(storage);
@@ -812,6 +825,7 @@ impl AcmeIssuerBuilder {
             not_after: self.not_after,
             profile: self.profile,
             storage,
+            rate_limiter: self.rate_limiter,
             client: Mutex::new(None),
             test_client: Mutex::new(None),
             account: Mutex::new(None),
@@ -858,8 +872,14 @@ impl AcmeIssuer {
             not_before: None,
             not_after: None,
             profile: None,
+            rate_limiter: None,
             storage: None,
         }
+    }
+
+    /// Return the custom rate limiter configured on this issuer, if any.
+    pub fn rate_limiter(&self) -> Option<&Arc<RateLimiter>> {
+        self.rate_limiter.as_ref()
     }
 
     /// Determine whether the production CA and test CA are the same URL.
@@ -1120,9 +1140,11 @@ impl AcmeIssuer {
             "ACME issuance attempt"
         );
 
-        // Per-CA rate limiting: wait before issuing to avoid overwhelming the CA.
-        let limiter = get_ca_rate_limiter(ca_url, &self.email);
-        let waited = limiter.wait().await;
+        // Per-CA (or custom) rate limiting: wait before issuing to avoid overwhelming the CA.
+        let waited = match &self.rate_limiter {
+            Some(limiter) => limiter.wait().await,
+            None => get_ca_rate_limiter(ca_url, &self.email).wait().await,
+        };
         if !waited.is_zero() {
             debug!(
                 waited_ms = waited.as_millis(),

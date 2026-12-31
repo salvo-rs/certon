@@ -43,6 +43,7 @@ use crate::error::{CertError, Error, Result, StorageError};
 use crate::handshake::{CertResolver, OnDemandConfig};
 use crate::ocsp::{OcspConfig, OcspStatus, staple_ocsp};
 use crate::policy::{CertificateSelector, IssuerPolicy, Policy};
+use crate::rate_limiter::RateLimiter;
 use crate::storage::{CertificateResource, Storage, acquire};
 
 mod issuer_retries;
@@ -193,6 +194,8 @@ pub struct CertManager {
 
     key_source: Option<Arc<dyn crate::CertificateKeySource>>,
     certificate_managers: Vec<Arc<dyn crate::Manager>>,
+    obtain_rate_limiter: Option<Arc<RateLimiter>>,
+    renew_rate_limiter: Option<Arc<RateLimiter>>,
 
     /// Background job queue for async certificate operations.
     job_queue: Arc<JobQueue>,
@@ -234,6 +237,9 @@ pub struct CertManagerBuilder {
     storage: Option<Arc<dyn Storage>>,
     certificates: Option<Arc<dyn CertStore>>,
     cache: Option<Arc<CertCache>>,
+    cache_capacity: Option<usize>,
+    obtain_rate_limiter: Option<Arc<RateLimiter>>,
+    renew_rate_limiter: Option<Arc<RateLimiter>>,
     on_event: Option<EventCallback>,
     subject_transformer: Option<SubjectTransformer>,
     cert_selection: Option<Arc<dyn CertificateSelector>>,
@@ -329,6 +335,37 @@ impl CertManagerBuilder {
     /// Set the shared certificate cache.
     pub fn cache(mut self, cache: Arc<CertCache>) -> Self {
         self.cache = Some(cache);
+        self
+    }
+
+    /// Set the maximum certificate capacity of the in-memory [`CertCache`].
+    ///
+    /// When no custom cache is supplied via [`Self::cache`], the default cache
+    /// is created with this capacity. If a custom cache is also supplied, its
+    /// capacity is updated to match while preserving its other
+    /// [`CacheOptions`](crate::CacheOptions). A value of `0` means unlimited capacity.
+    pub fn cache_capacity(mut self, capacity: usize) -> Self {
+        self.cache_capacity = Some(capacity);
+        self
+    }
+
+    /// Set an optional rate limiter for certificate obtain operations.
+    ///
+    /// Checked only after acquiring the domain lifecycle lock and confirming
+    /// that no valid certificate already exists in shared storage, so cache or
+    /// storage hits consume zero tokens.
+    pub fn obtain_rate_limiter(mut self, limiter: Arc<RateLimiter>) -> Self {
+        self.obtain_rate_limiter = Some(limiter);
+        self
+    }
+
+    /// Set an optional rate limiter for certificate renewal operations.
+    ///
+    /// Checked only after acquiring the domain and leaf lifecycle locks and
+    /// confirming that the stored certificate still requires CA renewal, so
+    /// cross-node reloads consume zero tokens.
+    pub fn renew_rate_limiter(mut self, limiter: Arc<RateLimiter>) -> Self {
+        self.renew_rate_limiter = Some(limiter);
         self
     }
 
@@ -437,9 +474,18 @@ impl CertManagerBuilder {
             )
         })?;
 
-        let cache = self
-            .cache
-            .unwrap_or_else(|| CertCache::new(CacheOptions::default()));
+        let cache = match self.cache {
+            Some(cache) => {
+                if let Some(capacity) = self.cache_capacity {
+                    cache.set_capacity(capacity);
+                }
+                cache
+            }
+            None => CertCache::new(CacheOptions {
+                capacity: self.cache_capacity.unwrap_or(0),
+                ..CacheOptions::default()
+            }),
+        };
 
         let issuers = self.issuers.unwrap_or_default();
 
@@ -460,6 +506,8 @@ impl CertManagerBuilder {
             cert_selection: self.cert_selection,
             key_source: self.key_source,
             certificate_managers: self.certificate_managers,
+            obtain_rate_limiter: self.obtain_rate_limiter,
+            renew_rate_limiter: self.renew_rate_limiter,
             job_queue: Arc::new(JobQueue::certificate_jobs("cert_management")),
             background_retry: self.background_retry,
             issuer_retries: Arc::default(),
@@ -487,6 +535,16 @@ impl CertManager {
         &self.certificates
     }
 
+    /// Optional rate limiter configured for certificate obtain operations.
+    pub fn obtain_rate_limiter(&self) -> Option<&Arc<RateLimiter>> {
+        self.obtain_rate_limiter.as_ref()
+    }
+
+    /// Optional rate limiter configured for certificate renewal operations.
+    pub fn renew_rate_limiter(&self) -> Option<&Arc<RateLimiter>> {
+        self.renew_rate_limiter.as_ref()
+    }
+
     /// Background jobs share the queue and storage but never prompt the user.
     pub(crate) fn detached(&self) -> Self {
         let mut manager = self.clone();
@@ -509,6 +567,9 @@ impl CertManager {
             storage: None,
             certificates: None,
             cache: None,
+            cache_capacity: None,
+            obtain_rate_limiter: None,
+            renew_rate_limiter: None,
             on_event: None,
             subject_transformer: None,
             cert_selection: None,
@@ -772,6 +833,7 @@ impl CertManager {
         self.background_retry.validate()?;
         for domain in domains {
             let domain = self.canonical_subject(&domain.to_lowercase())?;
+            self.cache.promote_managed_to_static(&domain);
 
             // A rejected retry may have left the old leaf managed in cache.
             // Explicit resubmission must still be able to renew that due leaf.
@@ -849,6 +911,7 @@ impl CertManager {
 
     /// Manage a single domain name.
     async fn manage_one(&self, domain: &str, r#async: bool) -> Result<()> {
+        self.cache.promote_managed_to_static(domain);
         if self.managed_and_current(domain) {
             return Ok(());
         }
@@ -899,6 +962,176 @@ impl CertManager {
             )
     }
 
+    fn same_cached_leaf_blocks_reload_shortcut(
+        &self,
+        previous: &Certificate,
+        domain: &str,
+    ) -> bool {
+        let leaf = crate::storage::certificate_leaf_hash(previous);
+        if leaf
+            .as_deref()
+            .is_some_and(|leaf| self.cache.is_quarantined_revoked_leaf(leaf))
+        {
+            return true;
+        }
+        if self.policy.ocsp.replace_revoked
+            && (previous.ocsp_status == Some(OcspStatus::Revoked)
+                || leaf
+                    .as_deref()
+                    .is_some_and(|leaf| self.cache.has_ocsp_revoked_leaf(domain, leaf)))
+        {
+            return true;
+        }
+        self.cache
+            .managed_certificate_with_ari(&previous.hash)
+            .is_some_and(|(current, ari)| {
+                crate::ari::needs_renewal_with_ari(
+                    &current,
+                    ari.as_ref(),
+                    self.policy.renewal_window_ratio,
+                    self.policy.disable_ari,
+                )
+            })
+    }
+
+    fn cached_entry_needs_renewal(&self, previous: &Certificate, domain: &str) -> bool {
+        let now = jiff::Timestamp::now();
+        if previous.not_before > now || now >= previous.not_after || previous.expired() {
+            return true;
+        }
+        if self.same_cached_leaf_blocks_reload_shortcut(previous, domain) {
+            return true;
+        }
+        match self.cache.managed_certificate_with_ari(&previous.hash) {
+            Some((current, _)) => {
+                crate::ocsp::requires_ocsp_staple(&current).unwrap_or(false)
+                    && current.ocsp_status != Some(OcspStatus::Revoked)
+                    && !self
+                        .cache
+                        .has_usable_managed_certificate_where(domain, |c, _| c.hash == current.hash)
+            }
+            None => self.certificate_needs_renewal(previous),
+        }
+    }
+
+    /// Compare `stored` against `cached_managed` and return the highest-ranked
+    /// valid, unrevoked serving certificate in `cached_managed` when it
+    /// outranks `stored`. Any cached leaf found to carry a persisted revocation
+    /// marker in shared storage is immediately quarantined in cache.
+    async fn select_outranking_cached_predecessor<'a>(
+        &self,
+        stored: &Certificate,
+        cached_managed: &'a [Certificate],
+        domain: &str,
+    ) -> Option<&'a Certificate> {
+        if cached_managed.is_empty() {
+            return None;
+        }
+        let now = jiff::Timestamp::now();
+        let stored_already_cached = cached_managed
+            .iter()
+            .any(|existing| existing.hash == stored.hash);
+        let mut best: Option<&'a Certificate> = None;
+        let mut revoked_leaves = Vec::new();
+
+        for previous in cached_managed {
+            if previous.hash == stored.hash {
+                continue;
+            }
+            let same_leaf = stored
+                .cert_chain
+                .first()
+                .is_some_and(|leaf| previous.cert_chain.first() == Some(leaf));
+            if same_leaf
+                || (stored.not_before, stored.not_after) > (previous.not_before, previous.not_after)
+                || (stored_already_cached
+                    && (stored.not_before, stored.not_after)
+                        == (previous.not_before, previous.not_after))
+            {
+                continue;
+            }
+            match Self::serving_leaf_validity(
+                &self.cache,
+                Some(self.storage.as_ref()),
+                previous,
+                domain,
+                now,
+            )
+            .await
+            {
+                ServingLeafState::ValidAndUnrevoked => {
+                    let candidate_rank = (
+                        previous.not_before,
+                        previous.not_after,
+                        previous
+                            .names
+                            .first()
+                            .is_some_and(|first| first.eq_ignore_ascii_case(domain)),
+                        previous.issuer_key == stored.issuer_key,
+                        previous.hash.as_str(),
+                    );
+                    let replace = best.is_none_or(|current| {
+                        let current_rank = (
+                            current.not_before,
+                            current.not_after,
+                            current
+                                .names
+                                .first()
+                                .is_some_and(|first| first.eq_ignore_ascii_case(domain)),
+                            current.issuer_key == stored.issuer_key,
+                            current.hash.as_str(),
+                        );
+                        candidate_rank > current_rank
+                    });
+                    if replace {
+                        best = Some(previous);
+                    }
+                }
+                ServingLeafState::Recoverable {
+                    has_revocation_intent: true,
+                } => {
+                    if let Some(leaf) = crate::storage::certificate_leaf_hash(previous) {
+                        revoked_leaves.push(leaf);
+                    }
+                }
+                ServingLeafState::Recoverable {
+                    has_revocation_intent: false,
+                } => {}
+            }
+        }
+
+        for leaf in revoked_leaves {
+            self.cache.deny_revoked_certificate(&leaf).await;
+        }
+        best
+    }
+
+    fn extract_reusable_private_key_from_certificate(
+        cert: &Certificate,
+        domain: &str,
+    ) -> Result<(crate::crypto::PrivateKey, Zeroizing<String>)> {
+        let cert_key = cert.private_key().ok_or_else(|| {
+            Error::Config(format!(
+                "cannot reuse private key for '{domain}': active serving certificate has no private key material"
+            ))
+        })?;
+        crate::handshake::cert_to_certified_key(cert)
+            .map_err(|error| {
+                Error::Config(format!(
+                    "cannot reuse private key for '{domain}': active serving certificate key is unusable: {error}"
+                ))
+            })?
+            .keys_match()
+            .map_err(|error| {
+                Error::Config(format!(
+                    "cannot reuse private key for '{domain}': active serving certificate key mismatch: {error}"
+                ))
+            })?;
+        let pem = crate::crypto::encode_certificate_private_key_pem(cert_key)?;
+        let key = decode_private_key_pem(&pem)?;
+        Ok((key, pem))
+    }
+
     /// Serving admission must not hide renewal inputs for a due or verified
     /// revoked Must-Staple leaf. Use the same plan for initial management and
     /// the current resource encountered by a delayed maintenance callback.
@@ -908,6 +1141,37 @@ impl CertManager {
         domain: &str,
         observed_leaf: Option<&str>,
     ) -> Result<ManagedCertificatePlan> {
+        if observed_leaf.is_none() {
+            let cached_managed: Vec<Certificate> = self
+                .cache
+                .all_matching_certificates(domain)
+                .await
+                .into_iter()
+                .filter(|existing| existing.managed)
+                .collect();
+            if self
+                .select_outranking_cached_predecessor(&cert, &cached_managed, domain)
+                .await
+                .is_some()
+            {
+                let any_revoked = self.policy.ocsp.replace_revoked
+                    && cached_managed.iter().any(|previous| {
+                        previous.ocsp_status == Some(OcspStatus::Revoked)
+                            || crate::storage::certificate_leaf_hash(previous)
+                                .as_deref()
+                                .is_some_and(|leaf| self.cache.has_ocsp_revoked_leaf(domain, leaf))
+                    });
+                let any_needs_renewal = any_revoked
+                    || cached_managed
+                        .iter()
+                        .any(|previous| self.cached_entry_needs_renewal(previous, domain));
+                return Ok(ManagedCertificatePlan {
+                    needs_renewal: any_needs_renewal,
+                    revoked: any_revoked,
+                });
+            }
+        }
+
         let current = Self::validate_certificate_time(&cert, domain).is_ok();
         let leaf_hash = crate::storage::certificate_leaf_hash(&cert);
         let cached_revoked = leaf_hash
@@ -1184,6 +1448,119 @@ impl CertManager {
                 .all(|name| Self::validate_certificate_name(replacement, name).is_ok())
     }
 
+    /// Shared hot-reload freshness check for maintenance preflight, ARI
+    /// rotation detection, and post-lock renewal shortcuts.
+    ///
+    /// Expects `candidate`'s own persisted revocation marker to have been
+    /// checked already and its cached ARI state attached. Compares `candidate`
+    /// against `current` using the same validity and `(not_before, not_after)`
+    /// ordering as [`Self::load_cert_resource_for_operation`]:
+    /// - A still-valid, unrevoked serving certificate is only replaced by a strictly newer
+    ///   candidate (`(not_before, not_after)`), preventing rollbacks to older fallback issuers or
+    ///   stale storage reads.
+    /// - An expired, not-yet-valid, or revoked serving certificate can still recover to any valid,
+    ///   unrevoked candidate that covers its SANs and is not due for renewal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn evaluate_hot_reload_candidate(
+        cache: &CertCache,
+        current_revocation_storage: Option<&dyn Storage>,
+        candidate: &Certificate,
+        current: &Certificate,
+        domain: &str,
+        renewal_ratio: f64,
+        disable_ari: bool,
+        replace_revoked: bool,
+    ) -> HotReloadFreshness {
+        let now = jiff::Timestamp::now();
+        let candidate_leaf = crate::storage::certificate_leaf_hash(candidate);
+        if candidate.hash == current.hash
+            || candidate.not_before > now
+            || now >= candidate.not_after
+            || candidate.expired()
+            || (replace_revoked && candidate.ocsp_status == Some(OcspStatus::Revoked))
+            || candidate_leaf.as_deref().is_some_and(|leaf| {
+                cache.is_quarantined_revoked_leaf(leaf)
+                    || (replace_revoked && cache.has_ocsp_revoked_leaf(domain, leaf))
+            })
+            || crate::ari::needs_renewal(candidate, renewal_ratio, disable_ari)
+            || !Self::covers_certificate(candidate, current)
+        {
+            return HotReloadFreshness::Reject;
+        }
+
+        // Fast path: an updated chain for the exact same leaf, or a replacement
+        // leaf with strictly newer validity timestamps, outranks `current`
+        // without needing any additional storage lookup.
+        let same_leaf_different_chain = candidate
+            .cert_chain
+            .first()
+            .is_some_and(|leaf| current.cert_chain.first() == Some(leaf));
+        if same_leaf_different_chain
+            || (candidate.not_before, candidate.not_after) > (current.not_before, current.not_after)
+        {
+            return HotReloadFreshness::Accept {
+                current_has_revocation_intent: false,
+            };
+        }
+
+        // Candidate is not newer than `current`; only allow replacement when
+        // `current` is no longer a valid, unrevoked serving certificate.
+        match Self::serving_leaf_validity(cache, current_revocation_storage, current, domain, now)
+            .await
+        {
+            ServingLeafState::Recoverable {
+                has_revocation_intent,
+            } => HotReloadFreshness::Accept {
+                current_has_revocation_intent: has_revocation_intent,
+            },
+            ServingLeafState::ValidAndUnrevoked => HotReloadFreshness::Reject,
+        }
+    }
+
+    async fn serving_leaf_validity(
+        cache: &CertCache,
+        revocation_storage: Option<&dyn Storage>,
+        current: &Certificate,
+        domain: &str,
+        now: jiff::Timestamp,
+    ) -> ServingLeafState {
+        let current_time_valid =
+            current.not_before <= now && now < current.not_after && !current.expired();
+        if !current_time_valid || current.ocsp_status == Some(OcspStatus::Revoked) {
+            return ServingLeafState::Recoverable {
+                has_revocation_intent: false,
+            };
+        }
+        let current_leaf = crate::storage::certificate_leaf_hash(current);
+        if current_leaf
+            .as_deref()
+            .is_some_and(|leaf| cache.client_leaf_is_revoked(domain, leaf))
+        {
+            return ServingLeafState::Recoverable {
+                has_revocation_intent: false,
+            };
+        }
+        if let (Some(storage), Some(leaf)) = (revocation_storage, current_leaf.as_deref()) {
+            match crate::storage::load_revocation(storage, leaf).await {
+                Ok(Some(_)) => {
+                    return ServingLeafState::Recoverable {
+                        has_revocation_intent: true,
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        %domain,
+                        %error,
+                        "cannot verify current certificate revocation status for hot-reload"
+                    );
+                }
+            }
+        }
+
+        ServingLeafState::ValidAndUnrevoked
+    }
+
     async fn publish_certificate(&self, cert: Certificate, domain: &str) -> Result<()> {
         let incoming_hash = cert.hash.clone();
         let previous = self.cache.all_matching_certificates(domain).await;
@@ -1221,6 +1598,18 @@ impl CertManager {
 // ---------------------------------------------------------------------------
 // CertManager — obtain
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HotReloadFreshness {
+    Reject,
+    Accept { current_has_revocation_intent: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServingLeafState {
+    ValidAndUnrevoked,
+    Recoverable { has_revocation_intent: bool },
+}
 
 impl CertManager {
     /// Obtain a new certificate synchronously (foreground, no retries).
@@ -1398,6 +1787,17 @@ impl CertManager {
             &serde_json::json!({"identifier": domain, "renewal": false}),
         )?;
 
+        if let Some(ref limiter) = self.obtain_rate_limiter {
+            let waited = limiter.wait().await;
+            if !waited.is_zero() {
+                debug!(
+                    domain = %domain,
+                    waited_ms = waited.as_millis(),
+                    "waited for obtain rate limiter"
+                );
+            }
+        }
+
         let domains = vec![domain.to_string()];
         let (private_key, private_key_pem) = if self.policy.reuse_private_keys {
             self.load_or_generate_private_key(domain).await?
@@ -1533,12 +1933,65 @@ impl CertManager {
         Ok(())
     }
 
-    /// Try to load an existing private key from storage for reuse, or
-    /// generate a fresh one if none exists.
+    /// Try to load an existing private key from an active cached serving
+    /// certificate or from storage for reuse, or generate a fresh one if none
+    /// exists.
     async fn load_or_generate_private_key(
         &self,
         domain: &str,
     ) -> Result<(crate::crypto::PrivateKey, Zeroizing<String>)> {
+        let cached_managed: Vec<Certificate> = self
+            .cache
+            .all_matching_certificates(domain)
+            .await
+            .into_iter()
+            .filter(|cert| cert.managed)
+            .collect();
+        if !cached_managed.is_empty() {
+            let now = jiff::Timestamp::now();
+            let mut best_cached: Option<&Certificate> = None;
+            let mut revoked_leaves = Vec::new();
+            for previous in &cached_managed {
+                match Self::serving_leaf_validity(
+                    &self.cache,
+                    Some(self.storage.as_ref()),
+                    previous,
+                    domain,
+                    now,
+                )
+                .await
+                {
+                    ServingLeafState::ValidAndUnrevoked => {
+                        if best_cached.is_none_or(|cur| {
+                            (
+                                previous.not_before,
+                                previous.not_after,
+                                previous.hash.as_str(),
+                            ) > (cur.not_before, cur.not_after, cur.hash.as_str())
+                        }) {
+                            best_cached = Some(previous);
+                        }
+                    }
+                    ServingLeafState::Recoverable {
+                        has_revocation_intent: true,
+                    } => {
+                        if let Some(leaf) = crate::storage::certificate_leaf_hash(previous) {
+                            revoked_leaves.push(leaf);
+                        }
+                    }
+                    ServingLeafState::Recoverable {
+                        has_revocation_intent: false,
+                    } => {}
+                }
+            }
+            for leaf in revoked_leaves {
+                self.cache.deny_revoked_certificate(&leaf).await;
+            }
+            if let Some(active) = best_cached {
+                return Self::extract_reusable_private_key_from_certificate(active, domain);
+            }
+        }
+
         for issuer in &self.issuers {
             if let Some(mut resource) = self.load_issuer_resource(issuer.as_ref(), domain).await? {
                 let raw = Zeroizing::new(std::mem::take(&mut resource.private_key_pem));
@@ -1865,35 +2318,73 @@ impl CertManager {
                 domains.push(name);
             }
         }
-        for previous in self
+        let cached_managed: Vec<Certificate> = self
             .cache
             .all_matching_certificates(domain)
             .await
             .into_iter()
             .filter(|cert| cert.managed)
-        {
-            coverage_gap |= !Self::covers_certificate(&cert, &previous);
-            for name in Self::tls_names(&previous) {
+            .collect();
+        for previous in &cached_managed {
+            coverage_gap |= !Self::covers_certificate(&cert, previous);
+            for name in Self::tls_names(previous) {
                 if !domains.contains(&name) {
                     domains.push(name);
                 }
             }
         }
 
+        // Select the authoritative predecessor once across shortcut publication,
+        // CSR key reuse, and RFC 9773 ARI `replaces` construction so stale
+        // storage reads never split leaf retention from key continuity.
+        let active_cached_predecessor = self
+            .select_outranking_cached_predecessor(&cert, &cached_managed, domain)
+            .await;
+
+        let cert_leaf = crate::storage::certificate_leaf_hash(&cert);
+        let cert_is_quarantined = cert_leaf
+            .as_deref()
+            .is_some_and(|hash| self.cache.is_quarantined_revoked_leaf(hash));
+        let cert_cached_revoked = cert_leaf
+            .as_deref()
+            .is_some_and(|hash| self.cache.has_ocsp_revoked_leaf(domain, hash));
         let force = force
             || (self.policy.ocsp.replace_revoked
-                && matches!(cert.ocsp_status, Some(OcspStatus::Revoked)));
+                && (matches!(cert.ocsp_status, Some(OcspStatus::Revoked)) || cert_cached_revoked));
         if !needs_renewal && !force && !coverage_gap {
+            let same_hash_blocked = cached_managed.iter().any(|previous| {
+                previous.hash == cert.hash
+                    && self.same_cached_leaf_blocks_reload_shortcut(previous, domain)
+            });
+            if active_cached_predecessor.is_none() && !cert_is_quarantined && !same_hash_blocked {
+                info!(
+                    domain = %domain,
+                    "certificate does not need renewal (may have been renewed by another instance); reloading into cache"
+                );
+                // Reload the (possibly fresh) certificate into cache.
+                let mut fresh = cert;
+                fresh.managed = true;
+                fresh.issuer_key = cert_res.issuer_key.clone();
+                self.publish_certificate(fresh, domain).await?;
+                return Ok(RenewalOutcome::Reloaded);
+            }
+
+            if !cached_managed.is_empty()
+                && !cached_managed
+                    .iter()
+                    .any(|previous| self.cached_entry_needs_renewal(previous, domain))
+            {
+                info!(
+                    domain = %domain,
+                    "retaining newer healthy cached certificate over stale stored certificate"
+                );
+                return Ok(RenewalOutcome::Reloaded);
+            }
+
             info!(
                 domain = %domain,
-                "certificate does not need renewal (may have been renewed by another instance); reloading into cache"
+                "stored certificate is older than due serving certificate; keeping serving leaf and proceeding with renewal"
             );
-            // Reload the (possibly fresh) certificate into cache.
-            let mut fresh = cert;
-            fresh.managed = true;
-            fresh.issuer_key = cert_res.issuer_key.clone();
-            self.publish_certificate(fresh, domain).await?;
-            return Ok(RenewalOutcome::Reloaded);
         }
 
         if !needs_renewal && force {
@@ -1915,36 +2406,72 @@ impl CertManager {
             }),
         )?;
 
-        // Reuse the resource selected for this renewal, rather than searching
-        // issuer order again and reviving an older issuer's private key.
+        // Validate/extract reusable key material before waiting on the renew
+        // rate limiter so unavailable active key material fails immediately
+        // without consuming rate-limiter budget or replacing the serving leaf.
         let (private_key, private_key_pem) = if self.policy.reuse_private_keys {
-            let pem = std::str::from_utf8(&cert_res.private_key_pem)
-                .map_err(|error| Error::Config(format!("invalid private key PEM: {error}")))?;
-            let key = decode_private_key_pem(pem)?;
-            (key, Zeroizing::new(pem.to_owned()))
+            let pair = if let Some(active) = active_cached_predecessor {
+                Self::extract_reusable_private_key_from_certificate(active, domain)?
+            } else {
+                let pem = std::str::from_utf8(&cert_res.private_key_pem)
+                    .map_err(|error| Error::Config(format!("invalid private key PEM: {error}")))?;
+                let key = decode_private_key_pem(pem)?;
+                (key, Zeroizing::new(pem.to_owned()))
+            };
+            if let Some(ref limiter) = self.renew_rate_limiter {
+                let waited = limiter.wait().await;
+                if !waited.is_zero() {
+                    debug!(
+                        domain = %domain,
+                        waited_ms = waited.as_millis(),
+                        "waited for renew rate limiter"
+                    );
+                }
+            }
+            pair
         } else {
+            if let Some(ref limiter) = self.renew_rate_limiter {
+                let waited = limiter.wait().await;
+                if !waited.is_zero() {
+                    debug!(
+                        domain = %domain,
+                        waited_ms = waited.as_millis(),
+                        "waited for renew rate limiter"
+                    );
+                }
+            }
             self.generate_certificate_key(&domains).await?
         };
 
         // Generate CSR.
         let csr_der = generate_csr(&private_key, &domains, self.policy.must_staple)?;
 
-        // Compute the RFC 9773 §5 ARI certificate identifier of the existing
-        // leaf certificate so ACME CAs can exempt this renewal from rate limits
-        // and link it to the replaced certificate.
-        let replaces = if !self.policy.disable_ari {
-            cert.cert_chain
-                .first()
-                .and_then(|leaf_der| crate::acme_client::ari_cert_id(leaf_der).ok())
-        } else {
-            None
-        };
-
-        let predecessor_account = cert_res
+        let stored_account = cert_res
             .issuer_data
             .as_ref()
             .and_then(|metadata| metadata.get("account_location"))
             .and_then(serde_json::Value::as_str);
+
+        // Compute the RFC 9773 §5 ARI certificate identifier of the selected
+        // active predecessor so ACME CAs can exempt this renewal from rate
+        // limits and link it to the certificate actually being replaced.
+        let (replaces_issuer_key, predecessor_account, replaces) = if !self.policy.disable_ari {
+            if let Some(active) = active_cached_predecessor {
+                let cert_id = active
+                    .cert_chain
+                    .first()
+                    .and_then(|leaf_der| crate::acme_client::ari_cert_id(leaf_der).ok());
+                (active.issuer_key.as_str(), None, cert_id)
+            } else {
+                let cert_id = cert
+                    .cert_chain
+                    .first()
+                    .and_then(|leaf_der| crate::acme_client::ari_cert_id(leaf_der).ok());
+                (cert_res.issuer_key.as_str(), stored_account, cert_id)
+            }
+        } else {
+            (cert_res.issuer_key.as_str(), None, None)
+        };
 
         // Build issuer list, applying IssuerPolicy.
         let mut issuers: Vec<Arc<dyn CertIssuer>> = self.issuers.clone();
@@ -1976,7 +2503,7 @@ impl CertManager {
                             &domains,
                             replaces
                                 .as_deref()
-                                .filter(|_| ik == cert_res.issuer_key)
+                                .filter(|_| ik == replaces_issuer_key)
                                 .map(|certificate_id| crate::acme_issuer::ReplacementHint {
                                     certificate_id,
                                     account_location: predecessor_account,

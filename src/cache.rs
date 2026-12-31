@@ -50,6 +50,18 @@ use crate::certificates::Certificate;
 use crate::error::Result;
 use crate::handshake::cert_to_certified_key;
 
+tokio::task_local! {
+    static ON_DEMAND_ADMISSION: bool;
+}
+
+pub(crate) async fn with_on_demand_admission<F: std::future::Future>(future: F) -> F::Output {
+    ON_DEMAND_ADMISSION.scope(true, future).await
+}
+
+fn is_on_demand_admission() -> bool {
+    ON_DEMAND_ADMISSION.try_with(|&v| v).unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
@@ -147,7 +159,9 @@ pub struct CacheOptions {
     pub ocsp_check_interval: Duration,
 
     /// Maximum number of certificates allowed in the cache. When the cache
-    /// reaches capacity, a random managed certificate is evicted to make room.
+    /// reaches capacity, a managed certificate is evicted using Clock
+    /// (second-chance) eviction to make room, evicting On-Demand TLS
+    /// certificates before statically managed certificates.
     /// Reducing this limit immediately evicts managed entries until the cache
     /// fits or only unmanaged entries remain. Unmanaged entries are protected:
     /// they can exceed the limit, and a subsequent insertion can still add one
@@ -279,6 +293,7 @@ struct CachedCertificate {
     must_staple: bool,
     managed_index: Option<usize>,
     ari_unpersisted: Option<Option<String>>,
+    on_demand: AtomicBool,
     referenced: AtomicBool,
 }
 
@@ -782,19 +797,26 @@ impl CacheState {
         self.evict_managed_excluding(None)
     }
 
-    fn evict_managed_excluding(&mut self, protected: Option<&str>) -> Option<CacheEvent> {
-        let protected = protected.and_then(|hash| {
-            self.certificates
-                .get(hash)
-                .and_then(|entry| entry.managed_index)
-        });
+    fn select_clock_victim(
+        &mut self,
+        protected: Option<usize>,
+        on_demand_only: bool,
+    ) -> Option<usize> {
         let len = self.managed_hashes.len();
-        let eligible = len - usize::from(protected.is_some());
-        if eligible == 0 {
+        if len == 0 {
+            return None;
+        }
+        let has_candidate = (0..len).any(|idx| {
+            protected != Some(idx)
+                && self
+                    .certificates
+                    .get(&self.managed_hashes[idx])
+                    .is_some_and(|entry| !on_demand_only || entry.on_demand.load(Ordering::Relaxed))
+        });
+        if !has_candidate {
             return None;
         }
         // Clock / Second-Chance eviction over `managed_hashes`.
-        let mut chosen = None;
         for _ in 0..(len * 2) {
             self.clock_hand %= len;
             let idx = self.clock_hand;
@@ -802,22 +824,40 @@ impl CacheState {
             if protected == Some(idx) {
                 continue;
             }
-            if let Some(entry) = self.certificates.get(&self.managed_hashes[idx])
-                && entry.referenced.swap(false, Ordering::Relaxed)
-            {
+            let Some(entry) = self.certificates.get(&self.managed_hashes[idx]) else {
+                continue;
+            };
+            if on_demand_only && !entry.on_demand.load(Ordering::Relaxed) {
                 continue;
             }
-            chosen = Some(idx);
-            break;
-        }
-        let idx = chosen.unwrap_or_else(|| {
-            let fallback = self.clock_hand % len;
-            if protected == Some(fallback) {
-                (fallback + 1) % len
-            } else {
-                fallback
+            if entry.referenced.swap(false, Ordering::Relaxed) {
+                continue;
             }
+            return Some(idx);
+        }
+        for offset in 0..len {
+            let idx = (self.clock_hand + offset) % len;
+            if protected != Some(idx)
+                && self
+                    .certificates
+                    .get(&self.managed_hashes[idx])
+                    .is_some_and(|entry| !on_demand_only || entry.on_demand.load(Ordering::Relaxed))
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn evict_managed_excluding(&mut self, protected: Option<&str>) -> Option<CacheEvent> {
+        let protected = protected.and_then(|hash| {
+            self.certificates
+                .get(hash)
+                .and_then(|entry| entry.managed_index)
         });
+        let idx = self
+            .select_clock_victim(protected, true)
+            .or_else(|| self.select_clock_victim(protected, false))?;
         let hash = self.managed_hashes[idx].clone();
         self.remove(&hash)
     }
@@ -827,6 +867,7 @@ impl CacheState {
         cert: Certificate,
         key: PreparedKey,
         leaf_hash: Option<String>,
+        on_demand: bool,
         events: &mut Vec<CacheEvent>,
     ) {
         if leaf_hash
@@ -851,6 +892,7 @@ impl CacheState {
                 // signing key, tags and OCSP state (including sticky Revoked).
                 current.names = cert.names.clone();
                 existing.managed_index = Some(self.managed_hashes.len());
+                existing.on_demand.store(on_demand, Ordering::Relaxed);
                 self.managed_hashes.push(hash.clone());
                 for name in old_names {
                     let lower = name.to_lowercase();
@@ -870,6 +912,8 @@ impl CacheState {
                     }
                     Self::insert_into_name_index(&mut self.index, lower, &hash);
                 }
+            } else if cert.managed && !on_demand {
+                existing.on_demand.store(false, Ordering::Relaxed);
             }
             for tag in &cert.tags {
                 if !existing.certificate.tags.contains(tag) {
@@ -969,6 +1013,7 @@ impl CacheState {
                 must_staple: key.must_staple,
                 managed_index,
                 ari_unpersisted: None,
+                on_demand: AtomicBool::new(managed_index.is_some() && on_demand),
                 referenced: AtomicBool::new(false),
             },
         );
@@ -1056,6 +1101,44 @@ impl CertCache {
         drop(previous);
         self.notify_ocsp_schedule();
         dispatch_events(&options, events);
+    }
+
+    pub(crate) fn set_capacity(&self, capacity: usize) {
+        let mut events = Vec::new();
+        let options = {
+            let mut configured = self.options.write().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            configured.capacity = capacity;
+            state.capacity = capacity;
+            while state.capacity > 0 && state.certificates.len() > state.capacity {
+                let Some(event) = state.evict_managed() else {
+                    break;
+                };
+                events.push(event);
+            }
+            configured.clone()
+        };
+        self.notify_ocsp_schedule();
+        dispatch_events(&options, events);
+    }
+
+    pub(crate) fn promote_managed_to_static(&self, name: &str) {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        for entry in state.matching(name) {
+            if entry.certificate.managed {
+                entry.on_demand.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_on_demand(&self, hash: &str) -> Option<bool> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .certificates
+            .get(hash)
+            .map(|entry| entry.on_demand.load(Ordering::Relaxed))
     }
 
     /// Persist a stop request, including when maintenance has not subscribed yet.
@@ -1611,6 +1694,7 @@ impl CertCache {
         domain: Option<&str>,
         observation: Option<ManagedObservation<'_>>,
     ) -> Result<bool> {
+        let on_demand_scope = is_on_demand_admission();
         let requires_staple = domain.is_some() && crate::ocsp::requires_ocsp_staple(&cert)?;
         // Keep a version token while preparation awaits. Holding this Arc makes
         // any concurrent OCSP metadata write use copy-on-write, so pointer
@@ -1802,12 +1886,23 @@ impl CertCache {
                 ))
                 .into());
             }
+            let inherited_on_demand = old_hash
+                .and_then(|old_hash| state.certificates.get(old_hash))
+                .filter(|entry| entry.certificate.managed)
+                .map(|entry| entry.on_demand.load(Ordering::Relaxed));
+            let on_demand = if !cert.managed {
+                false
+            } else if on_demand_scope {
+                inherited_on_demand.unwrap_or(true)
+            } else {
+                inherited_on_demand.unwrap_or(false)
+            };
             if let Some(old_hash) = old_hash
                 && let Some(event) = state.remove(old_hash)
             {
                 events.push(event);
             }
-            state.add(cert, key, leaf_hash, &mut events);
+            state.add(cert, key, leaf_hash, on_demand, &mut events);
             if domain.is_some()
                 && let Some(entry) = state
                     .certificates
@@ -2094,6 +2189,14 @@ impl CertCache {
     pub(crate) fn client_leaf_is_revoked(&self, _name: &str, leaf_hash: &str) -> bool {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         state.revoked_leaf_hashes.contains(leaf_hash) || state.has_ocsp_revoked_leaf(leaf_hash)
+    }
+
+    pub(crate) fn is_quarantined_revoked_leaf(&self, leaf_hash: &str) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoked_leaf_hashes
+            .contains(leaf_hash)
     }
 
     /// Apply lifecycle eligibility to the same candidate whose serving key is
@@ -2415,7 +2518,7 @@ impl CertCache {
                     }
                 }
             }
-            state.add(cert, key, leaf_hash, &mut events);
+            state.add(cert, key, leaf_hash, false, &mut events);
         }
         self.notify_ocsp_schedule();
         dispatch_events(&options, events);
@@ -4130,7 +4233,7 @@ pub(crate) mod tests {
             .state
             .write()
             .unwrap()
-            .add(incoming, prepared, leaf_hash, &mut events);
+            .add(incoming, prepared, leaf_hash, false, &mut events);
         cache.notify_ocsp_schedule();
         dispatch_events(&old_options, events);
         assert_eq!(cache.count().await, 1);
@@ -4899,5 +5002,53 @@ pub(crate) mod tests {
         assert!(cache.get_by_name("a.example.com").await.is_some());
         assert!(cache.get_by_name("b.example.com").await.is_none());
         assert!(cache.get_by_name("c.example.com").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn clock_eviction_evicts_ondemand_before_static_and_preserves_referenced_ondemand() {
+        let cache = CertCache::new(CacheOptions {
+            capacity: 3,
+            ..Default::default()
+        });
+        fn make_valid_managed_cert(domain: &str) -> Certificate {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec![domain.to_owned()]).unwrap();
+            let year = i32::from(jiff::tz::Offset::UTC.to_datetime(Timestamp::now()).year());
+            params.not_before = rcgen::date_time_ymd(year - 1, 1, 1);
+            params.not_after = rcgen::date_time_ymd(year + 2, 1, 1);
+            let leaf = params.self_signed(&key).unwrap();
+            let mut cert =
+                Certificate::from_pem(leaf.pem().as_bytes(), key.serialize_pem().as_bytes())
+                    .unwrap();
+            cert.managed = true;
+            cert
+        }
+        let static_cert = make_valid_managed_cert("static.example.com");
+        let od_a = make_valid_managed_cert("od-a.example.com");
+        let od_b = make_valid_managed_cert("od-b.example.com");
+        let od_c = make_valid_managed_cert("od-c.example.com");
+
+        cache.add(static_cert.clone()).await;
+        assert_eq!(cache.is_on_demand(&static_cert.hash), Some(false));
+
+        with_on_demand_admission(cache.add(od_a.clone())).await;
+        with_on_demand_admission(cache.add(od_b.clone())).await;
+        assert_eq!(cache.is_on_demand(&od_a.hash), Some(true));
+        assert_eq!(cache.is_on_demand(&od_b.hash), Some(true));
+
+        // Reference `od-a` on handshake path so Clock gives `od-a` a second chance
+        // and evicts unreferenced `od-b`, while leaving unreferenced `static_cert` untouched!
+        assert!(cache.resolve("od-a.example.com").is_some());
+        with_on_demand_admission(cache.add(od_c.clone())).await;
+
+        assert_eq!(cache.count().await, 3);
+        assert!(cache.get_by_name("static.example.com").await.is_some());
+        assert!(cache.get_by_name("od-a.example.com").await.is_some());
+        assert!(cache.get_by_name("od-b.example.com").await.is_none());
+        assert!(cache.get_by_name("od-c.example.com").await.is_some());
+
+        // Promoting `od-a` to static protects it as well.
+        cache.promote_managed_to_static("od-a.example.com");
+        assert_eq!(cache.is_on_demand(&od_a.hash), Some(false));
     }
 }

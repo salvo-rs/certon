@@ -1167,7 +1167,14 @@ async fn maintenance_loop(
             if periodic {
                 let _ = renewal_marker_requests.try_send(());
             }
-            check_renewals_with_backoff(&cache, &policy, &job_queue, &backoff).await;
+            check_renewals_with_backoff_and_ocsp(
+                &cache,
+                &policy,
+                &config.ocsp,
+                &job_queue,
+                &backoff,
+            )
+            .await;
         }
     };
     let revocations = async {
@@ -1443,9 +1450,21 @@ async fn check_renewals_with_policy(
     .await;
 }
 
+#[cfg(test)]
 async fn check_renewals_with_backoff(
     cache: &Arc<CertCache>,
     policy: &RenewalPolicy,
+    job_queue: &JobQueue,
+    backoff: &Arc<RenewalBackoff>,
+) {
+    check_renewals_with_backoff_and_ocsp(cache, policy, &OcspConfig::default(), job_queue, backoff)
+        .await;
+}
+
+async fn check_renewals_with_backoff_and_ocsp(
+    cache: &Arc<CertCache>,
+    policy: &RenewalPolicy,
+    default_ocsp: &OcspConfig,
     job_queue: &JobQueue,
     backoff: &Arc<RenewalBackoff>,
 ) {
@@ -1518,6 +1537,10 @@ async fn check_renewals_with_backoff(
         };
         let cache = Arc::clone(cache);
         let snapshot = Arc::clone(cert);
+        let ocsp_config = policy.ari_manager.as_ref().map_or_else(
+            || default_ocsp.clone(),
+            |manager| manager.policy.ocsp.clone(),
+        );
 
         job_queue
             .submit(job_name, move || async move {
@@ -1542,10 +1565,23 @@ async fn check_renewals_with_backoff(
                 // Check cross-instance replacements only after taking an
                 // execution slot. Publication rechecks management atomically.
                 if try_reload_from_storage(
-                    &cache, policy.certificates.as_ref(), policy.revocations.as_ref(),
-                    &current, &domain, policy.ratio,
-                    policy.ari_manager.as_ref().is_some_and(|manager| manager.policy.disable_ari),
-                ).await {
+                    ReloadContext {
+                        cache: &cache,
+                        certificates: policy.certificates.as_ref(),
+                        revocations: policy.revocations.as_ref(),
+                        ocsp_config: &ocsp_config,
+                        ari_manager: policy.ari_manager.as_deref(),
+                        renewal_ratio: policy.ratio,
+                        disable_ari: policy
+                            .ari_manager
+                            .as_ref()
+                            .is_some_and(|manager| manager.policy.disable_ari),
+                    },
+                    &current,
+                    &domain,
+                )
+                .await
+                {
                     attempt.success = true;
                     return;
                 }
@@ -1626,65 +1662,158 @@ fn current_renewal_candidate(
         .map(|(current, _)| current)
 }
 
-/// Check storage for a certificate that may have been renewed by another
-/// instance. Only reload a currently valid certificate that does not need
-/// renewal, returning `true` to skip local issuance.
-async fn try_reload_from_storage(
-    cache: &CertCache,
-    certificates: &dyn CertStore,
-    revocations: &dyn Storage,
-    cached_cert: &Certificate,
-    domain: &str,
+#[derive(Clone, Copy)]
+struct ReloadContext<'a> {
+    cache: &'a CertCache,
+    certificates: &'a dyn CertStore,
+    revocations: &'a dyn Storage,
+    ocsp_config: &'a OcspConfig,
+    ari_manager: Option<&'a crate::CertManager>,
     renewal_ratio: f64,
     disable_ari: bool,
-) -> bool {
-    let resource = match certificates.load(&cached_cert.issuer_key, domain).await {
-        Ok(Some(resource)) => resource,
-        _ => return false,
+}
+
+async fn load_reload_candidate(
+    ctx: ReloadContext<'_>,
+    issuer_key: &str,
+    cached_cert: &Certificate,
+    domain: &str,
+) -> std::result::Result<Option<Certificate>, ()> {
+    let Some(mut resource) = (match ctx.certificates.load(issuer_key, domain).await {
+        Ok(resource) => resource,
+        Err(_) => return Ok(None),
+    }) else {
+        return Ok(None);
     };
-    let mut stored_cert =
-        match crate::manager::CertManager::parse_managed_certificate(&resource, domain) {
-            Ok(cert) => cert,
-            Err(_) => return false,
-        };
+    if resource.issuer_key.is_empty() {
+        resource.issuer_key = issuer_key.to_owned();
+    }
+    let Ok(mut stored_cert) =
+        crate::manager::CertManager::parse_managed_certificate(&resource, domain)
+    else {
+        return Ok(None);
+    };
 
     if let Some(hash) = crate::storage::certificate_leaf_hash(&stored_cert) {
-        match crate::storage::load_revocation(revocations, &hash).await {
+        match crate::storage::load_revocation(ctx.revocations, &hash).await {
             Ok(None) => {}
             Ok(Some(_)) => {
-                cache.deny_revoked_certificate(&hash).await;
-                return false;
+                ctx.cache.deny_revoked_certificate(&hash).await;
+                return Ok(None);
             }
             Err(error) => {
                 warn!(%error, "maintenance: cannot verify revocation status for reload");
-                return false;
+                return Err(());
             }
         }
     }
-    crate::ari::attach_cached(revocations, cache, &mut stored_cert, disable_ari).await;
-    // If the stored cert has a different hash AND does not need renewal,
-    // it was renewed by another instance — reload it into the cache.
-    if stored_cert.hash != cached_cert.hash
-        && stored_cert.not_before <= jiff::Timestamp::now()
-        && !stored_cert.expired()
-        && !crate::ari::needs_renewal(&stored_cert, renewal_ratio, disable_ari)
-        && crate::manager::CertManager::covers_certificate(&stored_cert, cached_cert)
-    {
-        info!(
-            domain = %domain,
-            old_hash = %cached_cert.hash,
-            new_hash = %stored_cert.hash,
-            "maintenance: certificate already renewed by another instance; reloading from storage",
-        );
-        return cache
-            .replace_managed_if_current(
-                &cached_cert.hash,
-                stored_cert,
-                domain,
-                &cached_cert.issuer_key,
-            )
-            .await
-            .unwrap_or(false);
+    crate::ari::attach_cached(
+        ctx.revocations,
+        ctx.cache,
+        &mut stored_cert,
+        ctx.disable_ari,
+    )
+    .await;
+    if matches!(
+        crate::manager::CertManager::evaluate_hot_reload_candidate(
+            ctx.cache,
+            None,
+            &stored_cert,
+            cached_cert,
+            domain,
+            ctx.renewal_ratio,
+            ctx.disable_ari,
+            ctx.ocsp_config.replace_revoked,
+        )
+        .await,
+        crate::manager::HotReloadFreshness::Accept { .. }
+    ) {
+        Ok(Some(stored_cert))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn publish_reload_candidate(
+    ctx: ReloadContext<'_>,
+    cached_cert: &Certificate,
+    mut stored_cert: Certificate,
+    domain: &str,
+) -> bool {
+    if !ctx.ocsp_config.disable_stapling {
+        if let Err(error) =
+            ocsp::staple_ocsp(ctx.revocations, &mut stored_cert, ctx.ocsp_config).await
+        {
+            warn!(
+                %domain,
+                %error,
+                "maintenance: failed to staple OCSP for storage reload"
+            );
+        }
+        if ctx.ocsp_config.replace_revoked
+            && stored_cert.ocsp_status == Some(ocsp::OcspStatus::Revoked)
+        {
+            return false;
+        }
+    }
+    info!(
+        domain = %domain,
+        old_hash = %cached_cert.hash,
+        new_hash = %stored_cert.hash,
+        issuer = %stored_cert.issuer_key,
+        "maintenance: certificate already renewed by another instance; reloading from storage",
+    );
+    ctx.cache
+        .replace_managed_if_current(
+            &cached_cert.hash,
+            stored_cert,
+            domain,
+            &cached_cert.issuer_key,
+        )
+        .await
+        .unwrap_or(false)
+}
+
+/// Check storage for a certificate that may have been renewed by another
+/// instance. Only reload a currently valid certificate that outranks
+/// `cached_cert` and does not need renewal, returning `true` to skip local
+/// issuance.
+async fn try_reload_from_storage(
+    ctx: ReloadContext<'_>,
+    cached_cert: &Certificate,
+    domain: &str,
+) -> bool {
+    let mut candidates = Vec::new();
+    match load_reload_candidate(ctx, &cached_cert.issuer_key, cached_cert, domain).await {
+        Ok(Some(stored_cert)) => candidates.push(stored_cert),
+        Ok(None) => {}
+        Err(()) => return false,
+    }
+
+    if let Some(manager) = ctx.ari_manager {
+        let mut seen = HashSet::from([cached_cert.issuer_key.clone()]);
+        for issuer in &manager.issuers {
+            let issuer_key = issuer.issuer_key();
+            if !seen.insert(issuer_key.clone()) {
+                continue;
+            }
+            match load_reload_candidate(ctx, &issuer_key, cached_cert, domain).await {
+                Ok(Some(stored_cert)) => candidates.push(stored_cert),
+                Ok(None) => {}
+                Err(()) => return false,
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.not_before
+            .cmp(&a.not_before)
+            .then_with(|| b.not_after.cmp(&a.not_after))
+    });
+    for stored_cert in candidates {
+        if publish_reload_candidate(ctx, cached_cert, stored_cert, domain).await {
+            return true;
+        }
     }
 
     false

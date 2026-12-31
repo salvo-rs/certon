@@ -108,6 +108,7 @@ pub use maintain::{MaintenanceConfig, MaintenanceHandle};
 pub use manager::{CertManager, CertManagerBuilder, MaintenanceSelector};
 pub use ocsp::OcspConfig;
 pub use policy::{CertificateSelector, IssuerPolicy, Policy};
+pub use rate_limiter::{RateLimiter, cert_obtain_limiter, cert_renew_limiter};
 pub use redirect::{
     HttpsRedirectHandler, RedirectLimits, start_https_redirect, start_https_redirect_to_host,
 };

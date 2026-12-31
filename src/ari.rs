@@ -423,15 +423,121 @@ async fn current_leaf(
     name: &str,
     leaf: &str,
 ) -> Result<bool> {
-    let Some(resource) = manager.certificates.load(&cert.issuer_key, name).await? else {
+    let Some(mut resource) = manager.certificates.load(&cert.issuer_key, name).await? else {
         return Ok(false);
     };
-    Ok(resource_leaf_hash(&resource)? == leaf
-        && !cert.expired()
+    let stored_leaf = resource_leaf_hash(&resource)?;
+    if stored_leaf != leaf {
+        try_hot_reload_rotated_resource(manager, cert, name, leaf, &stored_leaf, &mut resource)
+            .await;
+        return Ok(false);
+    }
+    Ok(!cert.expired()
         && manager
             .cache
             .ari_certificate(&cert.hash)
             .is_some_and(|current| current.issuer_key == cert.issuer_key))
+}
+
+async fn try_hot_reload_rotated_resource(
+    manager: &CertManager,
+    cert: &Certificate,
+    name: &str,
+    current_leaf: &str,
+    stored_leaf: &str,
+    resource: &mut crate::CertificateResource,
+) {
+    let still_current = manager
+        .cache
+        .ari_certificate(&cert.hash)
+        .is_some_and(|current| {
+            current.issuer_key == cert.issuer_key
+                && current.names.first().is_some_and(|first| first == name)
+        });
+    if !still_current {
+        return;
+    }
+    if resource.issuer_key.is_empty() {
+        resource.issuer_key = cert.issuer_key.clone();
+    }
+    let Ok(mut stored_cert) = CertManager::parse_managed_certificate(resource, name) else {
+        return;
+    };
+    let now = Timestamp::now();
+    if stored_cert.hash == cert.hash
+        || stored_cert.not_before > now
+        || stored_cert.expired()
+        || !CertManager::covers_certificate(&stored_cert, cert)
+    {
+        return;
+    }
+    match crate::storage::load_revocation(manager.storage.as_ref(), stored_leaf).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            manager.cache.deny_revoked_certificate(stored_leaf).await;
+            return;
+        }
+        Err(error) => {
+            warn!(%error, "ARI: cannot verify revocation status for rotated storage certificate");
+            return;
+        }
+    }
+    attach_cached(
+        manager.storage.as_ref(),
+        &manager.cache,
+        &mut stored_cert,
+        manager.policy.disable_ari,
+    )
+    .await;
+    let crate::manager::HotReloadFreshness::Accept {
+        current_has_revocation_intent,
+    } = CertManager::evaluate_hot_reload_candidate(
+        &manager.cache,
+        Some(manager.storage.as_ref()),
+        &stored_cert,
+        cert,
+        name,
+        manager.policy.renewal_window_ratio,
+        manager.policy.disable_ari,
+        manager.policy.ocsp.replace_revoked,
+    )
+    .await
+    else {
+        return;
+    };
+    if !manager.policy.ocsp.disable_stapling {
+        if let Err(error) = crate::ocsp::staple_ocsp(
+            manager.storage.as_ref(),
+            &mut stored_cert,
+            &manager.policy.ocsp,
+        )
+        .await
+        {
+            warn!(%name, %error, "ARI: failed to staple OCSP for rotated storage certificate");
+        }
+        if manager.policy.ocsp.replace_revoked
+            && stored_cert.ocsp_status == Some(crate::ocsp::OcspStatus::Revoked)
+        {
+            if current_has_revocation_intent {
+                manager.cache.deny_revoked_certificate(current_leaf).await;
+            }
+            return;
+        }
+    }
+    if let Ok(true) = manager
+        .cache
+        .replace_managed_if_current(&cert.hash, stored_cert, name, &cert.issuer_key)
+        .await
+    {
+        tracing::info!(
+            domain = %name,
+            old_hash = %cert.hash,
+            "ARI: certificate already rotated in shared storage; hot-reloaded into cache",
+        );
+    }
+    if current_has_revocation_intent {
+        manager.cache.deny_revoked_certificate(current_leaf).await;
+    }
 }
 
 /// Called by borrowed storage GC, with the same timestamp as its other scans.

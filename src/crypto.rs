@@ -452,6 +452,29 @@ pub fn encode_private_key_pem(key: &PrivateKey) -> Result<String> {
     Ok(encoded)
 }
 
+/// Re-encode a [`CertificatePrivateKey`](crate::certificates::CertificatePrivateKey)
+/// into PEM preserving its original DER format tag (`PRIVATE KEY`,
+/// `EC PRIVATE KEY`, or `RSA PRIVATE KEY`).
+pub(crate) fn encode_certificate_private_key_pem(
+    key: &crate::certificates::CertificatePrivateKey,
+) -> Result<Zeroizing<String>> {
+    let borrowed = key.as_der();
+    let (tag, bytes) = match &borrowed {
+        rustls::pki_types::PrivateKeyDer::Pkcs8(der) => ("PRIVATE KEY", der.secret_pkcs8_der()),
+        rustls::pki_types::PrivateKeyDer::Sec1(der) => ("EC PRIVATE KEY", der.secret_sec1_der()),
+        rustls::pki_types::PrivateKeyDer::Pkcs1(der) => ("RSA PRIVATE KEY", der.secret_pkcs1_der()),
+        _ => {
+            return Err(
+                CryptoError::InvalidKey("unsupported private key DER format".into()).into(),
+            );
+        }
+    };
+    let pem_obj = ::pem::Pem::new(tag, bytes.to_vec());
+    let encoded = Zeroizing::new(::pem::encode(&pem_obj));
+    pem_obj.into_contents().zeroize();
+    Ok(encoded)
+}
+
 /// Extracts the inner SEC 1 `ECPrivateKey` from a PKCS#8 wrapper.
 ///
 /// PKCS#8 structure (simplified):
