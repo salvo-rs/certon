@@ -2191,6 +2191,14 @@ impl CertCache {
         state.revoked_leaf_hashes.contains(leaf_hash) || state.has_ocsp_revoked_leaf(leaf_hash)
     }
 
+    pub(crate) fn is_quarantined_revoked_leaf(&self, leaf_hash: &str) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revoked_leaf_hashes
+            .contains(leaf_hash)
+    }
+
     /// Apply lifecycle eligibility to the same candidate whose serving key is
     /// usable. ARI updates live on the entry independently of the certificate.
     pub(crate) fn has_usable_managed_certificate_where(
