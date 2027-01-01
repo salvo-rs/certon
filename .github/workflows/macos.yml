@@ -29,8 +29,11 @@ jobs:
           - stable
           # - nightly
 
-    name: Check ${{ matrix.version }} - x86_64-apple-darwin
-    runs-on: macOS-latest
+    name: Check ${{ matrix.version }} - macOS
+    runs-on: >-
+      ${{ github.ref == 'refs/heads/main' &&
+          github.event_name == 'push' &&
+          vars.MACOS_ARM64_RUNNER || 'macOS-latest' }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -51,6 +54,19 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  access-boundary:
+    name: Run tests with a disposable macOS account
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
+        with:
+          toolchain: stable
+      - name: Resolve dependencies
+        run: |
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
 
       - name: Configure unprivileged account for access-boundary tests
         run: |
